@@ -1,7 +1,7 @@
 {
   "name": "magpie-fingerprint-guard",
-  "version": "0.1.0",
-  "description": "Scheduled model fingerprint patrol, second-confirmation, alert notifications, and automatic account circuit breaker for Magpie (delegates detection to the installed Fingerprint plugin).",
+  "version": "0.1.1",
+  "description": "指纹哨兵 · 复用已安装的 Magpie 模型指纹插件，提供定时巡检、二次确认、异常推送与自动熔断保护。Scheduled model fingerprint patrol, two-step confirmation, alert notifications, and automatic account circuit breaker for Magpie.",
   "type": "module",
   "license": "MIT",
   "author": "WongSilver",
@@ -16,6 +16,7 @@
   "keywords": [
     "magpie",
     "magpie-plugin",
+    "magpie-page",
     "fingerprint",
     "model-detection",
     "circuit-breaker",
@@ -38,10 +39,16 @@
     "test": "bun test"
   },
   "magpie": {
+    "name": "指纹哨兵",
+    "summary": {
+      "zh": "复用已安装的「模型指纹」插件，提供定时巡检、二次确认、钉钉/企微/飞书异常推送与自动熔断保底保护。",
+      "en": "Delegates to the installed Fingerprint plugin for scheduled patrol, two-step confirmation, DingTalk/WeCom/Feishu/Webhook alerts, and automatic account circuit breaking."
+    },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTY4NzdkIiBzdHJva2Utd2lkdGg9IjEuNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj4KICA8cGF0aCBkPSJNMTIgMkw0IDV2NmMwIDUuMiAzLjQgOS44IDggMTEgNC42LTEuMiA4LTUuOCA4LTExVjVsLTgtM3oiLz4KICA8cGF0aCBkPSJNOSAxMmEzIDMgMCAwIDEgNiAwYzAgMi4yLS43IDQuMS0xLjkgNS41Ii8+CiAgPHBhdGggZD0iTTEyIDEyYzAgMS43LS40IDMuMi0xLjIgNC4zIi8+Cjwvc3ZnPgo=",
     "page": {
       "title": "Fingerprint Guard",
       "titles": {
+        "en": "Fingerprint Guard",
         "zh": "指纹哨兵",
         "zh-TW": "指紋哨兵"
       },
