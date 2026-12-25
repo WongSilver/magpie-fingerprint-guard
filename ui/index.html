@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Magpie · 指纹哨兵</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L4 5v6c0 5.2 3.4 9.8 8 11 4.6-1.2 8-5.8 8-11V5l-8-3z"/>
+              <path d="M9 12a3 3 0 0 1 6 0c0 2.2-.7 4.1-1.9 5.5"/>
+              <path d="M12 12c0 1.7-.4 3.2-1.2 4.3"/>
+            </svg>
+            <h1>指纹哨兵</h1>
+            <span id="version-badge" class="badge muted">v0.1.0</span>
+          </div>
+          <div id="health-pills" class="health-pills"></div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-run-patrol" class="btn primary" type="button">立即巡检</button>
+          <button id="btn-cancel-patrol" class="btn danger hidden" type="button">取消任务</button>
+          <button id="btn-refresh" class="btn" type="button">刷新</button>
+        </div>
+      </header>
+
+      <div id="missing-fp-banner" class="banner warn hidden"></div>
+      <div id="running-banner" class="banner info hidden"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="overview" role="tab">总览与账号</button>
+        <button class="tab" data-tab="policy" role="tab">巡检与熔断策略</button>
+        <button class="tab" data-tab="notify" role="tab">异常推送</button>
+        <button class="tab" data-tab="events" role="tab">巡检日志</button>
+      </nav>
+
+      <!-- Tab 1: 总览与账号 -->
+      <section id="panel-overview" class="panel active">
+        <div id="kpi-grid" class="kpi-grid"></div>
+
+        <div id="recheck-box" class="card warn-card hidden">
+          <div class="card-head">
+            <h2>待二次确认队列</h2>
+            <span class="muted small">首次检测疑似降智，倒计时结束后将自动复测确认</span>
+          </div>
+          <div id="recheck-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>监控目标规则</h2>
+              <p class="muted small">模型列表直接从已安装的「模型指纹」插件实时读取，不写死模型名，指纹插件更新后自动支持新模型。</p>
+            </div>
+            <button id="btn-add-rule-toggle" class="btn primary small" type="button">+ 添加监控模型</button>
+          </div>
+          <div id="add-rule-form" class="subform hidden">
+            <div class="form-grid cols-3">
+              <label>
+                <span>选择监控模型</span>
+                <select id="new-rule-model"></select>
+              </label>
+              <label>
+                <span>监控账号范围</span>
+                <select id="new-rule-scope">
+                  <option value="all_enabled">该供应商全部启用账号</option>
+                  <option value="selected">仅指定账号</option>
+                </select>
+              </label>
+              <label>
+                <span>等价预测白名单（可选，逗号分隔）</span>
+                <input id="new-rule-allowed" type="text" placeholder="留空表示严格匹配模型名" />
+              </label>
+            </div>
+            <div id="new-rule-accounts-wrap" class="hidden" style="margin-top: 10px;">
+              <span class="field-label">勾选要监控的账号</span>
+              <div id="new-rule-accounts" class="chip-list"></div>
+            </div>
+            <div class="subform-actions">
+              <button id="btn-add-rule-confirm" class="btn primary small" type="button">保存规则</button>
+              <button id="btn-add-rule-cancel" class="btn small" type="button">取消</button>
+            </div>
+          </div>
+          <div id="rules-list" class="list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>订阅账号监控状态</h2>
+              <p class="muted small">可随时对单个账号发起指纹验证（已暂停账号也可单独复测是否冷却恢复），或一键恢复被熔断的账号。</p>
+            </div>
+          </div>
+          <div id="accounts-list" class="list"></div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 巡检与熔断策略 -->
+      <section id="panel-policy" class="panel">
+        <div id="policy-form" class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>定时巡检计划</h2>
+              <label class="switch">
+                <input id="cfg-schedule-enabled" type="checkbox" />
+                <span>开启定时自动巡检</span>
+              </label>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>巡检周期（分钟）</span>
+                <input id="cfg-interval" type="number" min="5" max="10080" />
+                <div class="quick-pills">
+                  <button type="button" class="pill-btn" data-interval="60">1小时</button>
+                  <button type="button" class="pill-btn" data-interval="120">2小时</button>
+                  <button type="button" class="pill-btn" data-interval="240">4小时</button>
+                  <button type="button" class="pill-btn" data-interval="360">6小时</button>
+                </div>
+              </label>
+              <label>
+                <span>目标间延迟（秒）</span>
+                <input id="cfg-delay-targets" type="number" min="0" max="120" />
+                <small class="muted">多个账号依次检测之间的间隔，避免集中打满并发</small>
+              </label>
+              <label>
+                <span>时段过滤</span>
+                <div class="checkbox-col">
+                  <label class="inline-check"><input id="cfg-work-days" type="checkbox" /> 仅工作日（周一至周五）</label>
+                  <label class="inline-check"><input id="cfg-work-hours" type="checkbox" /> 仅在指定小时段巡检</label>
+                </div>
+              </label>
+            </div>
+            <div id="work-hours-row" class="form-grid cols-3" style="margin-top: 10px;">
+              <label>
+                <span>开始小时（0-23）</span>
+                <input id="cfg-work-start" type="number" min="0" max="23" />
+              </label>
+              <label>
+                <span>结束小时（1-24）</span>
+                <input id="cfg-work-end" type="number" min="1" max="24" />
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>降智判定与二次确认</h2>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>置信度判定阈值（%）</span>
+                <input id="cfg-confidence" type="number" min="1" max="100" step="1" />
+                <small class="muted">预测模型与目标不符且置信度 ≥ 此值时判为疑似降智（默认 70%）</small>
+              </label>
+              <label>
+                <span>二次确认复测</span>
+                <label class="inline-check" style="margin-top: 6px;">
+                  <input id="cfg-recheck-enabled" type="checkbox" /> 启用二次确认（防偶发误判）
+                </label>
+                <small class="muted">首次疑似降智后不立即熔断，先自动复测 1 次</small>
+              </label>
+              <label>
+                <span>二次确认间隔（分钟）</span>
+                <input id="cfg-recheck-delay" type="number" min="0.5" max="60" step="0.5" />
+                <small class="muted">默认 3 分钟后自动针对该账号复测</small>
+              </label>
+            </div>
+
+            <div class="form-grid cols-3" style="margin-top: 14px;">
+              <label>
+                <span>账号过滤</span>
+                <label class="inline-check" style="margin-top: 6px;">
+                  <input id="cfg-only-enabled" type="checkbox" /> 定时巡检仅检测已启用账号
+                </label>
+              </label>
+              <label>
+                <span>指纹历史自动清理</span>
+                <label class="inline-check" style="margin-top: 6px;">
+                  <input id="cfg-auto-clean" type="checkbox" /> 自动清理旧正常记录（防满 200 上限）
+                </label>
+              </label>
+              <label>
+                <span>保留指纹历史上限（条）</span>
+                <input id="cfg-max-history" type="number" min="20" max="180" />
+                <small class="muted">模型指纹插件硬上限为 200，建议保留 120 条</small>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>自动熔断保护</h2>
+              <label class="switch">
+                <input id="cfg-fuse-enabled" type="checkbox" />
+                <span>开启自动熔断停用</span>
+              </label>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>熔断停用时长</span>
+                <select id="cfg-fuse-duration">
+                  <option value="0">停用直到手动恢复（推荐）</option>
+                  <option value="1">暂停 1 小时后自动恢复</option>
+                  <option value="24">暂停 24 小时（1 天）后自动恢复</option>
+                  <option value="72">暂停 72 小时（3 天）后自动恢复</option>
+                  <option value="168">暂停 168 小时（7 天）后自动恢复</option>
+                </select>
+              </label>
+              <label>
+                <span>保底最少保留可用账号数</span>
+                <input id="cfg-fuse-min-active" type="number" min="0" max="20" />
+                <small class="muted">默认 1：池里仅剩最后 1 个可用号时只发告警不关停，防全员断流</small>
+              </label>
+              <label>
+                <span>重复告警冷却时间（分钟）</span>
+                <input id="cfg-alert-cooldown" type="number" min="1" max="10080" />
+                <small class="muted">同一账号冷却期内不重复刷屏告警（触发新熔断除外）</small>
+              </label>
+            </div>
+          </div>
+
+          <details class="card">
+            <summary class="details-summary">高级连接与采样设置（通常留空自动发现即可）</summary>
+            <div class="form-grid cols-3" style="margin-top: 12px;">
+              <label>
+                <span>模型指纹插件地址</span>
+                <input id="cfg-fp-url" type="text" placeholder="留空自动发现 (默认 http://127.0.0.1:3488)" />
+              </label>
+              <label>
+                <span>Magpie Web 管理地址</span>
+                <input id="cfg-magpie-url" type="text" placeholder="留空自动发现 (如 http://127.0.0.1:20800)" />
+              </label>
+              <label>
+                <span>Magpie Web 密钥</span>
+                <div class="secret-wrap">
+                  <input id="cfg-magpie-key" type="password" autocomplete="off" placeholder="留空自动继承环境变量 MAGPIE_WEB_KEY" />
+                  <button class="eye-btn" type="button" data-toggle-secret="cfg-magpie-key" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>单目标超时（秒）</span>
+                <input id="cfg-deadline" type="number" min="30" max="900" />
+              </label>
+              <label>
+                <span>采样并发数（1-3）</span>
+                <input id="cfg-sample-parallel" type="number" min="1" max="3" />
+              </label>
+              <label>
+                <span>API 协议</span>
+                <select id="cfg-api">
+                  <option value="auto">auto（自动）</option>
+                  <option value="responses">responses</option>
+                  <option value="chat_completions">chat_completions</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="gemini">gemini</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <div class="form-footer">
+            <span id="policy-dirty-hint" class="dirty-hint hidden">● 有未保存的修改</span>
+            <span class="muted small" id="policy-saved-hint">修改后点击右侧保存立即生效</span>
+            <button id="btn-save-policy" class="btn primary" type="button">保存策略配置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: 异常推送 -->
+      <section id="panel-notify" class="panel">
+        <div id="notify-form" class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>推送触发事件</h2>
+            </div>
+            <div class="checkbox-row">
+              <label class="inline-check"><input type="checkbox" checked disabled /> 二次确认降智 / 自动熔断（始终推送）</label>
+              <label class="inline-check"><input id="cfg-notify-suspect" type="checkbox" /> 首次疑似降智先发预警</label>
+              <label class="inline-check"><input id="cfg-notify-fp" type="checkbox" /> 复测恢复正常（排除误判）通知</label>
+              <label class="inline-check"><input id="cfg-notify-error" type="checkbox" /> 检测出错/超时通知</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>钉钉群机器人</h2>
+                <span id="status-dingtalk" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-dt-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="dingtalk">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-2">
+              <label>
+                <span>Webhook URL</span>
+                <div class="secret-wrap">
+                  <input id="ntf-dt-webhook" type="password" autocomplete="off" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-dt-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>加签 Secret（可选，推荐开启）</span>
+                <div class="secret-wrap">
+                  <input id="ntf-dt-secret" type="password" autocomplete="off" placeholder="SEC..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-dt-secret" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>@指定手机号（可选，逗号分隔）</span>
+                <input id="ntf-dt-mobiles" type="text" placeholder="13800138000,13900139000" />
+              </label>
+              <label>
+                <span>提醒选项</span>
+                <label class="inline-check" style="min-height: 34px;"><input id="ntf-dt-atall" type="checkbox" /> 告警时 @所有人</label>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>企业微信群机器人</h2>
+                <span id="status-wecom" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-wc-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="wecom">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-1">
+              <label>
+                <span>Webhook URL</span>
+                <div class="secret-wrap">
+                  <input id="ntf-wc-webhook" type="password" autocomplete="off" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-wc-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>飞书群机器人</h2>
+                <span id="status-feishu" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-fs-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="feishu">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-2">
+              <label>
+                <span>Webhook URL</span>
+                <div class="secret-wrap">
+                  <input id="ntf-fs-webhook" type="password" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-fs-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>签名校验 Secret（可选）</span>
+                <div class="secret-wrap">
+                  <input id="ntf-fs-secret" type="password" autocomplete="off" placeholder="飞书机器人安全设置里的签名密钥" />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-fs-secret" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>通用 Webhook（JSON）</h2>
+                <span id="status-webhook" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-wh-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="webhook">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-2">
+              <label>
+                <span>Webhook URL</span>
+                <div class="secret-wrap">
+                  <input id="ntf-wh-url" type="password" autocomplete="off" placeholder="https://your-endpoint.example.com/hook" />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-wh-url" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>HMAC 签名密钥（可选，Header: X-Guard-Signature-256）</span>
+                <div class="secret-wrap">
+                  <input id="ntf-wh-secret" type="password" autocomplete="off" placeholder="可选" />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-wh-secret" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label class="span-2">
+                <span>自定义 Headers JSON（可选）</span>
+                <input id="ntf-wh-headers" type="text" placeholder='例如 {"Authorization":"Bearer xxx"}' />
+              </label>
+            </div>
+          </div>
+
+          <div class="form-footer">
+            <span id="notify-dirty-hint" class="dirty-hint hidden">● 有未保存的修改</span>
+            <span class="muted small" id="notify-saved-hint">已保存的密钥以 •••••••• 脱敏显示，留原掩码保存不会覆盖</span>
+            <button id="btn-save-notify" class="btn primary" type="button">保存推送配置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: 巡检日志 -->
+      <section id="panel-events" class="panel">
+        <div class="card">
+          <div class="card-head">
+            <div class="row-gap">
+              <h2>巡检与熔断日志</h2>
+              <label class="inline-check small">
+                <input id="filter-alerts-only" type="checkbox" /> 仅看异常 / 熔断
+              </label>
+            </div>
+            <div class="row-gap">
+              <button id="btn-cleanup-fp" class="btn small" type="button">清理指纹历史</button>
+              <button id="btn-clear-events" class="btn small" type="button">清空日志</button>
+            </div>
+          </div>
+          <div id="events-list" class="events-list"></div>
+        </div>
+      </section>
+    </div>
+
+    <script src="./bridge.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

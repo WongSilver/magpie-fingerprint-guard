@@ -1,0 +1,915 @@
+(() => {
+  const boot = window.__GUARD_BOOT__ || {};
+  const TOKEN = boot.token || "";
+
+  let state = {
+    version: boot.version || "0.1.0",
+    config: null,
+    runtime: null,
+    health: null,
+    catalog: { subscriptionProviders: [], models: [], fpAccounts: [] },
+  };
+
+  let toastTimer = null;
+  let sse = null;
+  const dirty = { policy: false, notify: false };
+
+  const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+
+  function setDirty(which, isDirty) {
+    dirty[which] = Boolean(isDirty);
+    const hint = $(`#${which}-dirty-hint`);
+    const saved = $(`#${which}-saved-hint`);
+    if (hint) hint.classList.toggle("hidden", !dirty[which]);
+    if (saved) saved.classList.toggle("hidden", dirty[which]);
+  }
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+  function esc(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function showToast(msg, kind = "") {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.className = "toast" + (kind ? " " + kind : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    try {
+      return new Date(iso).toLocaleString("zh-CN", { hour12: false });
+    } catch {
+      return String(iso);
+    }
+  }
+
+  function fmtAgo(iso) {
+    if (!iso) return "-";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "-";
+    const elapsedSec = Math.round((Date.now() - t) / 1000);
+    if (elapsedSec < 60) return "刚刚";
+    const min = Math.round(elapsedSec / 60);
+    if (min < 60) return `${min} 分钟前`;
+    const hr = (min / 60).toFixed(1);
+    return `${hr} 小时前`;
+  }
+
+  function fmtCountdown(iso) {
+    if (!iso) return "-";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "-";
+    const remainSec = Math.round((t - Date.now()) / 1000);
+    if (remainSec <= 5) return "即将执行";
+    if (remainSec < 60) return `${remainSec} 秒后`;
+    const min = Math.round(remainSec / 60);
+    if (min < 60) return `${min} 分钟后`;
+    const hr = (min / 60).toFixed(1);
+    return `${hr} 小时后`;
+  }
+
+  function fmtPct(prob) {
+    if (prob === null || prob === undefined || !Number.isFinite(Number(prob))) return "-";
+    return `${(Number(prob) * 100).toFixed(1)}%`;
+  }
+
+  async function api(pathname, { method = "GET", body } = {}) {
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      Accept: "application/json",
+    };
+    const opts = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(`./api/${pathname}`, opts);
+    if (res.status === 401) {
+      // 插件服务重启后 token 刷新：单次重载
+      const u = new URL(location.href);
+      if (u.searchParams.get("_reloaded") !== "1") {
+        u.searchParams.set("_reloaded", "1");
+        location.replace(u.toString());
+      }
+      throw new Error("认证已失效，请刷新页面");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+    }
+    return data;
+  }
+
+  function connectSSE() {
+    if (sse) {
+      try {
+        sse.close();
+      } catch {}
+    }
+    try {
+      sse = new EventSource(`./api/events?token=${encodeURIComponent(TOKEN)}`);
+      sse.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.runtime) {
+            const prevRunning = Boolean(state.runtime?.running);
+            state.runtime = msg.runtime;
+            const nowRunning = Boolean(state.runtime?.running);
+            renderRuntimeViews();
+            if (prevRunning && !nowRunning) {
+              // 任务刚结束，刷新一次完整 bootstrap 以同步账号最新启停和指纹历史数量
+              loadBootstrap(true).catch(() => {});
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // SSE unavailable, fallback to manual refresh
+    }
+  }
+
+  async function loadBootstrap(silent = false) {
+    try {
+      const data = await api("bootstrap");
+      state = {
+        version: data.version || state.version,
+        config: data.config,
+        runtime: data.runtime,
+        health: data.health,
+        catalog: data.catalog || { subscriptionProviders: [], models: [], fpAccounts: [] },
+      };
+      renderAll(!silent);
+    } catch (err) {
+      if (!silent) showToast(err.message, "err");
+    }
+  }
+
+  function renderHealth() {
+    $("#version-badge").textContent = `v${state.version}`;
+    const fp = state.health?.fingerprint;
+    const mp = state.health?.magpie;
+    const pills = [];
+
+    if (fp?.ok) {
+      const warnHist = fp.jobsCount >= 170 ? " warn" : "";
+      pills.push(
+        `<span class="badge ok${warnHist}" title="直连已安装的模型指纹插件 ${esc(fp.url)}"><span class="dot"></span>模型指纹 v${esc(fp.version)} · 历史 ${fp.jobsCount}/200</span>`,
+      );
+    } else {
+      pills.push(
+        `<span class="badge bad" title="${esc(fp?.error || "未连接")}"><span class="dot"></span>模型指纹插件未连接</span>`,
+      );
+    }
+
+    if (mp?.ok) {
+      pills.push(
+        `<span class="badge ok" title="本机控制接口 ${esc(mp.url)}"><span class="dot"></span>Magpie 熔断控制就绪</span>`,
+      );
+    } else {
+      pills.push(
+        `<span class="badge warn" title="${esc(mp?.error || "未连接")}"><span class="dot"></span>Magpie 控制未连（仅巡检告警）</span>`,
+      );
+    }
+    $("#health-pills").innerHTML = pills.join("");
+
+    // 防呆引导横幅：未安装或未启用「模型指纹」插件时清晰提示，不误导用户
+    const missBanner = $("#missing-fp-banner");
+    if (fp && !fp.ok) {
+      missBanner.innerHTML =
+        `⚠️ <strong>未检测到「模型指纹」插件运行</strong>（当前无法执行巡检，但不会影响 Magpie 使用或触发误熔断）。` +
+        `请先在左侧 <strong>插件 → 发现</strong> 中安装并启用 <strong>模型指纹</strong>（<code>@magpie-community/page-fingerprint</code>），` +
+        `或修改「巡检与熔断策略 → 高级连接」中的自定义端口后点击右上角「刷新」。`;
+      missBanner.classList.remove("hidden");
+    } else {
+      missBanner.classList.add("hidden");
+    }
+  }
+
+  function renderRunningBanner() {
+    const run = state.runtime?.running;
+    const fpReady = state.health?.fingerprint?.ok !== false;
+    const banner = $("#running-banner");
+    const btnRun = $("#btn-run-patrol");
+    const btnCancel = $("#btn-cancel-patrol");
+
+    if (!run) {
+      banner.classList.add("hidden");
+      btnRun.disabled = !fpReady;
+      btnRun.title = fpReady ? "" : "请先安装并启用「模型指纹」插件";
+      btnCancel.classList.add("hidden");
+      return;
+    }
+
+    btnRun.disabled = true;
+    btnCancel.classList.remove("hidden");
+    const labelMap = {
+      scheduled_patrol: "定时巡检中",
+      manual_patrol: "手动巡检中",
+      single_check: "单目标检测中",
+      recheck: "二次确认复测中",
+    };
+    const cur = run.current
+      ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>`
+      : "准备中…";
+    banner.innerHTML = `⏳ <strong>${labelMap[run.type] || "检测中"}</strong>（${run.progress}/${run.total}）— ${cur}`;
+    banner.classList.remove("hidden");
+  }
+
+  function renderKpis() {
+    const cfg = state.config;
+    const rt = state.runtime;
+    if (!cfg || !rt) return;
+
+    const fusedActive = Object.values(rt.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
+    const pendingCount = (rt.pendingRechecks || []).length;
+    const sum = rt.lastPatrolSummary;
+    const sumText = sum
+      ? `正常 ${sum.ok} · 疑似 ${sum.suspect} · 降智 ${sum.degraded}${sum.error ? ` · 错 ${sum.error}` : ""}`
+      : "尚未执行过巡检";
+
+    $("#kpi-grid").innerHTML = `
+      <div class="kpi">
+        <div class="kpi-label">定时巡检</div>
+        <div class="kpi-value">${cfg.schedule.enabled ? `每 ${cfg.schedule.intervalMinutes} 分钟` : "已暂停"}</div>
+        <div class="kpi-sub">${cfg.schedule.enabled && rt.nextPatrolAt ? `下次：${esc(fmtCountdown(rt.nextPatrolAt))}` : "可在策略页开启"}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">二次确认队列</div>
+        <div class="kpi-value">${pendingCount} 个</div>
+        <div class="kpi-sub">${cfg.recheck.enabled ? `间隔 ${cfg.recheck.delayMinutes} 分钟 · 阈值 ≥${cfg.detection.confidenceThreshold}%` : "未开启二次确认"}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">自动熔断</div>
+        <div class="kpi-value">${cfg.fuse.enabled ? `已开启（${fusedActive} 熔断中）` : "仅告警"}</div>
+        <div class="kpi-sub">保底留 ${cfg.fuse.minActiveAccounts} 号 · ${cfg.fuse.durationHours > 0 ? `停 ${cfg.fuse.durationHours}h` : "停至手动恢复"}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">最近一次巡检</div>
+        <div class="kpi-value">${rt.lastPatrolAt ? esc(fmtAgo(rt.lastPatrolAt)) : "暂无"}</div>
+        <div class="kpi-sub">${esc(sumText)}</div>
+      </div>
+    `;
+  }
+
+  function renderRecheckQueue() {
+    const list = state.runtime?.pendingRechecks || [];
+    const box = $("#recheck-box");
+    if (list.length === 0) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    $("#recheck-list").innerHTML = list
+      .map(
+        (item) => `
+        <div class="item-row">
+          <div class="item-main">
+            <div class="item-title">
+              <span class="badge warn">等待二次确认</span>
+              <span>${esc(item.account || item.provider)}</span>
+              <span class="mono muted">${esc(item.model)}</span>
+            </div>
+            <div class="item-meta">
+              <span>首次预测：<strong>${esc(item.firstPrediction || "-")}</strong>（${esc(fmtPct(item.firstProbability))}）</span>
+              <span>计划复测：${esc(fmtTime(item.dueAt))}（${esc(fmtCountdown(item.dueAt))}）</span>
+            </div>
+          </div>
+        </div>
+      `,
+      )
+      .join("");
+  }
+
+  function renderRules() {
+    const rules = state.config?.targets || [];
+    const el = $("#rules-list");
+    if (rules.length === 0) {
+      el.innerHTML = `<div class="empty">还没有监控规则，点击右上角「+ 添加监控模型」选择一个模型即可开始巡检。</div>`;
+      return;
+    }
+    el.innerHTML = rules
+      .map((r) => {
+        const scopeText =
+          r.accountScope === "selected" && r.accounts.length
+            ? `指定账号 (${r.accounts.length}个): ${r.accounts.join(", ")}`
+            : "全部启用中账号";
+        const allowText = r.allowedPredictions?.length ? ` · 白名单: ${r.allowedPredictions.join(", ")}` : "";
+        return `
+          <div class="item-row">
+            <div class="item-main">
+              <div class="item-title">
+                <span class="badge ${r.enabled ? "ok" : "muted"}">${r.enabled ? "启用" : "停用"}</span>
+                <span class="mono">${esc(r.model)}</span>
+              </div>
+              <div class="item-meta">
+                <span>范围：${esc(scopeText)}${esc(allowText)}</span>
+              </div>
+            </div>
+            <div class="item-actions">
+              <button class="btn small" type="button" data-rule-toggle="${esc(r.id)}">${r.enabled ? "禁用" : "启用"}</button>
+              <button class="btn small danger" type="button" data-rule-del="${esc(r.id)}">删除</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderAccounts() {
+    const providers = state.catalog?.subscriptionProviders || [];
+    const statesMap = state.runtime?.accountStates || {};
+    const fusedMap = state.runtime?.fusedAccounts || {};
+    const rules = state.config?.targets || [];
+    const el = $("#accounts-list");
+
+    if (providers.length === 0) {
+      el.innerHTML = `<div class="empty">暂未读取到 Magpie 订阅账号列表（请检查 Magpie 控制接口状态）。</div>`;
+      return;
+    }
+
+    const rows = [];
+    for (const p of providers) {
+      const pRules = rules.filter((r) => r.provider === p.id && r.enabled);
+      const defaultModel =
+        pRules[0]?.model ||
+        (p.chosenModels?.[0] ? (p.chosenModels[0].includes("/") ? p.chosenModels[0] : `${p.id}/${p.chosenModels[0]}`) : "");
+
+      for (const acc of p.accounts) {
+        // 找到该账号最近的一条哨兵检测记录
+        const matchingStates = Object.values(statesMap)
+          .filter((s) => s.provider === p.id && String(s.account || "").toLowerCase() === String(acc.user).toLowerCase())
+          .sort((a, b) => String(b.lastCheckedAt || "").localeCompare(String(a.lastCheckedAt || "")));
+        const latest = matchingStates[0] || null;
+        const fuseInfo = fusedMap[`${p.id}::${acc.user}`];
+        const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
+
+        let magpieBadge = acc.enabled
+          ? `<span class="badge ok">启用中</span>`
+          : isFusedByGuard
+            ? `<span class="badge bad">哨兵已熔断</span>`
+            : `<span class="badge muted">已暂停</span>`;
+
+        let fpBadge = `<span class="badge muted">未巡检</span>`;
+        if (latest) {
+          if (latest.status === "healthy") {
+            fpBadge = `<span class="badge ok">真模型 · ${esc(latest.lastPrediction || "一致")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          } else if (latest.status === "suspect") {
+            fpBadge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          } else if (latest.status === "degraded") {
+            fpBadge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          } else if (latest.status === "restored") {
+            fpBadge = `<span class="badge info">已恢复待检</span>`;
+          } else {
+            fpBadge = `<span class="badge warn">${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
+          }
+        }
+
+        const fpReady = state.health?.fingerprint?.ok !== false;
+        const checkModel = latest?.model || defaultModel;
+        const checkBtn = checkModel
+          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "请先安装并启用「模型指纹」插件"}">立即检测</button>`
+          : "";
+
+        const toggleAccBtn = acc.enabled
+          ? `<button class="btn small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>暂停</button>`
+          : `<button class="btn small primary" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>恢复启用</button>`;
+
+        rows.push(`
+          <div class="item-row">
+            <div class="item-main">
+              <div class="item-title">
+                <span>${esc(acc.user)}</span>
+                <span class="badge muted">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
+                ${magpieBadge}
+                ${fpBadge}
+              </div>
+              <div class="item-meta">
+                <span>检测模型：<span class="mono">${esc(checkModel || "未配置")}</span></span>
+                <span>最近巡检：${latest?.lastCheckedAt ? esc(fmtTime(latest.lastCheckedAt)) : "尚未检测"}</span>
+                ${acc.offUntil ? `<span>自动恢复时间：${esc(fmtTime(acc.offUntil))}</span>` : ""}
+                ${latest?.lastReason ? `<span>${esc(latest.lastReason)}</span>` : ""}
+              </div>
+            </div>
+            <div class="item-actions">
+              ${checkBtn}
+              ${toggleAccBtn}
+            </div>
+          </div>
+        `);
+      }
+    }
+
+    el.innerHTML = rows.length ? rows.join("") : `<div class="empty">暂无订阅账号。</div>`;
+  }
+
+  function fillPolicyForm() {
+    const cfg = state.config;
+    if (!cfg) return;
+    $("#cfg-schedule-enabled").checked = cfg.schedule.enabled;
+    $("#cfg-interval").value = cfg.schedule.intervalMinutes;
+    $("#cfg-delay-targets").value = cfg.schedule.delayBetweenTargetsSec;
+    $("#cfg-work-days").checked = cfg.schedule.workDaysOnly;
+    $("#cfg-work-hours").checked = cfg.schedule.onlyWorkHours;
+    $("#cfg-work-start").value = cfg.schedule.workStartHour;
+    $("#cfg-work-end").value = cfg.schedule.workEndHour;
+    $("#work-hours-row").classList.toggle("hidden", !cfg.schedule.onlyWorkHours);
+
+    $("#cfg-confidence").value = cfg.detection.confidenceThreshold;
+    $("#cfg-recheck-enabled").checked = cfg.recheck.enabled;
+    $("#cfg-recheck-delay").value = cfg.recheck.delayMinutes;
+    $("#cfg-only-enabled").checked = cfg.detection.onlyEnabledAccounts;
+    $("#cfg-auto-clean").checked = cfg.detection.autoCleanFingerprintHistory;
+    $("#cfg-max-history").value = cfg.detection.maxFingerprintHistory;
+
+    $("#cfg-fuse-enabled").checked = cfg.fuse.enabled;
+    $("#cfg-fuse-duration").value = String(cfg.fuse.durationHours);
+    $("#cfg-fuse-min-active").value = cfg.fuse.minActiveAccounts;
+    $("#cfg-alert-cooldown").value = cfg.fuse.alertCooldownMinutes;
+
+    $("#cfg-fp-url").value = cfg.connection.fingerprintUrl || "";
+    $("#cfg-magpie-url").value = cfg.connection.magpieWebUrl || "";
+    $("#cfg-magpie-key").value = cfg.connection.magpieWebKey || "";
+    $("#cfg-deadline").value = cfg.detection.deadlineSeconds;
+    $("#cfg-sample-parallel").value = cfg.detection.sampleParallel;
+    $("#cfg-api").value = cfg.detection.api || "auto";
+  }
+
+  function fillNotifyForm() {
+    const n = state.config?.notifications;
+    if (!n) return;
+    $("#cfg-notify-suspect").checked = n.notifyOnSuspect;
+    $("#cfg-notify-fp").checked = n.notifyOnFalsePositive;
+    $("#cfg-notify-error").checked = n.notifyOnError;
+
+    const setBadge = (id, enabled, configured) => {
+      const b = $(id);
+      if (enabled && configured) {
+        b.className = "badge ok";
+        b.textContent = "已启用";
+      } else if (configured) {
+        b.className = "badge info";
+        b.textContent = "已配未启用";
+      } else {
+        b.className = "badge muted";
+        b.textContent = "未配置";
+      }
+    };
+
+    $("#ntf-dt-enabled").checked = n.dingtalk.enabled;
+    $("#ntf-dt-webhook").value = n.dingtalk.webhook || "";
+    $("#ntf-dt-secret").value = n.dingtalk.secret || "";
+    $("#ntf-dt-mobiles").value = n.dingtalk.atMobiles || "";
+    $("#ntf-dt-atall").checked = n.dingtalk.atAll;
+    setBadge("#status-dingtalk", n.dingtalk.enabled, n.dingtalk._configured);
+
+    $("#ntf-wc-enabled").checked = n.wecom.enabled;
+    $("#ntf-wc-webhook").value = n.wecom.webhook || "";
+    setBadge("#status-wecom", n.wecom.enabled, n.wecom._configured);
+
+    $("#ntf-fs-enabled").checked = n.feishu.enabled;
+    $("#ntf-fs-webhook").value = n.feishu.webhook || "";
+    $("#ntf-fs-secret").value = n.feishu.secret || "";
+    setBadge("#status-feishu", n.feishu.enabled, n.feishu._configured);
+
+    $("#ntf-wh-enabled").checked = n.webhook.enabled;
+    $("#ntf-wh-url").value = n.webhook.url || "";
+    $("#ntf-wh-secret").value = n.webhook.secret || "";
+    $("#ntf-wh-headers").value = n.webhook.headersJson || "";
+    setBadge("#status-webhook", n.webhook.enabled, n.webhook._configured);
+  }
+
+  function renderEvents() {
+    const onlyAlerts = $("#filter-alerts-only")?.checked;
+    let events = state.runtime?.events || [];
+    if (onlyAlerts) {
+      events = events.filter((e) => e.level === "critical" || e.level === "warning");
+    }
+    const el = $("#events-list");
+    if (events.length === 0) {
+      el.innerHTML = `<div class="empty">暂无记录。</div>`;
+      return;
+    }
+    el.innerHTML = events
+      .map((e) => {
+        const notifyNote =
+          Array.isArray(e.notifyResults) && e.notifyResults.length
+            ? ` · 推送：${e.notifyResults.map((r) => `${r.channel}:${r.ok ? "成功" : "失败(" + r.error + ")"}`).join(", ")}`
+            : "";
+        return `
+          <div class="event-row ${esc(e.level || "info")}">
+            <div class="event-head">
+              <strong>${esc(e.title || e.type)}</strong>
+              <span class="muted small">${esc(fmtTime(e.at))}</span>
+            </div>
+            ${e.detail ? `<div class="small muted">${esc(e.detail)}${esc(notifyNote)}</div>` : ""}
+            <div class="item-meta">
+              ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
+              ${e.account ? `<span>账号：${esc(e.account)}</span>` : ""}
+              ${e.jobId ? `<span class="mono">Job: ${esc(e.jobId.slice(0, 8))}</span>` : ""}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function populateAddRuleDropdown() {
+    const select = $("#new-rule-model");
+    const models = state.catalog?.models || [];
+    if (models.length === 0) {
+      select.innerHTML = `<option value="">未获取到模型（请检查模型指纹插件）</option>`;
+      return;
+    }
+    // 将有订阅账号的供应商模型排在最前面
+    const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
+    const sorted = [...models].sort((a, b) => {
+      const sa = subIds.has(a.provider) ? 0 : 1;
+      const sb = subIds.has(b.provider) ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    select.innerHTML = sorted
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.name ? ` (${esc(m.name)})` : ""}</option>`)
+      .join("");
+    renderAccountCheckboxesForSelectedModel();
+  }
+
+  function renderAccountCheckboxesForSelectedModel() {
+    const modelId = $("#new-rule-model").value || "";
+    const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
+    const scope = $("#new-rule-scope").value;
+    const wrap = $("#new-rule-accounts-wrap");
+    const box = $("#new-rule-accounts");
+    wrap.classList.toggle("hidden", scope !== "selected");
+    if (scope !== "selected") return;
+
+    const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
+    const accounts = pInfo?.accounts || [];
+    if (accounts.length === 0) {
+      box.innerHTML = `<span class="muted small">该供应商没有多个订阅账号</span>`;
+      return;
+    }
+    box.innerHTML = accounts
+      .map(
+        (a) => `
+        <label class="chip-check">
+          <input type="checkbox" value="${esc(a.user)}" ${a.enabled ? "checked" : ""} />
+          <span>${esc(a.user)}${a.enabled ? "" : " (已暂停)"}</span>
+        </label>
+      `,
+      )
+      .join("");
+  }
+
+  function renderRuntimeViews() {
+    renderRunningBanner();
+    renderKpis();
+    renderRecheckQueue();
+    renderAccounts();
+    renderEvents();
+  }
+
+  function renderAll(forceForms = true) {
+    renderHealth();
+    renderRules();
+    populateAddRuleDropdown();
+    if (forceForms || !dirty.policy) fillPolicyForm();
+    if (forceForms || !dirty.notify) fillNotifyForm();
+    renderRuntimeViews();
+  }
+
+  function collectNotifyDraft() {
+    return {
+      notifyOnSuspect: $("#cfg-notify-suspect").checked,
+      notifyOnFalsePositive: $("#cfg-notify-fp").checked,
+      notifyOnError: $("#cfg-notify-error").checked,
+      dingtalk: {
+        enabled: $("#ntf-dt-enabled").checked,
+        webhook: $("#ntf-dt-webhook").value.trim(),
+        secret: $("#ntf-dt-secret").value.trim(),
+        atMobiles: $("#ntf-dt-mobiles").value.trim(),
+        atAll: $("#ntf-dt-atall").checked,
+      },
+      wecom: {
+        enabled: $("#ntf-wc-enabled").checked,
+        webhook: $("#ntf-wc-webhook").value.trim(),
+      },
+      feishu: {
+        enabled: $("#ntf-fs-enabled").checked,
+        webhook: $("#ntf-fs-webhook").value.trim(),
+        secret: $("#ntf-fs-secret").value.trim(),
+      },
+      webhook: {
+        enabled: $("#ntf-wh-enabled").checked,
+        url: $("#ntf-wh-url").value.trim(),
+        secret: $("#ntf-wh-secret").value.trim(),
+        headersJson: $("#ntf-wh-headers").value.trim(),
+      },
+    };
+  }
+
+  function bindEvents() {
+    // Tabs
+    $$(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$(".tab").forEach((b) => b.classList.remove("active"));
+        $$(".panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        $(`#panel-${btn.dataset.tab}`).classList.add("active");
+      });
+    });
+
+    $("#btn-refresh").addEventListener("click", () => {
+      setDirty("policy", false);
+      setDirty("notify", false);
+      loadBootstrap(false).then(() => showToast("状态已刷新", "ok"));
+    });
+
+    // 密钥输入框显隐切换小眼睛
+    $$("[data-toggle-secret]").forEach((btn) => {
+      btn.innerHTML = EYE_OPEN_SVG;
+      btn.addEventListener("click", () => {
+        const input = $(`#${btn.dataset.toggleSecret}`);
+        if (!input) return;
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        btn.innerHTML = show ? EYE_OFF_SVG : EYE_OPEN_SVG;
+      });
+    });
+
+    // 追踪表单未保存修改，防止后台 SSE 刷新把正在输入的草稿冲掉
+    $("#policy-form").addEventListener("input", () => setDirty("policy", true));
+    $("#policy-form").addEventListener("change", () => setDirty("policy", true));
+    $("#notify-form").addEventListener("input", () => setDirty("notify", true));
+    $("#notify-form").addEventListener("change", () => setDirty("notify", true));
+
+    $("#btn-run-patrol").addEventListener("click", async () => {
+      try {
+        await api("patrol/run", { method: "POST" });
+        showToast("已开始巡检，请稍候查看结果", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("#btn-cancel-patrol").addEventListener("click", async () => {
+      try {
+        await api("patrol/cancel", { method: "POST" });
+        showToast("已请求取消当前任务");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // 添加规则表单
+    $("#btn-add-rule-toggle").addEventListener("click", () => {
+      $("#add-rule-form").classList.toggle("hidden");
+    });
+    $("#btn-add-rule-cancel").addEventListener("click", () => {
+      $("#add-rule-form").classList.add("hidden");
+    });
+    $("#new-rule-model").addEventListener("change", renderAccountCheckboxesForSelectedModel);
+    $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
+
+    $("#btn-add-rule-confirm").addEventListener("click", async () => {
+      const model = $("#new-rule-model").value;
+      if (!model) return showToast("请先选择一个模型", "err");
+      const provider = model.includes("/") ? model.split("/")[0] : "";
+      const accountScope = $("#new-rule-scope").value;
+      const accounts =
+        accountScope === "selected"
+          ? $$("#new-rule-accounts input:checked").map((x) => x.value)
+          : [];
+      const allowedPredictions = $("#new-rule-allowed")
+        .value.split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const nextTargets = [
+        ...(state.config?.targets || []),
+        {
+          id: `rule-${Date.now().toString(36)}`,
+          enabled: true,
+          provider,
+          model,
+          accountScope,
+          accounts,
+          allowedPredictions,
+        },
+      ];
+      try {
+        const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
+        state.config = res.config;
+        $("#add-rule-form").classList.add("hidden");
+        $("#new-rule-allowed").value = "";
+        renderRules();
+        renderAccounts();
+        showToast("监控规则已添加", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // 规则操作委托
+    $("#rules-list").addEventListener("click", async (e) => {
+      const toggleId = e.target.dataset?.ruleToggle;
+      const delId = e.target.dataset?.ruleDel;
+      if (!toggleId && !delId) return;
+      let nextTargets = [...(state.config?.targets || [])];
+      if (toggleId) {
+        nextTargets = nextTargets.map((r) => (r.id === toggleId ? { ...r, enabled: !r.enabled } : r));
+      } else if (delId) {
+        nextTargets = nextTargets.filter((r) => r.id !== delId);
+      }
+      try {
+        const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
+        state.config = res.config;
+        renderRules();
+        renderAccounts();
+        showToast(delId ? "规则已删除" : "规则状态已更新", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // 账号列表按钮委托
+    $("#accounts-list").addEventListener("click", async (e) => {
+      const checkData = e.target.dataset?.checkOne;
+      const restoreData = e.target.dataset?.accRestore;
+      const pauseData = e.target.dataset?.accPause;
+      try {
+        if (checkData) {
+          const params = JSON.parse(checkData);
+          await api("check-one", { method: "POST", body: params });
+          showToast(`已开始检测 ${params.account} (${params.model})`, "ok");
+        } else if (restoreData) {
+          const params = JSON.parse(restoreData);
+          await api("accounts/restore", { method: "POST", body: params });
+          showToast(`已恢复账号 ${params.account}`, "ok");
+          await loadBootstrap(true);
+        } else if (pauseData) {
+          const params = JSON.parse(pauseData);
+          await api("accounts/pause", { method: "POST", body: { ...params, hours: 0 } });
+          showToast(`已暂停账号 ${params.account}`, "ok");
+          await loadBootstrap(true);
+        }
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // 快捷周期按钮
+    $$(".pill-btn[data-interval]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("#cfg-interval").value = btn.dataset.interval;
+        setDirty("policy", true);
+      });
+    });
+
+    $("#cfg-work-hours").addEventListener("change", (e) => {
+      $("#work-hours-row").classList.toggle("hidden", !e.target.checked);
+    });
+
+    // 保存策略按钮（使用普通 button click，避免被 Magpie iframe sandbox 拦截 form submit）
+    $("#btn-save-policy").addEventListener("click", async () => {
+      const btn = $("#btn-save-policy");
+      btn.disabled = true;
+      const body = {
+        schedule: {
+          enabled: $("#cfg-schedule-enabled").checked,
+          intervalMinutes: Number($("#cfg-interval").value),
+          delayBetweenTargetsSec: Number($("#cfg-delay-targets").value),
+          workDaysOnly: $("#cfg-work-days").checked,
+          onlyWorkHours: $("#cfg-work-hours").checked,
+          workStartHour: Number($("#cfg-work-start").value),
+          workEndHour: Number($("#cfg-work-end").value),
+        },
+        detection: {
+          confidenceThreshold: Number($("#cfg-confidence").value),
+          onlyEnabledAccounts: $("#cfg-only-enabled").checked,
+          autoCleanFingerprintHistory: $("#cfg-auto-clean").checked,
+          maxFingerprintHistory: Number($("#cfg-max-history").value),
+          deadlineSeconds: Number($("#cfg-deadline").value),
+          sampleParallel: Number($("#cfg-sample-parallel").value),
+          api: $("#cfg-api").value,
+        },
+        recheck: {
+          enabled: $("#cfg-recheck-enabled").checked,
+          delayMinutes: Number($("#cfg-recheck-delay").value),
+        },
+        fuse: {
+          enabled: $("#cfg-fuse-enabled").checked,
+          durationHours: Number($("#cfg-fuse-duration").value),
+          minActiveAccounts: Number($("#cfg-fuse-min-active").value),
+          alertCooldownMinutes: Number($("#cfg-alert-cooldown").value),
+        },
+        connection: {
+          fingerprintUrl: $("#cfg-fp-url").value.trim(),
+          magpieWebUrl: $("#cfg-magpie-url").value.trim(),
+          magpieWebKey: $("#cfg-magpie-key").value.trim(),
+        },
+      };
+      try {
+        const res = await api("config", { method: "PUT", body });
+        state.config = res.config;
+        setDirty("policy", false);
+        await loadBootstrap(true);
+        showToast("巡检与熔断策略已保存", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // 保存推送按钮（同样使用 button click，兼容 Magpie sandbox="allow-scripts"）
+    $("#btn-save-notify").addEventListener("click", async () => {
+      const btn = $("#btn-save-notify");
+      btn.disabled = true;
+      try {
+        const res = await api("config", { method: "PUT", body: { notifications: collectNotifyDraft() } });
+        state.config = res.config;
+        setDirty("notify", false);
+        fillNotifyForm();
+        showToast("异常推送配置已保存", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // 测试各通知渠道（测试通过后自动勾选启用并保存，防止“测通了但忘点保存”）
+    $$("button[data-test-channel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const channel = btn.dataset.testChannel;
+        btn.disabled = true;
+        try {
+          const draft = collectNotifyDraft();
+          await api("notify/test", {
+            method: "POST",
+            body: { channel, notifications: draft },
+          });
+          // 测试成功后自动启用该渠道并保存整份推送配置
+          if (draft[channel]) draft[channel].enabled = true;
+          const res = await api("config", { method: "PUT", body: { notifications: draft } });
+          state.config = res.config;
+          setDirty("notify", false);
+          fillNotifyForm();
+          showToast(`测试推送成功，已自动启用并保存（${channel}）`, "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    $("#filter-alerts-only").addEventListener("change", renderEvents);
+
+    $("#btn-cleanup-fp").addEventListener("click", async () => {
+      try {
+        const res = await api("fingerprint/cleanup", { method: "POST" });
+        showToast(`已清理 ${res.deleted} 条旧指纹记录（当前剩余 ${res.total} 条）`, "ok");
+        await loadBootstrap(true);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("#btn-clear-events").addEventListener("click", async () => {
+      try {
+        await api("events/clear", { method: "POST" });
+        showToast("日志已清空");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+  }
+
+  // 启动
+  bindEvents();
+  setInterval(() => {
+    if (state.config && state.runtime) {
+      renderKpis();
+      renderRecheckQueue();
+    }
+  }, 15000);
+  window.guardBridge?.ready?.finally(() => {
+    loadBootstrap(false);
+    connectSSE();
+  });
+})();

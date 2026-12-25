@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      id="magpie-static-service-refresh"
+      http-equiv="refresh"
+      content="6;url=http://127.0.0.1:3489/?uiOrigin=http://127.0.0.1:3489"
+    />
+    <title>Fingerprint Guard</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-content: center;
+        font: 14px/1.7 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+        background: var(--magpie-bg, Canvas);
+        color: var(--magpie-fg, CanvasText);
+      }
+      main {
+        max-width: 440px;
+        padding: 32px;
+      }
+      p {
+        color: var(--magpie-muted, GrayText);
+      }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 6px;
+      }
+      button {
+        margin-top: 8px;
+        padding: 6px 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <strong id="title">指纹哨兵</strong>
+      <p id="status" aria-live="polite">正在连接指纹哨兵服务…</p>
+      <section id="static-fallback" aria-label="Manual recovery">
+        <p>
+          <a id="static-service-link" href="http://127.0.0.1:3489/?uiOrigin=http://127.0.0.1:3489"
+            >http://127.0.0.1:3489/</a
+          >
+        </p>
+      </section>
+      <div id="fallback" hidden>
+        <input id="service-url" readonly aria-label="Guard service URL" />
+        <button id="copy-service-url" type="button">复制地址</button>
+      </div>
+    </main>
+    <script src="_magpie/bridge.js"></script>
+    <script src="boot.js"></script>
+  </body>
+</html>

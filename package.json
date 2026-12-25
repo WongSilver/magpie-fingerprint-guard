@@ -1,0 +1,61 @@
+{
+  "name": "magpie-fingerprint-guard",
+  "version": "0.1.0",
+  "description": "Scheduled model fingerprint patrol, second-confirmation, alert notifications, and automatic account circuit breaker for Magpie (delegates detection to the installed Fingerprint plugin).",
+  "type": "module",
+  "license": "MIT",
+  "author": "WongSilver",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WongSilver/magpie-fingerprint-guard.git"
+  },
+  "homepage": "https://github.com/WongSilver/magpie-fingerprint-guard#readme",
+  "bugs": {
+    "url": "https://github.com/WongSilver/magpie-fingerprint-guard/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "fingerprint",
+    "model-detection",
+    "circuit-breaker",
+    "monitoring"
+  ],
+  "main": "src/plugin.js",
+  "files": [
+    "src",
+    "ui",
+    "page",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "bun": ">=1.4.2"
+  },
+  "scripts": {
+    "start": "bun src/cli.js",
+    "test": "bun test"
+  },
+  "magpie": {
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTY4NzdkIiBzdHJva2Utd2lkdGg9IjEuNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj4KICA8cGF0aCBkPSJNMTIgMkw0IDV2NmMwIDUuMiAzLjQgOS44IDggMTEgNC42LTEuMiA4LTUuOCA4LTExVjVsLTgtM3oiLz4KICA8cGF0aCBkPSJNOSAxMmEzIDMgMCAwIDEgNiAwYzAgMi4yLS43IDQuMS0xLjkgNS41Ii8+CiAgPHBhdGggZD0iTTEyIDEyYzAgMS43LS40IDMuMi0xLjIgNC4zIi8+Cjwvc3ZnPgo=",
+    "page": {
+      "title": "Fingerprint Guard",
+      "titles": {
+        "zh": "指纹哨兵",
+        "zh-TW": "指紋哨兵"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3489,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3489,
+      "fingerprintPort": 3488
+    },
+    "permissions": []
+  }
+}
