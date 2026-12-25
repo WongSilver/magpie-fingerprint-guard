@@ -17,62 +17,70 @@ export function createDefaultConfig() {
     // 巡检调度
     schedule: {
       enabled: true,
-      intervalMinutes: 120, // 默认每 2 小时巡检一轮
-      onlyWorkHours: false, // 是否仅在指定时段巡检
+      intervalMinutes: 120,
+      onlyWorkHours: false,
       workStartHour: 8,
       workEndHour: 22,
-      workDaysOnly: false, // 是否仅工作日（周一~周五）
-      delayBetweenTargetsSec: 5, // 账号之间间隔秒数，避免瞬间打满上游
+      workDaysOnly: false,
+      delayBetweenTargetsSec: 5,
     },
     // 检测与判定规则
     detection: {
-      confidenceThreshold: 70, // 置信度 >= 70% 判定疑似降智
+      confidenceThreshold: 70,
       sampleParallel: 3,
       deadlineSeconds: 300,
       api: "auto",
       effort: "",
       serviceTier: "default",
       strict: false,
-      onlyEnabledAccounts: true, // 默认仅巡检启用中的账号
-      maxFingerprintHistory: 120, // 自动清理 page-fingerprint 历史上限（硬限制 200）
+      onlyEnabledAccounts: true,
+      maxFingerprintHistory: 120,
       autoCleanFingerprintHistory: true,
     },
-    // 监控目标列表：不硬编码未来模型，由页面从已安装的模型指纹插件动态读取与勾选
-    targets: [
-      // 示例结构:
-      // {
-      //   id: "rule-codex-main",
-      //   enabled: true,
-      //   provider: "codex",
-      //   model: "codex/gpt-6.3-astra",
-      //   accountScope: "all_enabled", // "all_enabled" | "selected"
-      //   accounts: [],
-      //   allowedPredictions: [] // 可选等价/别名模型白名单
-      // }
-    ],
+    // 监控目标列表
+    targets: [],
     // 二次确认策略
     recheck: {
       enabled: true,
-      delayMinutes: 3, // 二次确认默认间隔 3 分钟
+      delayMinutes: 3,
     },
     // 自动熔断策略
     fuse: {
       enabled: true,
-      minActiveAccounts: 1, // 保底：池中最少保留 1 个启用中的账号
-      durationHours: 0, // 0 = 停用直到手动恢复；>0 = 冷却 N 小时后 Magpie 自动恢复
-      alertCooldownMinutes: 60, // 同一账号同一模型告警去重冷却时间
+      minActiveAccounts: 1,
+      durationHours: 0,
+      alertCooldownMinutes: 60,
     },
-    // 连接设置（留空即全自动发现本机已安装服务）
+    // 熔断账号冷却自动复测
+    cooldownRecheck: {
+      enabled: true,
+      intervalHours: 12, // 默认每 12 小时复测一次已熔断账号
+      autoRestore: false, // 默认测出恢复后仅发通知让你手动点恢复；开启则自动重新启用
+    },
+    // 零额度速度/模型突变预检（提前触发指纹精测）
+    speedWatch: {
+      enabled: true,
+      intervalMinutes: 20, // 每 20 分钟扫描一次 usage.jsonl 尾部流量
+      spikePercent: 25, // 吐字速度较基线飙升 >= 25% 触发精测
+      minRecentSamples: 8, // 近期 45 分钟至少 8 条有效回复才计算
+      cooldownMinutes: 60, // 同一账号 60 分钟内最多提前触发一次
+    },
+    // 每日巡检简报
+    digest: {
+      enabled: false,
+      hour: 9, // 默认北京时间 09:00 推送前 24 小时简报
+    },
+    // 连接设置（留空即自动发现）
     connection: {
-      fingerprintUrl: "", // 留空自动读取 page-fingerprint 插件端口 (默认 http://127.0.0.1:3488)
-      magpieWebUrl: "", // 留空自动发现本机 Magpie Web 地址 (如 http://127.0.0.1:20800)
-      magpieWebKey: "", // 留空自动继承 MAGPIE_WEB_KEY 环境变量
+      fingerprintUrl: "",
+      magpieWebUrl: "",
+      magpieWebKey: "",
     },
     // 通知渠道
     notifications: {
-      notifyOnSuspect: false, // 首次疑似降智是否先发预警（默认仅二次确认后发正式告警）
-      notifyOnFalsePositive: false, // 复测恢复正常时是否发通知
-      notifyOnError: false, // 采样网络失败/超时时是否发通知
+      notifyOnSuspect: false,
+      notifyOnFalsePositive: false,
+      notifyOnError: false,
       dingtalk: {
         enabled: false,
         webhook: "",
@@ -88,6 +96,22 @@ export function createDefaultConfig() {
         enabled: false,
         webhook: "",
         secret: "",
+      },
+      telegram: {
+        enabled: false,
+        botToken: "",
+        chatId: "",
+        apiBase: "", // 可选反代，留空默认 https://api.telegram.org
+      },
+      discord: {
+        enabled: false,
+        webhook: "",
+      },
+      bark: {
+        enabled: false,
+        server: "https://api.day.app",
+        deviceKey: "",
+        group: "FingerprintGuard",
       },
       webhook: {
         enabled: false,
@@ -120,13 +144,35 @@ function mergeSecret(incoming, existing) {
 
 export function normalizeConfig(input, existing = null) {
   const def = createDefaultConfig();
-  const prev = existing || def;
+  const prev = existing
+    ? {
+        ...def,
+        ...existing,
+        cooldownRecheck: { ...def.cooldownRecheck, ...(existing.cooldownRecheck || {}) },
+        speedWatch: { ...def.speedWatch, ...(existing.speedWatch || {}) },
+        digest: { ...def.digest, ...(existing.digest || {}) },
+        notifications: {
+          ...def.notifications,
+          ...(existing.notifications || {}),
+          dingtalk: { ...def.notifications.dingtalk, ...(existing.notifications?.dingtalk || {}) },
+          wecom: { ...def.notifications.wecom, ...(existing.notifications?.wecom || {}) },
+          feishu: { ...def.notifications.feishu, ...(existing.notifications?.feishu || {}) },
+          telegram: { ...def.notifications.telegram, ...(existing.notifications?.telegram || {}) },
+          discord: { ...def.notifications.discord, ...(existing.notifications?.discord || {}) },
+          bark: { ...def.notifications.bark, ...(existing.notifications?.bark || {}) },
+          webhook: { ...def.notifications.webhook, ...(existing.notifications?.webhook || {}) },
+        },
+      }
+    : def;
   const src = input && typeof input === "object" ? input : {};
 
   const s = src.schedule || {};
   const d = src.detection || {};
   const r = src.recheck || {};
   const f = src.fuse || {};
+  const cr = src.cooldownRecheck || {};
+  const sw = src.speedWatch || {};
+  const dg = src.digest || {};
   const c = src.connection || {};
   const n = src.notifications || {};
 
@@ -213,6 +259,22 @@ export function normalizeConfig(input, existing = null) {
         def.fuse.alertCooldownMinutes,
       ),
     },
+    cooldownRecheck: {
+      enabled: cr.enabled !== undefined ? Boolean(cr.enabled) : prev.cooldownRecheck.enabled,
+      intervalHours: clampNum(cr.intervalHours ?? prev.cooldownRecheck.intervalHours, 1, 168, def.cooldownRecheck.intervalHours),
+      autoRestore: cr.autoRestore !== undefined ? Boolean(cr.autoRestore) : prev.cooldownRecheck.autoRestore,
+    },
+    speedWatch: {
+      enabled: sw.enabled !== undefined ? Boolean(sw.enabled) : prev.speedWatch.enabled,
+      intervalMinutes: clampInt(sw.intervalMinutes ?? prev.speedWatch.intervalMinutes, 5, 240, def.speedWatch.intervalMinutes),
+      spikePercent: clampInt(sw.spikePercent ?? prev.speedWatch.spikePercent, 10, 200, def.speedWatch.spikePercent),
+      minRecentSamples: clampInt(sw.minRecentSamples ?? prev.speedWatch.minRecentSamples, 3, 100, def.speedWatch.minRecentSamples),
+      cooldownMinutes: clampInt(sw.cooldownMinutes ?? prev.speedWatch.cooldownMinutes, 10, 1440, def.speedWatch.cooldownMinutes),
+    },
+    digest: {
+      enabled: dg.enabled !== undefined ? Boolean(dg.enabled) : prev.digest.enabled,
+      hour: clampInt(dg.hour ?? prev.digest.hour, 0, 23, def.digest.hour),
+    },
     connection: {
       fingerprintUrl:
         c.fingerprintUrl !== undefined ? String(c.fingerprintUrl).trim().replace(/\/+$/, "") : prev.connection.fingerprintUrl,
@@ -248,6 +310,31 @@ export function normalizeConfig(input, existing = null) {
         webhook: mergeSecret(n.feishu?.webhook, prev.notifications.feishu.webhook),
         secret: mergeSecret(n.feishu?.secret, prev.notifications.feishu.secret),
       },
+      telegram: {
+        enabled:
+          n.telegram?.enabled !== undefined ? Boolean(n.telegram.enabled) : prev.notifications.telegram.enabled,
+        botToken: mergeSecret(n.telegram?.botToken, prev.notifications.telegram.botToken),
+        chatId:
+          n.telegram?.chatId !== undefined ? String(n.telegram.chatId).trim() : prev.notifications.telegram.chatId,
+        apiBase:
+          n.telegram?.apiBase !== undefined
+            ? String(n.telegram.apiBase).trim().replace(/\/+$/, "")
+            : prev.notifications.telegram.apiBase,
+      },
+      discord: {
+        enabled: n.discord?.enabled !== undefined ? Boolean(n.discord.enabled) : prev.notifications.discord.enabled,
+        webhook: mergeSecret(n.discord?.webhook, prev.notifications.discord.webhook),
+      },
+      bark: {
+        enabled: n.bark?.enabled !== undefined ? Boolean(n.bark.enabled) : prev.notifications.bark.enabled,
+        server:
+          n.bark?.server !== undefined
+            ? String(n.bark.server).trim().replace(/\/+$/, "") || "https://api.day.app"
+            : prev.notifications.bark.server,
+        deviceKey: mergeSecret(n.bark?.deviceKey, prev.notifications.bark.deviceKey),
+        group:
+          n.bark?.group !== undefined ? String(n.bark.group).trim() : prev.notifications.bark.group,
+      },
       webhook: {
         enabled: n.webhook?.enabled !== undefined ? Boolean(n.webhook.enabled) : prev.notifications.webhook.enabled,
         url: mergeSecret(n.webhook?.url, prev.notifications.webhook.url),
@@ -266,17 +353,33 @@ export function sanitizeConfigForUI(cfg) {
   const mask = (v) => (v ? MASKED_PLACEHOLDER : "");
   clone.connection.magpieWebKey = mask(clone.connection.magpieWebKey);
   clone.connection._hasMagpieWebKey = Boolean(cfg.connection.magpieWebKey);
+
   clone.notifications.dingtalk.webhook = mask(clone.notifications.dingtalk.webhook);
   clone.notifications.dingtalk.secret = mask(clone.notifications.dingtalk.secret);
   clone.notifications.dingtalk._configured = Boolean(cfg.notifications.dingtalk.webhook);
+
   clone.notifications.wecom.webhook = mask(clone.notifications.wecom.webhook);
   clone.notifications.wecom._configured = Boolean(cfg.notifications.wecom.webhook);
+
   clone.notifications.feishu.webhook = mask(clone.notifications.feishu.webhook);
   clone.notifications.feishu.secret = mask(clone.notifications.feishu.secret);
   clone.notifications.feishu._configured = Boolean(cfg.notifications.feishu.webhook);
+
+  clone.notifications.telegram.botToken = mask(clone.notifications.telegram.botToken);
+  clone.notifications.telegram._configured = Boolean(
+    cfg.notifications.telegram.botToken && cfg.notifications.telegram.chatId,
+  );
+
+  clone.notifications.discord.webhook = mask(clone.notifications.discord.webhook);
+  clone.notifications.discord._configured = Boolean(cfg.notifications.discord.webhook);
+
+  clone.notifications.bark.deviceKey = mask(clone.notifications.bark.deviceKey);
+  clone.notifications.bark._configured = Boolean(cfg.notifications.bark.deviceKey);
+
   clone.notifications.webhook.url = mask(clone.notifications.webhook.url);
   clone.notifications.webhook.secret = mask(clone.notifications.webhook.secret);
   clone.notifications.webhook._configured = Boolean(cfg.notifications.webhook.url);
+
   return clone;
 }
 
@@ -316,7 +419,7 @@ export class ConfigStore {
     try {
       fs.chmodSync(this.filePath, 0o600);
     } catch {
-      // Windows does not enforce POSIX chmod
+      // ignore on Windows
     }
     return this.config;
   }

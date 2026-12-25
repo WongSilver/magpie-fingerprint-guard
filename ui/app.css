@@ -723,6 +723,17 @@ select:focus {
   color: var(--fg);
 }
 
+.banner.danger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: color-mix(in srgb, var(--red) 12%, var(--card));
+  border-color: color-mix(in srgb, var(--red) 45%, transparent);
+  color: var(--fg);
+}
+
 .banner code {
   font-family: var(--code);
   font-size: 12px;

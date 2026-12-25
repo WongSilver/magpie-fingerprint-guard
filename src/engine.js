@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { dispatchNotifications } from "./notifier.js";
+import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
+import { scanUsageSpeed } from "./speed-watch.js";
 
 function norm(s) {
   return String(s || "").trim().toLowerCase();
@@ -45,7 +46,6 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
 
 /**
  * 根据已安装 page-fingerprint 插件返回的 Job 对象进行降智判定。
- * 绝不硬编码具体模型名称，自动适配未来新增模型与参考库更新。
  */
 export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 70, allowedPredictions = [] } = {}) {
   const jobId = job?.id || "";
@@ -159,7 +159,7 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
 export function isWithinScheduleWindow(scheduleCfg, now = new Date()) {
   if (!scheduleCfg) return true;
   if (scheduleCfg.workDaysOnly) {
-    const day = now.getDay(); // 0=Sun, 6=Sat
+    const day = now.getDay();
     if (day === 0 || day === 6) return false;
   }
   if (scheduleCfg.onlyWorkHours) {
@@ -169,11 +169,24 @@ export function isWithinScheduleWindow(scheduleCfg, now = new Date()) {
     if (start < end) {
       if (hour < start || hour >= end) return false;
     } else if (start > end) {
-      // 跨午夜时段，例如 22:00 - 06:00
       if (hour < start && hour >= end) return false;
     }
   }
   return true;
+}
+
+function getBeijingHour(now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: process.env.MAGPIE_GUARD_TZ || "Asia/Shanghai",
+      hour: "2-digit",
+      hour12: false,
+    }).formatToParts(now);
+    const h = Number(parts.find((p) => p.type === "hour")?.value);
+    return Number.isFinite(h) ? h % 24 : now.getHours();
+  } catch {
+    return now.getHours();
+  }
 }
 
 function stateKey(provider, account, model) {
@@ -185,18 +198,31 @@ function fuseKey(provider, account) {
 }
 
 export class GuardEngine extends EventEmitter {
-  constructor({ configStore, stateStore, fpClient, magpieClient, notifyFn = dispatchNotifications }) {
+  constructor({
+    configStore,
+    stateStore,
+    fpClient,
+    magpieClient,
+    notifyFn = dispatchNotifications,
+    scanSpeedFn = scanUsageSpeed,
+  }) {
     super();
     this.configStore = configStore;
     this.stateStore = stateStore;
     this.fpClient = fpClient;
     this.magpieClient = magpieClient;
     this.notifyFn = notifyFn;
+    this.scanSpeedFn = scanSpeedFn;
 
     this.patrolTimer = null;
     this.nextPatrolAt = null;
-    this.pendingRechecks = new Map(); // key -> { timer, dueAt, meta }
-    this.runningTask = null; // { type, startedAt, current, progress, total, abortController }
+    this.cooldownTimer = null;
+    this.speedTimer = null;
+    this.digestTimer = null;
+
+    this.latestSpeedMetrics = {};
+    this.pendingRechecks = new Map();
+    this.runningTask = null;
     this.queue = Promise.resolve();
     this.stopped = false;
   }
@@ -205,14 +231,9 @@ export class GuardEngine extends EventEmitter {
     this.emit("update", { reason, at: new Date().toISOString() });
   }
 
-  /**
-   * 首次运行且无配置文件时，自动发现当前已启用的主要订阅模型（如 codex 主模型）预置一条规则，
-   * 绝不硬编码模型名，也绝不覆盖用户手动保存过的配置。
-   */
   async ensureInitialRuleIfFirstRun() {
     const cfg = this.configStore.get();
     if (cfg.targets.length > 0) return;
-    // 如果配置文件已存在磁盘上，尊重用户的空列表
     try {
       const fs = await import("node:fs");
       if (fs.existsSync(this.configStore.filePath)) return;
@@ -228,7 +249,6 @@ export class GuardEngine extends EventEmitter {
       const autoTargets = [];
       for (const p of providers) {
         if (!p.accounts.length) continue;
-        // 优先取该供应商已勾选的第一个模型（如 codex/gpt-6.3-astra）
         const firstChosen = p.chosenModels?.[0];
         const candidateId = firstChosen
           ? firstChosen.includes("/")
@@ -252,7 +272,7 @@ export class GuardEngine extends EventEmitter {
         this.configStore.save({ targets: autoTargets });
       }
     } catch {
-      // 首次探测失败忽略，用户可在页面手动添加
+      // ignore
     }
   }
 
@@ -261,16 +281,23 @@ export class GuardEngine extends EventEmitter {
     this.ensureInitialRuleIfFirstRun()
       .catch(() => {})
       .finally(() => {
-        if (!this.stopped) this.reschedulePatrol();
+        if (!this.stopped) {
+          this.rescheduleAll();
+          // 启动后先静默刷一次速度指标用于 UI 展示（不主动触发指纹检测）
+          this.refreshSpeedMetricsOnly();
+        }
       });
   }
 
   stop() {
     this.stopped = true;
-    if (this.patrolTimer) {
-      clearTimeout(this.patrolTimer);
-      this.patrolTimer = null;
+    for (const t of [this.patrolTimer, this.cooldownTimer, this.speedTimer, this.digestTimer]) {
+      if (t) clearTimeout(t);
     }
+    this.patrolTimer = null;
+    this.cooldownTimer = null;
+    this.speedTimer = null;
+    this.digestTimer = null;
     this.nextPatrolAt = null;
     for (const item of this.pendingRechecks.values()) {
       clearTimeout(item.timer);
@@ -279,6 +306,11 @@ export class GuardEngine extends EventEmitter {
     if (this.runningTask?.abortController) {
       this.runningTask.abortController.abort();
     }
+  }
+
+  rescheduleAll() {
+    this.reschedulePatrol();
+    this.rescheduleAuxTimers();
   }
 
   reschedulePatrol() {
@@ -299,7 +331,6 @@ export class GuardEngine extends EventEmitter {
     if (Number.isFinite(last)) {
       const elapsed = Date.now() - last;
       if (elapsed >= intervalMs) {
-        // 超过周期：延迟 60 秒后开始，给 Magpie 和指纹插件启动留足缓冲
         delayMs = 60 * 1000;
       } else {
         delayMs = Math.max(15 * 1000, intervalMs - elapsed);
@@ -315,6 +346,486 @@ export class GuardEngine extends EventEmitter {
     }, delayMs);
     if (typeof this.patrolTimer.unref === "function") this.patrolTimer.unref();
     this.emitUpdate("schedule");
+  }
+
+  rescheduleAuxTimers() {
+    if (this.cooldownTimer) {
+      clearInterval(this.cooldownTimer);
+      this.cooldownTimer = null;
+    }
+    if (this.speedTimer) {
+      clearInterval(this.speedTimer);
+      this.speedTimer = null;
+    }
+    if (this.digestTimer) {
+      clearInterval(this.digestTimer);
+      this.digestTimer = null;
+    }
+    if (this.stopped) return;
+
+    const cfg = this.configStore.get();
+
+    // 1. 熔断账号冷却自动复测检查器（每 15 分钟检查是否到达冷却复测间隔）
+    if (cfg.cooldownRecheck?.enabled) {
+      this.cooldownTimer = setInterval(() => {
+        this.runDueCooldownRechecks().catch((err) => {
+          console.warn(`[fingerprint-guard] Cooldown recheck error: ${err?.message || err}`);
+        });
+      }, 15 * 60 * 1000);
+      if (typeof this.cooldownTimer.unref === "function") this.cooldownTimer.unref();
+    }
+
+    // 2. 零额度速度/模型突变旁路监听
+    if (cfg.speedWatch?.enabled) {
+      const ms = Math.max(5, cfg.speedWatch.intervalMinutes || 20) * 60 * 1000;
+      this.speedTimer = setInterval(() => {
+        this.runSpeedWatchScan().catch((err) => {
+          console.warn(`[fingerprint-guard] Speed watch error: ${err?.message || err}`);
+        });
+      }, ms);
+      if (typeof this.speedTimer.unref === "function") this.speedTimer.unref();
+    }
+
+    // 3. 每日巡检简报检查器（每 5 分钟检查北京时间是否到达指定小时）
+    if (cfg.digest?.enabled) {
+      this.digestTimer = setInterval(() => {
+        this.maybeSendDailyDigest().catch((err) => {
+          console.warn(`[fingerprint-guard] Daily digest error: ${err?.message || err}`);
+        });
+      }, 5 * 60 * 1000);
+      if (typeof this.digestTimer.unref === "function") this.digestTimer.unref();
+    }
+  }
+
+  refreshSpeedMetricsOnly() {
+    try {
+      const cfg = this.configStore.get();
+      const { metrics } = this.scanSpeedFn({
+        spikePercent: cfg.speedWatch?.spikePercent ?? 25,
+        minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
+      });
+      this.latestSpeedMetrics = metrics || {};
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * 零额度速度与模型漂移扫描：一旦发现启用中的被监控账号吐字速度骤升或后端模型名漂移，立刻触发提前指纹精测
+   */
+  async runSpeedWatchScan() {
+    const cfg = this.configStore.get();
+    if (!cfg.speedWatch?.enabled) return { scanned: false, triggered: [] };
+
+    const { metrics, anomalies } = this.scanSpeedFn({
+      spikePercent: cfg.speedWatch.spikePercent,
+      minRecentSamples: cfg.speedWatch.minRecentSamples,
+    });
+    this.latestSpeedMetrics = metrics || {};
+    this.stateStore.state.lastSpeedScanAt = new Date().toISOString();
+    this.stateStore.save();
+
+    if (!anomalies || anomalies.length === 0) {
+      this.emitUpdate("speed_scan");
+      return { scanned: true, triggered: [] };
+    }
+
+    const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
+    if (enabledRules.length === 0) return { scanned: true, triggered: [] };
+
+    let subProviders = [];
+    try {
+      subProviders = await this.magpieClient.getSubscriptionProviders();
+    } catch {
+      subProviders = [];
+    }
+    const enabledAccountSet = new Set();
+    for (const p of subProviders) {
+      for (const a of p.accounts || []) {
+        if (a.enabled) enabledAccountSet.add(`${p.id}::${norm(a.user)}`);
+      }
+    }
+
+    const cooldownMs = (cfg.speedWatch.cooldownMinutes || 60) * 60 * 1000;
+    const triggered = [];
+
+    for (const anom of anomalies) {
+      // 查找覆盖该 (provider, modelBase) 的监控规则
+      const rule = enabledRules.find(
+        (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
+      );
+      if (!rule) continue;
+      if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) {
+        continue;
+      }
+      if (rule.accountScope === "selected" && rule.accounts.length > 0) {
+        if (!rule.accounts.some((x) => norm(x) === norm(anom.account))) continue;
+      }
+
+      const key = stateKey(anom.provider, anom.account, rule.model);
+      if (this.pendingRechecks.has(key)) continue;
+
+      const lastTrig = this.stateStore.state.speedTriggerCooldowns[key]
+        ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key])
+        : 0;
+      if (Date.now() - lastTrig < cooldownMs) continue;
+
+      this.stateStore.state.speedTriggerCooldowns[key] = new Date().toISOString();
+      this.stateStore.addEvent({
+        type: "speed_anomaly_triggered",
+        level: "warning",
+        provider: anom.provider,
+        account: anom.account,
+        model: rule.model,
+        title: `速度/模型异常，提前触发指纹精测：${anom.account}`,
+        detail: anom.reason,
+      });
+      triggered.push({ provider: anom.provider, account: anom.account, model: rule.model, reason: anom.reason });
+
+      // 异步加入串行队列立刻做指纹精测（不阻塞循环）
+      this.runSingleCheckNow({
+        provider: anom.provider,
+        account: anom.account,
+        model: rule.model,
+        allowFuse: true,
+        trigger: "speed_watch",
+      }).catch(() => {});
+    }
+
+    this.emitUpdate("speed_scan");
+    return { scanned: true, triggered };
+  }
+
+  /**
+   * 熔断账号冷却自动复测：到达冷却间隔后自动测 1 次指纹，恢复真模型后发通知（可选自动重新启用）
+   */
+  async runDueCooldownRechecks({ force = false } = {}) {
+    const cfg = this.configStore.get();
+    if (!force && !cfg.cooldownRecheck?.enabled) return [];
+
+    if (typeof this.fpClient?.checkHealth === "function") {
+      const fpHealth = await this.fpClient.checkHealth();
+      if (!fpHealth?.ok) return [];
+    }
+
+    let subProviders = [];
+    try {
+      subProviders = await this.magpieClient.getSubscriptionProviders();
+    } catch {
+      return [];
+    }
+
+    const intervalMs = Math.max(1, Number(cfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
+    const checked = [];
+
+    for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
+      if (!rec || rec.restoredAt) continue;
+
+      const pInfo = subProviders.find((p) => p.id === rec.provider);
+      const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
+      // 如果账号已被人在 Magpie 中手动恢复，自动同步状态
+      if (accInfo?.enabled) {
+        rec.restoredAt = new Date().toISOString();
+        this.stateStore.state.fusedAccounts[fk] = rec;
+        this.stateStore.save();
+        continue;
+      }
+
+      const lastTs = Date.parse(rec.lastCooldownCheckAt || rec.fusedAt || "");
+      if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) {
+        continue;
+      }
+
+      const outcome = await this.enqueue(async () => {
+        const abortController = new AbortController();
+        this.runningTask = {
+          type: "cooldown_recheck",
+          startedAt: new Date().toISOString(),
+          total: 1,
+          progress: 0,
+          current: { provider: rec.provider, account: rec.account, model: rec.model },
+          abortController,
+        };
+        this.emitUpdate("cooldown_start");
+        try {
+          const rule = (cfg.targets || []).find((r) => r.model === rec.model && r.provider === rec.provider) || {
+            provider: rec.provider,
+            model: rec.model,
+            allowedPredictions: [],
+          };
+          return await this.executeCooldownCheck(
+            {
+              rule,
+              provider: rec.provider,
+              providerName: rec.providerName || pInfo?.name || rec.provider,
+              agent: rec.agent || pInfo?.agent || rec.provider,
+              account: rec.account,
+              model: rec.model,
+            },
+            fk,
+            abortController.signal,
+          );
+        } finally {
+          this.runningTask = null;
+          this.emitUpdate("cooldown_done");
+        }
+      });
+
+      checked.push({ account: rec.account, ...outcome });
+    }
+    return checked;
+  }
+
+  async executeCooldownCheck(item, fk, signal) {
+    const cfg = this.configStore.get();
+    const nowIso = new Date().toISOString();
+    const rec = this.stateStore.state.fusedAccounts[fk];
+    if (!rec) return { status: "skipped" };
+
+    let evaluation;
+    try {
+      const job = await this.fpClient.runSingleDetection(
+        {
+          model: item.model,
+          account: item.account,
+          api: cfg.detection.api,
+          effort: cfg.detection.effort,
+          serviceTier: cfg.detection.serviceTier,
+          strict: cfg.detection.strict,
+          sampleParallel: cfg.detection.sampleParallel,
+          deadlineSeconds: cfg.detection.deadlineSeconds,
+        },
+        { stateStore: this.stateStore, signal },
+      );
+      evaluation = evaluateFingerprintJob(job, item.model, {
+        confidenceThreshold: cfg.detection.confidenceThreshold,
+        allowedPredictions: item.rule?.allowedPredictions || [],
+      });
+      this.stateStore.recordManagedJob(job.id, {
+        outcome: evaluation.verdict,
+        account: item.account,
+        model: item.model,
+      });
+    } catch (err) {
+      rec.lastCooldownCheckAt = nowIso;
+      this.stateStore.save();
+      return { status: "error", error: err?.message || String(err) };
+    }
+
+    rec.lastCooldownCheckAt = nowIso;
+    const key = stateKey(item.provider, item.account, item.model);
+
+    if (evaluation.verdict === "ok") {
+      const autoRestore = Boolean(cfg.cooldownRecheck?.autoRestore);
+      let restored = false;
+      let actionText = "已冷却恢复真模型，可前往「指纹哨兵」一键恢复启用";
+
+      if (autoRestore) {
+        try {
+          await this.magpieClient.enableAccount({ agent: item.agent, user: item.account });
+          rec.restoredAt = nowIso;
+          rec.recoveredReady = false;
+          restored = true;
+          actionText = "已自动重新启用并放回可用池";
+        } catch (err) {
+          rec.recoveredReady = true;
+          actionText = `已恢复真模型，但自动启用失败（${err?.message || err}），请手动恢复`;
+        }
+      } else {
+        rec.recoveredReady = true;
+        rec.recoveredAt = nowIso;
+      }
+
+      this.stateStore.state.accountStates[key] = {
+        ...(this.stateStore.state.accountStates[key] || {}),
+        provider: item.provider,
+        providerName: item.providerName,
+        agent: item.agent,
+        account: item.account,
+        model: item.model,
+        status: restored ? "healthy" : "recovered_ready",
+        lastCheckedAt: nowIso,
+        lastPrediction: evaluation.prediction,
+        lastProbability: evaluation.probability,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+        consecutiveDegraded: 0,
+      };
+
+      const shouldNotify = restored || !rec.recoveryNotifiedAt;
+      let notifyResults = [];
+      if (shouldNotify) {
+        rec.recoveryNotifiedAt = nowIso;
+        notifyResults = await this.notifyFn(cfg.notifications, {
+          type: "cooldown_recovered",
+          level: "success",
+          at: nowIso,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          prediction: evaluation.prediction,
+          probability: evaluation.probability,
+          jobId: evaluation.jobId,
+          title: restored ? "✅ 熔断账号已冷却恢复并自动启用" : "✅ 熔断账号已冷却恢复（可手动启用）",
+          shortAction: actionText,
+        }).catch(() => []);
+      }
+
+      this.stateStore.addEvent({
+        type: restored ? "cooldown_auto_restored" : "cooldown_recovered",
+        level: "success",
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        prediction: evaluation.prediction,
+        probability: evaluation.probability,
+        jobId: evaluation.jobId,
+        notifyResults,
+        title: restored ? `冷却复测恢复并已自动启用：${item.account}` : `冷却复测已恢复真模型：${item.account}`,
+        detail: `${evaluation.reason}；${actionText}`,
+      });
+      return { status: "recovered", restored, evaluation };
+    }
+
+    // 仍然降智：静默记录，不打扰群通知
+    rec.recoveredReady = false;
+    this.stateStore.state.accountStates[key] = {
+      ...(this.stateStore.state.accountStates[key] || {}),
+      lastCheckedAt: nowIso,
+      lastPrediction: evaluation.prediction,
+      lastProbability: evaluation.probability,
+      lastJobId: evaluation.jobId,
+      lastReason: evaluation.reason,
+    };
+    this.stateStore.addEvent({
+      type: "cooldown_still_degraded",
+      level: "info",
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      prediction: evaluation.prediction,
+      probability: evaluation.probability,
+      jobId: evaluation.jobId,
+      title: `冷却复测仍处于降智（继续静置）：${item.account}`,
+      detail: evaluation.reason,
+    });
+    return { status: evaluation.verdict, evaluation };
+  }
+
+  /**
+   * 检测同一供应商下 60 分钟内是否出现 >= 2 个不同账号并发降智（疑似代理/IP 风控）
+   */
+  detectConcurrentProxyRisk(provider, currentAccount, nowMs = Date.now(), windowMs = 60 * 60 * 1000) {
+    const affected = new Set();
+    if (currentAccount) affected.add(norm(currentAccount));
+    for (const st of Object.values(this.stateStore.state.accountStates || {})) {
+      if (!st || st.provider !== provider || !st.account) continue;
+      if (!["degraded", "suspect"].includes(st.status)) continue;
+      const t = Date.parse(st.lastCheckedAt || "");
+      if (Number.isFinite(t) && nowMs - t <= windowMs) {
+        affected.add(norm(st.account));
+      }
+    }
+    if (affected.size < 2) return null;
+
+    const accounts = [...affected];
+    const hint = `⚠️ 同供应商 ${accounts.length} 个账号并发降智，疑似共用出口代理/IP 触发风控，请优先排查节点`;
+    this.stateStore.state.proxyRiskAlerts[provider] = {
+      at: new Date(nowMs).toISOString(),
+      provider,
+      count: accounts.length,
+      accounts,
+      hint,
+    };
+    this.stateStore.save();
+    return { count: accounts.length, accounts, hint };
+  }
+
+  /**
+   * 构造并发送每日极简巡检简报
+   */
+  async sendDailyDigest({ trigger = "schedule", now = new Date() } = {}) {
+    const cfg = this.configStore.get();
+    const nowIso = now.toISOString();
+    const cutoff = now.getTime() - 24 * 60 * 60 * 1000;
+    const recentEvents = (this.stateStore.state.events || []).filter((e) => Date.parse(e.at || "") >= cutoff);
+
+    let okCount = 0;
+    let degradedCount = 0;
+    let fusedCount = 0;
+    let recoveredCount = 0;
+    for (const e of recentEvents) {
+      if (e.type === "check_ok" || e.type === "recheck_recovered") okCount++;
+      else if (e.type === "account_fused") {
+        degradedCount++;
+        fusedCount++;
+      } else if (e.type === "confirmed_degraded") degradedCount++;
+      else if (e.type === "cooldown_recovered" || e.type === "cooldown_auto_restored") recoveredCount++;
+    }
+    const totalChecks = okCount + degradedCount;
+
+    let enabledTotal = 0;
+    let pausedTotal = 0;
+    let lowestQuota = null;
+    try {
+      const subs = await this.magpieClient.getSubscriptionProviders();
+      for (const p of subs) {
+        for (const a of p.accounts || []) {
+          if (a.enabled) enabledTotal++;
+          else pausedTotal++;
+          for (const w of a.quotas || []) {
+            if (w.remaining !== null && (!lowestQuota || w.remaining < lowestQuota.remaining)) {
+              lowestQuota = { account: a.user, window: w.name, remaining: w.remaining };
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    const activeFused = Object.values(this.stateStore.state.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
+    const customLines = [
+      `**近 24 小时**：检测 ${totalChecks} 次（正常 ${okCount} · 降智 ${degradedCount} · 熔断 ${fusedCount}${recoveredCount ? ` · 恢复 ${recoveredCount}` : ""}）`,
+      `**账号池**：启用中 ${enabledTotal} 个 · 熔断中 ${activeFused} 个（总暂停 ${pausedTotal} 个）`,
+    ];
+    if (lowestQuota) {
+      customLines.push(`**最低额度**：${lowestQuota.account}（${lowestQuota.window} 剩 ${lowestQuota.remaining}%）`);
+    }
+
+    const notifyResults = await this.notifyFn(cfg.notifications, {
+      type: "daily_digest",
+      level: activeFused > 0 ? "warning" : "info",
+      at: nowIso,
+      title: "📊 指纹哨兵每日简报",
+      customLines,
+    }).catch((e) => [{ channel: "dispatch", ok: false, error: e?.message || String(e) }]);
+
+    this.stateStore.state.lastDigestDate = fmtBeijingTime(nowIso, { dateOnly: true });
+    this.stateStore.addEvent({
+      type: "daily_digest",
+      level: "info",
+      trigger,
+      notifyResults,
+      title: "已发送每日巡检简报",
+      detail: customLines.map((l) => l.replaceAll("**", "")).join("；"),
+    });
+    this.emitUpdate("digest_sent");
+    return { ok: true, lines: customLines, notifyResults };
+  }
+
+  async maybeSendDailyDigest(now = new Date()) {
+    const cfg = this.configStore.get();
+    if (!cfg.digest?.enabled) return false;
+    const today = fmtBeijingTime(now.toISOString(), { dateOnly: true });
+    if (this.stateStore.state.lastDigestDate === today) return false;
+    const currentHour = getBeijingHour(now);
+    if (currentHour < Number(cfg.digest.hour ?? 9)) return false;
+    await this.sendDailyDigest({ trigger: "schedule", now });
+    return true;
   }
 
   async runScheduledPatrol() {
@@ -335,9 +846,6 @@ export class GuardEngine extends EventEmitter {
     this.reschedulePatrol();
   }
 
-  /**
-   * 串行任务锁：确保定时巡检、手动巡检、二次确认复测依次执行，绝不与模型指纹单并发冲突。
-   */
   enqueue(fn) {
     const p = this.queue.then(fn, fn);
     this.queue = p.catch(() => {});
@@ -356,7 +864,6 @@ export class GuardEngine extends EventEmitter {
     }
     const providerMap = new Map(subProviders.map((p) => [p.id, p]));
 
-    // 兜底：若 Magpie Web API 不可达，尝试从 page-fingerprint 的 /api/models 拿账号列表
     let fpAccounts = [];
     if (subProviders.length === 0) {
       try {
@@ -410,7 +917,6 @@ export class GuardEngine extends EventEmitter {
             });
           }
         } else {
-          // 非多账号普通 API 渠道：不指定 account 直接测模型
           items.push({
             rule,
             provider: rule.provider,
@@ -431,7 +937,6 @@ export class GuardEngine extends EventEmitter {
       const cfg = this.configStore.get();
       const startedAt = Date.now();
 
-      // 前置防呆：先确认已安装的「模型指纹」插件可用，未安装/未启动时温和跳过不刷错、不熔断
       if (typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) {
@@ -481,7 +986,6 @@ export class GuardEngine extends EventEmitter {
           const item = items[i];
           const key = stateKey(item.provider, item.account, item.model);
 
-          // 若该目标已在等待二次确认，跳过本轮常规探测，交由二次确认定时器收口
           if (this.pendingRechecks.has(key)) {
             summary.suspect++;
             this.runningTask.progress = i + 1;
@@ -508,7 +1012,6 @@ export class GuardEngine extends EventEmitter {
           }
         }
 
-        // 自动清理 page-fingerprint 历史记录防止满 200 上限
         if (cfg.detection.autoCleanFingerprintHistory) {
           await this.fpClient
             .cleanupHistory({
@@ -529,10 +1032,7 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  /**
-   * 对单个账号 + 模型立即发起检测（支持测试已暂停账号是否冷却恢复）
-   */
-  async runSingleCheckNow({ provider, account, model, allowFuse = true }) {
+  async runSingleCheckNow({ provider, account, model, allowFuse = true, trigger = "manual_single" }) {
     return this.enqueue(async () => {
       if (typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
@@ -559,7 +1059,7 @@ export class GuardEngine extends EventEmitter {
 
       const abortController = new AbortController();
       this.runningTask = {
-        type: "single_check",
+        type: trigger === "speed_watch" ? "speed_triggered_check" : "single_check",
         startedAt: new Date().toISOString(),
         total: 1,
         progress: 0,
@@ -579,7 +1079,7 @@ export class GuardEngine extends EventEmitter {
             accountEnabled: accInfo ? accInfo.enabled : true,
             model,
           },
-          { phase: "primary", trigger: "manual_single", allowFuse, signal: abortController.signal },
+          { phase: "primary", trigger, allowFuse, signal: abortController.signal },
         );
 
         if (cfg.detection.autoCleanFingerprintHistory) {
@@ -711,7 +1211,7 @@ export class GuardEngine extends EventEmitter {
 
     const prevState = this.stateStore.state.accountStates[key] || {};
 
-    // Case 1: 检测正常
+    // Case 1: 正常一致
     if (evaluation.verdict === "ok") {
       const wasSuspect = phase === "recheck";
       this.stateStore.state.accountStates[key] = {
@@ -768,7 +1268,7 @@ export class GuardEngine extends EventEmitter {
       return { status: "ok", evaluation };
     }
 
-    // Case 2: 采样报错或置信度不够 -> 保守处理，绝不误杀熔断
+    // Case 2: 出错或置信度不足 -> 保守处理绝不误熔断
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
       this.stateStore.state.accountStates[key] = {
         ...prevState,
@@ -813,16 +1313,15 @@ export class GuardEngine extends EventEmitter {
           providerName: item.providerName,
           account: item.account,
           model: item.model,
-          title: `⚠️ 指纹巡检出错：${item.account || item.model}`,
-          detail: evaluation.reason,
+          title: `⚠️ 指纹巡检出错`,
+          shortAction: evaluation.reason,
         }).catch(() => {});
       }
 
       return { status: evaluation.verdict, evaluation };
     }
 
-    // Case 3: 命中降智 (verdict === "degraded")
-    // 3a. 初次检测且开启了二次确认 -> 排程 N 分钟后复测，暂不熔断
+    // Case 3a: 初次降智且开启二次确认
     if (phase === "primary" && cfg.recheck.enabled) {
       const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso });
       this.stateStore.state.accountStates[key] = {
@@ -841,6 +1340,9 @@ export class GuardEngine extends EventEmitter {
         recheckDueAt: dueAt,
         consecutiveDegraded: (prevState.consecutiveDegraded || 0) + 1,
       };
+
+      const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
+
       this.stateStore.addEvent({
         type: "suspect_degraded",
         level: "warning",
@@ -854,7 +1356,7 @@ export class GuardEngine extends EventEmitter {
         probability: evaluation.probability,
         jobId: evaluation.jobId,
         title: `首次疑似降智，已排程 ${cfg.recheck.delayMinutes} 分钟后二次确认：${item.account || item.model}`,
-        detail: evaluation.reason,
+        detail: evaluation.reason + (proxyRisk ? `；${proxyRisk.hint}` : ""),
       });
 
       if (cfg.notifications.notifyOnSuspect) {
@@ -871,16 +1373,17 @@ export class GuardEngine extends EventEmitter {
           jobId: evaluation.jobId,
           title: `⚠️ 疑似降智（待复测）`,
           shortAction: `${cfg.recheck.delayMinutes} 分钟后自动二次确认，暂未停用`,
+          proxyRiskHint: proxyRisk?.hint || null,
         }).catch(() => {});
       }
 
-      return { status: "suspect", evaluation, recheckDueAt: dueAt };
+      return { status: "suspect", evaluation, recheckDueAt: dueAt, proxyRisk };
     }
 
-    // 3b. 二次确认命中（或未启用二次确认）-> 正式确认降智 -> 自动熔断 + 告警推送
+    // Case 3b: 二次确认命中（或未启用二次确认）-> 确认降智 + 自动熔断 + 代理并发风控检查 + 推送
     const fuseResult = await this.maybeFuseAccount(item, evaluation, { allowFuse, nowIso });
+    const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
 
-    // 判断是否需要推送告警（避免冷却期内刷屏；但新触发熔断必推）
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAlertAt = prevState.lastAlertAt ? Date.parse(prevState.lastAlertAt) : 0;
     const shouldAlert = fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs;
@@ -913,6 +1416,7 @@ export class GuardEngine extends EventEmitter {
             : null,
         shortAction: fuseResult.shortSummary || fuseResult.summary,
         fuseSummary: fuseResult.summary,
+        proxyRiskHint: proxyRisk?.hint || null,
         jobId: evaluation.jobId,
         title: alertTitle,
         detail: evaluation.reason,
@@ -953,24 +1457,25 @@ export class GuardEngine extends EventEmitter {
       jobId: evaluation.jobId,
       fuseAction: fuseResult.action,
       fuseSummary: fuseResult.summary,
+      proxyRisk,
       notifyResults,
       title:
         fuseResult.action === "fused"
           ? `确认降智并自动熔断：${item.account}`
           : `确认降智：${item.account || item.model}`,
-      detail: `${evaluation.reason}；${fuseResult.summary}`,
+      detail: `${evaluation.reason}；${fuseResult.summary}${proxyRisk ? `；${proxyRisk.hint}` : ""}`,
     });
 
-    return { status: "degraded", evaluation, fuseResult, notifyResults };
+    return { status: "degraded", evaluation, fuseResult, proxyRisk, notifyResults };
   }
 
   async maybeFuseAccount(item, evaluation, { allowFuse = true, nowIso }) {
     const cfg = this.configStore.get();
     if (!allowFuse || !cfg.fuse.enabled) {
-      return { action: "disabled", summary: "自动熔断未开启（仅告警）" };
+      return { action: "disabled", shortSummary: "仅告警（未开启自动熔断）", summary: "自动熔断未开启（仅告警）" };
     }
     if (!item.account) {
-      return { action: "no_account", summary: "非订阅账号目标，不支持账号级熔断" };
+      return { action: "no_account", shortSummary: "非订阅账号目标，不支持熔断", summary: "非订阅账号目标，不支持账号级熔断" };
     }
 
     try {
@@ -985,7 +1490,7 @@ export class GuardEngine extends EventEmitter {
         return { action: "failed", summary: `未在 Magpie 中找到账号 ${item.account}` };
       }
       if (!targetAcc.enabled) {
-        return { action: "already_disabled", summary: "该账号已处于停用/暂停状态，无需重复熔断" };
+        return { action: "already_disabled", shortSummary: "账号已处于停用状态", summary: "该账号已处于停用/暂停状态，无需重复熔断" };
       }
 
       const enabledOthers = pInfo.accounts.filter((a) => a.enabled && norm(a.user) !== norm(item.account));
@@ -1021,6 +1526,9 @@ export class GuardEngine extends EventEmitter {
         jobId: evaluation.jobId,
         reason: evaluation.reason,
         restoredAt: null,
+        recoveredReady: false,
+        lastCooldownCheckAt: null,
+        recoveryNotifiedAt: null,
       };
       this.stateStore.save();
 
@@ -1046,8 +1554,8 @@ export class GuardEngine extends EventEmitter {
     const fk = fuseKey(provider, account);
     if (this.stateStore.state.fusedAccounts[fk]) {
       this.stateStore.state.fusedAccounts[fk].restoredAt = new Date().toISOString();
+      this.stateStore.state.fusedAccounts[fk].recoveredReady = false;
     }
-    // 将该账号关联的状态重置，以便恢复后下次重新正常巡检
     for (const [k, st] of Object.entries(this.stateStore.state.accountStates)) {
       if (st.provider === provider && norm(st.account) === norm(account)) {
         st.status = "restored";
@@ -1062,7 +1570,7 @@ export class GuardEngine extends EventEmitter {
       provider,
       providerName: pInfo?.name || provider,
       account,
-      title: `已手动恢复账号：${account}`,
+      title: `已恢复启用账号：${account}`,
       detail: "已调用 Magpie 重新启用该账号，下次巡检将重新纳入监控。",
     });
     this.emitUpdate("restored");
@@ -1087,6 +1595,14 @@ export class GuardEngine extends EventEmitter {
     return { ok: true };
   }
 
+  dismissProxyRisk(provider) {
+    if (provider && this.stateStore.state.proxyRiskAlerts?.[provider]) {
+      delete this.stateStore.state.proxyRiskAlerts[provider];
+      this.stateStore.save();
+      this.emitUpdate("proxy_risk_dismissed");
+    }
+  }
+
   getRuntimeSnapshot() {
     const pending = [];
     for (const [key, item] of this.pendingRechecks.entries()) {
@@ -1100,6 +1616,13 @@ export class GuardEngine extends EventEmitter {
         firstProbability: item.firstEval?.probability ?? null,
       });
     }
+    // 仅返回最近 2 小时内的多号并发代理风控预警
+    const activeProxyRisks = {};
+    const riskCutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [prov, r] of Object.entries(this.stateStore.state.proxyRiskAlerts || {})) {
+      if (Date.parse(r?.at || "") >= riskCutoff) activeProxyRisks[prov] = r;
+    }
+
     return {
       running: this.runningTask
         ? {
@@ -1115,6 +1638,10 @@ export class GuardEngine extends EventEmitter {
       lastPatrolAt: this.stateStore.state.lastPatrolAt,
       lastPatrolDurationMs: this.stateStore.state.lastPatrolDurationMs,
       lastPatrolSummary: this.stateStore.state.lastPatrolSummary,
+      lastSpeedScanAt: this.stateStore.state.lastSpeedScanAt,
+      lastDigestDate: this.stateStore.state.lastDigestDate,
+      speedMetrics: this.latestSpeedMetrics,
+      proxyRiskAlerts: activeProxyRisks,
       accountStates: this.stateStore.state.accountStates,
       fusedAccounts: this.stateStore.state.fusedAccounts,
       events: this.stateStore.state.events.slice(0, 150),

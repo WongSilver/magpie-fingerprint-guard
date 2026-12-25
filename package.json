@@ -1,7 +1,7 @@
 {
   "name": "magpie-fingerprint-guard",
-  "version": "0.1.1",
-  "description": "指纹哨兵 · 复用已安装的 Magpie 模型指纹插件，提供定时巡检、二次确认、异常推送与自动熔断保护。Scheduled model fingerprint patrol, two-step confirmation, alert notifications, and automatic account circuit breaker for Magpie.",
+  "version": "0.2.0",
+  "description": "指纹哨兵 · 复用已安装的 Magpie 模型指纹插件，提供定时巡检、速度突变预检、二次确认、全渠道异常推送、自动熔断与冷却自动复测。Scheduled model fingerprint patrol, speed-spike pre-check, two-step confirmation, multi-channel alerts, and automatic account circuit breaker for Magpie.",
   "type": "module",
   "license": "MIT",
   "author": "WongSilver",

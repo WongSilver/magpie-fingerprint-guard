@@ -21,11 +21,12 @@ function fmtPct(prob) {
   return `${(Number(prob) * 100).toFixed(1)}%`;
 }
 
-function fmtTime(iso) {
+export function fmtBeijingTime(iso, { dateOnly = false } = {}) {
   try {
     const d = new Date(iso || Date.now());
     const parts = new Intl.DateTimeFormat("zh-CN", {
       timeZone: process.env.MAGPIE_GUARD_TZ || "Asia/Shanghai",
+      year: "numeric",
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
@@ -34,6 +35,7 @@ function fmtTime(iso) {
       hour12: false,
     }).formatToParts(d);
     const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+    if (dateOnly) return `${get("year")}-${get("month")}-${get("day")}`;
     return `${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
   } catch {
     return String(iso || "");
@@ -46,21 +48,51 @@ function stripPrefix(model) {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
+function escapeHtml(s) {
+  return String(s || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function stripMdBold(line) {
+  return String(line || "").replaceAll("**", "");
+}
+
 export function buildNotificationContent(event) {
   const level = event.level || "critical";
-  const timeStr = fmtTime(event.at);
+  const timeStr = fmtBeijingTime(event.at);
 
   if (event.type === "test") {
     const title = "✅ 指纹哨兵通知已连通";
     const lines = [`**状态**：推送通道配置正常`, `**时间**：${timeStr}`];
-    return { title, level: "info", lines, markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}` };
+    return {
+      title,
+      level: "info",
+      lines,
+      plainLines: lines.map(stripMdBold),
+      markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}`,
+    };
+  }
+
+  // 每日极简巡检日报或自定义行消息
+  if (event.type === "daily_digest" && Array.isArray(event.customLines)) {
+    const title = event.title || "📊 指纹哨兵每日简报";
+    const lines = [...event.customLines, `**时间**：${timeStr}`];
+    return {
+      title,
+      level: event.level || "info",
+      lines,
+      plainLines: lines.map(stripMdBold),
+      markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}`,
+    };
   }
 
   const icon = level === "critical" ? "🚨" : level === "warning" ? "⚠️" : level === "success" ? "✅" : "ℹ️";
   const title = event.title || `${icon} 模型指纹异常`;
   const lines = [];
 
-  // 1. 账号 + 供应商合并为一行
+  // 1. 账号 + 供应商
   const who = event.account
     ? event.providerName && event.providerName !== event.account
       ? `${event.account}（${event.providerName}）`
@@ -68,15 +100,15 @@ export function buildNotificationContent(event) {
     : event.providerName || event.provider || "";
   if (who) lines.push(`**账号**：${who}`);
 
-  // 2. 检测结果合并为一行：预期 -> 实际（置信度 / 两次复测置信度）
+  // 2. 模型结果
   const expected = stripPrefix(event.model);
   if (event.prediction) {
     let confText = fmtPct(event.probability);
     if (event.firstCheck && event.secondCheck) {
       confText = `复测 ${fmtPct(event.firstCheck.probability)} / ${fmtPct(event.secondCheck.probability)}`;
     }
-    if (event.type === "recheck_recovered") {
-      lines.push(`**结果**：${expected} 恢复一致（${fmtPct(event.probability)}）`);
+    if (event.type === "recheck_recovered" || event.type === "cooldown_recovered") {
+      lines.push(`**结果**：${expected} 已恢复一致（${fmtPct(event.probability)}）`);
     } else {
       lines.push(`**降智**：${expected} → **${event.prediction}**（${confText}）`);
     }
@@ -84,13 +116,18 @@ export function buildNotificationContent(event) {
     lines.push(`**模型**：${expected}`);
   }
 
-  // 3. 处置动作（简短直白）
+  // 3. 处置动作
   if (event.shortAction) {
     lines.push(`**处置**：${event.shortAction}`);
   } else if (event.fuseSummary) {
     lines.push(`**处置**：${event.fuseSummary}`);
   } else if (event.detail) {
     lines.push(`**说明**：${event.detail}`);
+  }
+
+  // 3b. 多号并发降智 → 代理/IP 风控提示（仅在触发时附加 1 行）
+  if (event.proxyRiskHint) {
+    lines.push(`**风控**：${event.proxyRiskHint}`);
   }
 
   // 4. 北京时间
@@ -100,6 +137,7 @@ export function buildNotificationContent(event) {
     title,
     level,
     lines,
+    plainLines: lines.map(stripMdBold),
     markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}`,
   };
 }
@@ -209,6 +247,93 @@ export async function sendFeishu(cfg, event, fetchImpl = globalThis.fetch) {
   return { ok: true, channel: "feishu" };
 }
 
+export async function sendTelegram(cfg, event, fetchImpl = globalThis.fetch) {
+  if (!cfg?.botToken || !cfg?.chatId) throw new Error("Telegram Bot Token 或 Chat ID 未配置");
+  const apiBase = (cfg.apiBase || "https://api.telegram.org").replace(/\/+$/, "");
+  const url = `${apiBase}/bot${encodeURIComponent(cfg.botToken.trim())}/sendMessage`;
+  const content = buildNotificationContent(event);
+
+  const htmlLines = content.lines.map((l) =>
+    "• " + escapeHtml(l).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"),
+  );
+  const text = `<b>${escapeHtml(content.title)}</b>\n\n${htmlLines.join("\n")}`;
+
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: cfg.chatId.trim(),
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(`Telegram 推送失败：${data.description || `HTTP ${res.status}`}`);
+  }
+  return { ok: true, channel: "telegram" };
+}
+
+export async function sendDiscord(cfg, event, fetchImpl = globalThis.fetch) {
+  if (!cfg?.webhook) throw new Error("Discord Webhook URL 未配置");
+  const content = buildNotificationContent(event);
+  const colorMap = {
+    critical: 0xdc2626,
+    warning: 0xd97706,
+    success: 0x16a34a,
+    info: 0x16877d,
+  };
+  const body = {
+    username: "Fingerprint Guard",
+    embeds: [
+      {
+        title: content.title,
+        description: content.lines.join("\n"),
+        color: colorMap[content.level] ?? 0x16877d,
+        timestamp: new Date(event.at || Date.now()).toISOString(),
+      },
+    ],
+  };
+
+  const res = await fetchImpl(cfg.webhook.trim(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    throw new Error(`Discord 推送失败：HTTP ${res.status}${txt ? ` (${txt.slice(0, 100)})` : ""}`);
+  }
+  return { ok: true, channel: "discord" };
+}
+
+export async function sendBark(cfg, event, fetchImpl = globalThis.fetch) {
+  if (!cfg?.deviceKey) throw new Error("Bark Device Key 未配置");
+  const server = (cfg.server || "https://api.day.app").replace(/\/+$/, "");
+  const content = buildNotificationContent(event);
+
+  const res = await fetchImpl(`${server}/push`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify({
+      device_key: cfg.deviceKey.trim(),
+      title: content.title,
+      body: content.plainLines.join("\n"),
+      group: cfg.group || "FingerprintGuard",
+      level: content.level === "critical" ? "timeSensitive" : "active",
+    }),
+    signal: AbortSignal.timeout(12000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.code !== undefined && data.code !== 200)) {
+    throw new Error(`Bark 推送失败：${data.message || `HTTP ${res.status}`}`);
+  }
+  return { ok: true, channel: "bark" };
+}
+
 export async function sendGenericWebhook(cfg, event, fetchImpl = globalThis.fetch) {
   if (!cfg?.url) throw new Error("通用 Webhook URL 未配置");
   const content = buildNotificationContent(event);
@@ -267,6 +392,15 @@ export async function dispatchNotifications(notificationsCfg, event, fetchImpl =
   if (notificationsCfg?.feishu?.enabled && notificationsCfg.feishu.webhook) {
     tasks.push(["feishu", () => sendFeishu(notificationsCfg.feishu, event, fetchImpl)]);
   }
+  if (notificationsCfg?.telegram?.enabled && notificationsCfg.telegram.botToken && notificationsCfg.telegram.chatId) {
+    tasks.push(["telegram", () => sendTelegram(notificationsCfg.telegram, event, fetchImpl)]);
+  }
+  if (notificationsCfg?.discord?.enabled && notificationsCfg.discord.webhook) {
+    tasks.push(["discord", () => sendDiscord(notificationsCfg.discord, event, fetchImpl)]);
+  }
+  if (notificationsCfg?.bark?.enabled && notificationsCfg.bark.deviceKey) {
+    tasks.push(["bark", () => sendBark(notificationsCfg.bark, event, fetchImpl)]);
+  }
   if (notificationsCfg?.webhook?.enabled && notificationsCfg.webhook.url) {
     tasks.push(["webhook", () => sendGenericWebhook(notificationsCfg.webhook, event, fetchImpl)]);
   }
@@ -291,6 +425,12 @@ export async function testNotificationChannel(notificationsCfg, channel, fetchIm
       return sendWeCom(notificationsCfg?.wecom, event, fetchImpl);
     case "feishu":
       return sendFeishu(notificationsCfg?.feishu, event, fetchImpl);
+    case "telegram":
+      return sendTelegram(notificationsCfg?.telegram, event, fetchImpl);
+    case "discord":
+      return sendDiscord(notificationsCfg?.discord, event, fetchImpl);
+    case "bark":
+      return sendBark(notificationsCfg?.bark, event, fetchImpl);
     case "webhook":
       return sendGenericWebhook(notificationsCfg?.webhook, event, fetchImpl);
     default:

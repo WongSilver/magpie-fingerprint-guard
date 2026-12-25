@@ -278,8 +278,30 @@ export async function startGuardServer({
         if (pathname === "/api/config" && req.method === "PUT") {
           const body = await readJsonBody(req);
           const saved = configStore.save(body);
-          engine.reschedulePatrol();
+          engine.rescheduleAll();
           sendJson(res, 200, { ok: true, config: sanitizeConfigForUI(saved), nextPatrolAt: engine.nextPatrolAt }, corsHeaders);
+          return;
+        }
+
+        // 手动触发一次每日巡检简报推送
+        if (pathname === "/api/digest/send" && req.method === "POST") {
+          const result = await engine.sendDailyDigest({ trigger: "manual" });
+          sendJson(res, 200, result, corsHeaders);
+          return;
+        }
+
+        // 手动触发一次零额度速度/漂移扫描
+        if (pathname === "/api/speed-watch/scan" && req.method === "POST") {
+          const result = await engine.runSpeedWatchScan();
+          sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+          return;
+        }
+
+        // 关闭代理风控提示条
+        if (pathname === "/api/proxy-risk/dismiss" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          engine.dismissProxyRisk(String(body?.provider || ""));
+          sendJson(res, 200, { ok: true }, corsHeaders);
           return;
         }
 

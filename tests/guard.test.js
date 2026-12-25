@@ -7,6 +7,7 @@ import { GuardEngine, evaluateFingerprintJob, isWithinScheduleWindow } from "../
 import { FingerprintPluginClient } from "../src/fingerprint-client.js";
 import { buildNotificationContent, dispatchNotifications, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
+import { analyzeUsageTail } from "../src/speed-watch.js";
 import { StateStore } from "../src/storage.js";
 
 function makeTmpDir() {
@@ -315,6 +316,213 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(stateStore.state.events.filter((e) => e.type === "patrol_skipped_no_fp").length).toBe(1);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test("cooldown recheck notifies on recovery and supports optional auto-restore", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({
+      schedule: { enabled: false },
+      cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+      detection: { confidenceThreshold: 70, autoCleanFingerprintHistory: false },
+      targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+    });
+    const stateStore = new StateStore(dir);
+    stateStore.state.fusedAccounts["codex::cooled@example.com"] = {
+      provider: "codex",
+      providerName: "ChatGPT",
+      agent: "codex",
+      account: "cooled@example.com",
+      model: "codex/gpt-6.3-astra",
+      fusedAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+      restoredAt: null,
+    };
+    stateStore.save();
+
+    const enabledCalls = [];
+    const alerts = [];
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {
+        checkHealth: async () => ({ ok: true }),
+        runSingleDetection: async () => makeJob({ id: "j-rec", prediction: "gpt-6.3-astra", probability: 0.96 }),
+      },
+      magpieClient: {
+        getSubscriptionProviders: async () => [
+          { id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "cooled@example.com", enabled: false }] },
+        ],
+        enableAccount: async (args) => enabledCalls.push(args),
+      },
+      notifyFn: async (_cfg, ev) => {
+        alerts.push(ev);
+        return [{ channel: "mock", ok: true }];
+      },
+    });
+
+    const out = await engine.runDueCooldownRechecks();
+    expect(out.length).toBe(1);
+    expect(out[0].status).toBe("recovered");
+    expect(out[0].restored).toBe(true);
+    expect(enabledCalls).toEqual([{ agent: "codex", user: "cooled@example.com" }]);
+    expect(alerts.length).toBe(1);
+    expect(alerts[0].title).toContain("冷却恢复");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("detects concurrent multi-account degradation as proxy/IP risk", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({
+      schedule: { enabled: false },
+      recheck: { enabled: false },
+      fuse: { enabled: false },
+      detection: { confidenceThreshold: 70, autoCleanFingerprintHistory: false },
+      targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+    });
+    const stateStore = new StateStore(dir);
+    const alerts = [];
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {
+        runSingleDetection: async () => makeJob({ id: "j-deg", prediction: "gpt-5.6-luna", probability: 0.98 }),
+      },
+      magpieClient: { getSubscriptionProviders: async () => [] },
+      notifyFn: async (_cfg, ev) => {
+        alerts.push(ev);
+        return [{ channel: "mock", ok: true }];
+      },
+    });
+
+    await engine.executeCheck(
+      { rule: configStore.get().targets[0], provider: "codex", providerName: "ChatGPT", agent: "codex", account: "acc1@example.com", model: "codex/gpt-6.3-astra" },
+      { phase: "primary", trigger: "schedule" },
+    );
+    expect(alerts[0].proxyRiskHint).toBeNull();
+
+    await engine.executeCheck(
+      { rule: configStore.get().targets[0], provider: "codex", providerName: "ChatGPT", agent: "codex", account: "acc2@example.com", model: "codex/gpt-6.3-astra" },
+      { phase: "primary", trigger: "schedule" },
+    );
+    expect(alerts[1].proxyRiskHint).toContain("代理");
+    expect(stateStore.state.proxyRiskAlerts.codex.count).toBe(2);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("sends concise daily digest once per Beijing day", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({ schedule: { enabled: false }, digest: { enabled: true, hour: 9 } });
+    const stateStore = new StateStore(dir);
+    stateStore.addEvent({ type: "check_ok", level: "success", title: "ok" });
+    stateStore.addEvent({ type: "account_fused", level: "critical", title: "fused" });
+
+    const sent = [];
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {},
+      magpieClient: {
+        getSubscriptionProviders: async () => [
+          {
+            id: "codex",
+            name: "ChatGPT",
+            agent: "codex",
+            accounts: [
+              { user: "a@example.com", enabled: true, quotas: [{ name: "7 days", used: 62, remaining: 38 }] },
+            ],
+          },
+        ],
+      },
+      notifyFn: async (_cfg, ev) => {
+        sent.push(ev);
+        return [{ channel: "mock", ok: true }];
+      },
+    });
+
+    const bj10am = new Date("2026-12-26T02:00:00.000Z"); // 10:00 Asia/Shanghai
+    expect(await engine.maybeSendDailyDigest(bj10am)).toBe(true);
+    expect(await engine.maybeSendDailyDigest(bj10am)).toBe(false); // same day skipped
+    expect(sent.length).toBe(1);
+    expect(sent[0].type).toBe("daily_digest");
+    expect(sent[0].customLines.join("\n")).toContain("剩 38%");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("SpeedWatch zero-cost anomaly detection", () => {
+  test("detects tok/s speed spike and served model mismatch from usage.jsonl lines", () => {
+    const now = Date.parse("2026-12-25T12:00:00Z");
+    const lines = [];
+    // 10 baseline requests at ~55 tok/s (2 hours ago)
+    for (let i = 0; i < 10; i++) {
+      lines.push(
+        JSON.stringify({
+          t: new Date(now - 3 * 3600 * 1000 + i * 1000).toISOString(),
+          provider: "codex",
+          providerAccount: "spike@example.com",
+          req: "gpt-6.3-astra",
+          served: "gpt-6.3-astra",
+          out: 220,
+          flow_ms: 4000, // 55 tok/s
+          status: 200,
+        }),
+      );
+    }
+    // 10 recent requests at ~80 tok/s (+45% spike)
+    for (let i = 0; i < 10; i++) {
+      lines.push(
+        JSON.stringify({
+          t: new Date(now - 10 * 60 * 1000 + i * 1000).toISOString(),
+          provider: "codex",
+          providerAccount: "spike@example.com",
+          req: "gpt-6.3-astra",
+          served: "gpt-6.3-astra",
+          out: 320,
+          flow_ms: 4000, // 80 tok/s
+          status: 200,
+        }),
+      );
+    }
+    // 2 recent requests with backend model mismatch
+    for (let i = 0; i < 2; i++) {
+      lines.push(
+        JSON.stringify({
+          t: new Date(now - 5 * 60 * 1000 + i * 1000).toISOString(),
+          provider: "codex",
+          providerAccount: "moved@example.com",
+          req: "gpt-6.3-astra",
+          served: "gpt-5.6-luna",
+          out: 100,
+          flow_ms: 2000,
+          status: 200,
+        }),
+      );
+    }
+
+    // Prefixed req ("codex/gpt-6.3-astra") with unprefixed served ("gpt-6.3-astra") must NOT flag model_moved
+    for (let i = 0; i < 4; i++) {
+      lines.push(
+        JSON.stringify({
+          t: new Date(now - 3 * 60 * 1000 + i * 1000).toISOString(),
+          provider: "codex",
+          providerAccount: "normal@example.com",
+          req: "codex/gpt-6.3-astra",
+          served: "gpt-6.3-astra",
+          out: 220,
+          flow_ms: 4000,
+          status: 200,
+        }),
+      );
+    }
+
+    const { metrics, anomalies } = analyzeUsageTail(lines, { nowMs: now, spikePercent: 25, minRecentSamples: 8 });
+    expect(anomalies.length).toBe(2);
+    expect(anomalies.find((a) => a.account === "spike@example.com")?.anomaly).toBe("speed_spike");
+    expect(anomalies.find((a) => a.account === "moved@example.com")?.anomaly).toBe("model_moved");
+    expect(metrics["codex::normal@example.com::gpt-6.3-astra"]?.recentMoved).toBe(0);
+    expect(metrics["codex::normal@example.com::gpt-6.3-astra"]?.anomaly).toBeNull();
+  });
 });
 
 describe("FingerprintPluginClient history cleanup", () => {
@@ -361,7 +569,8 @@ describe("Notifier signing & dispatch", () => {
     const sent = [];
     const mockFetch = async (url, init) => {
       sent.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return new Response(JSON.stringify({ errcode: 0, code: 0 }), { status: 200 });
+      const payload = String(url).includes("day.app") ? { code: 200, message: "success" } : { errcode: 0, code: 0, ok: true };
+      return new Response(JSON.stringify(payload), { status: 200 });
     };
 
     const results = await dispatchNotifications(
@@ -369,6 +578,9 @@ describe("Notifier signing & dispatch", () => {
         dingtalk: { enabled: true, webhook: "https://oapi.dingtalk.com/robot/send?access_token=abc", secret: "SEC123", atAll: false, atMobiles: "13800000000" },
         wecom: { enabled: true, webhook: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xyz" },
         feishu: { enabled: true, webhook: "https://open.feishu.cn/open-apis/bot/v2/hook/123", secret: "fssec" },
+        telegram: { enabled: true, botToken: "123:ABC", chatId: "-100999" },
+        discord: { enabled: true, webhook: "https://discord.com/api/webhooks/1/2" },
+        bark: { enabled: true, server: "https://api.day.app", deviceKey: "bark-key", group: "Guard" },
         webhook: { enabled: true, url: "https://example.com/hook", secret: "whsec", headersJson: '{"X-Custom":"1"}' },
       },
       { type: "test", at: new Date().toISOString() },
@@ -376,13 +588,16 @@ describe("Notifier signing & dispatch", () => {
     );
 
     expect(results.every((r) => r.ok)).toBe(true);
-    expect(sent.length).toBe(4);
+    expect(sent.length).toBe(7);
     expect(sent[0].url).toContain("sign=");
     expect(sent[1].body.msgtype).toBe("markdown");
     expect(sent[2].body.msg_type).toBe("interactive");
     expect(sent[2].body.sign).toBeTruthy();
-    expect(sent[3].headers["X-Guard-Signature-256"]).toContain("sha256=");
-    expect(sent[3].headers["X-Custom"]).toBe("1");
+    expect(sent[3].url).toContain("/bot123%3AABC/sendMessage");
+    expect(sent[4].body.embeds[0].title).toContain("指纹哨兵");
+    expect(sent[5].body.device_key).toBe("bark-key");
+    expect(sent[6].headers["X-Guard-Signature-256"]).toContain("sha256=");
+    expect(sent[6].headers["X-Custom"]).toBe("1");
   });
 
   test("formats concise 4-line alert in Asia/Shanghai timezone", () => {

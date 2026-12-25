@@ -102,8 +102,8 @@ export class MagpieClient {
     const gwPort = parseGatewayPort();
     if (gwPort && gwPort > 1) add(`http://127.0.0.1:${gwPort - 1}`);
 
-    add("http://127.0.0.1:20800");
     add("http://127.0.0.1:3430");
+    add("http://127.0.0.1:20800");
     return list;
   }
 
@@ -225,10 +225,72 @@ export class MagpieClient {
   }
 
   /**
-   * 获取所有带订阅账号的供应商及账号启停状态
+   * 读取各订阅账号的额度窗口（优先从 Magpie Web /api/usage/quotas，失败回退 ~/.config/magpie/quotas.json）
+   * 返回 Map<`${provider}::${userLower}`, Array<{ name, used, remaining, resetsAt }>>
+   */
+  async getQuotasMap() {
+    const map = new Map();
+    const ingest = (entry) => {
+      if (!entry || !entry.provider || !entry.user) return;
+      const key = `${entry.provider}::${String(entry.user).toLowerCase()}`;
+      const windows = (entry.windows || []).map((w) => {
+        const used = Number.isFinite(Number(w.used)) ? Number(w.used) : null;
+        const remaining = Number.isFinite(Number(w.remaining))
+          ? Number(w.remaining)
+          : used !== null
+            ? Math.max(0, 100 - used)
+            : null;
+        return {
+          name: w.name || "",
+          used: used !== null ? Math.round(used) : null,
+          remaining: remaining !== null ? Math.round(remaining) : null,
+          resetsAt: w.resetsAt || null,
+        };
+      });
+      if (windows.length > 0) map.set(key, windows);
+    };
+
+    try {
+      const data = await this.api("GET", "/api/usage/quotas", { timeoutMs: 8000 });
+      const items = Array.isArray(data) ? data : Array.isArray(data?.quotas) ? data.quotas : [];
+      for (const item of items) ingest(item?.quota || item);
+      if (map.size > 0) return map;
+    } catch {
+      // fallback to local quotas.json
+    }
+
+    try {
+      const qFile = path.join(os.homedir(), ".config", "magpie", "quotas.json");
+      if (fs.existsSync(qFile)) {
+        const raw = JSON.parse(fs.readFileSync(qFile, "utf8"));
+        for (const val of Object.values(raw || {})) {
+          ingest(val?.quota || val);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return map;
+  }
+
+  /**
+   * 获取指定供应商的 /api/served/stats 统计
+   */
+  async getServedStats(provider) {
+    return this.api("POST", "/api/served/stats", {
+      body: { provider },
+      timeoutMs: 8000,
+    });
+  }
+
+  /**
+   * 获取所有带订阅账号的供应商及账号启停状态（附带剩余额度）
    */
   async getSubscriptionProviders() {
-    const data = await this.api("GET", "/api/providers", { timeoutMs: 10000 });
+    const [data, quotasMap] = await Promise.all([
+      this.api("GET", "/api/providers", { timeoutMs: 10000 }),
+      this.getQuotasMap().catch(() => new Map()),
+    ]);
     const list = [];
     for (const p of data?.providers || []) {
       const logins = p?.account?.logins;
@@ -243,6 +305,7 @@ export class MagpieClient {
       const agent = p.account.agent || p.id;
       const accounts = logins.map((l) => {
         const enabled = isLoginEnabled(l, offPickSet);
+        const qKey = `${p.id}::${String(l.user || "").toLowerCase()}`;
         return {
           provider: p.id,
           providerName: p.name || p.id,
@@ -255,6 +318,7 @@ export class MagpieClient {
           offUntil: l.offUntil || null,
           until: l.until || null,
           enabled,
+          quotas: quotasMap.get(qKey) || [],
         };
       });
 

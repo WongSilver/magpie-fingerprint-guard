@@ -29,6 +29,7 @@
       </header>
 
       <div id="missing-fp-banner" class="banner warn hidden"></div>
+      <div id="proxy-risk-banner" class="banner danger hidden"></div>
       <div id="running-banner" class="banner info hidden"></div>
       <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
@@ -224,6 +225,88 @@
             </div>
           </div>
 
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>熔断账号冷却自动复测</h2>
+                <p class="muted small">对被哨兵熔断的账号按低频自动复测指纹，恢复真模型后发通知或自动回池。</p>
+              </div>
+              <label class="switch">
+                <input id="cfg-cooldown-enabled" type="checkbox" />
+                <span>开启冷却复测</span>
+              </label>
+            </div>
+            <div class="form-grid cols-2">
+              <label>
+                <span>冷却复测间隔（小时）</span>
+                <input id="cfg-cooldown-hours" type="number" min="1" max="168" step="1" />
+                <small class="muted">默认每 12 小时自动复测 1 次已熔断账号</small>
+              </label>
+              <label>
+                <span>恢复后动作</span>
+                <label class="inline-check" style="min-height: 34px;">
+                  <input id="cfg-cooldown-autorestore" type="checkbox" /> 测出恢复真模型后自动重新启用（不勾则仅发通知由你手动恢复）
+                </label>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>速度 / 模型突变预检（零额度触发精测）</h2>
+                <p class="muted small">后台免费扫描近期流式吐字速度与响应模型，一旦相对基线骤升（小模型吐字明显更快）立刻提前触发指纹精测。</p>
+              </div>
+              <div class="row-gap">
+                <label class="switch">
+                  <input id="cfg-speed-enabled" type="checkbox" />
+                  <span>开启速度预检</span>
+                </label>
+                <button id="btn-scan-speed" class="btn small" type="button">立即扫描</button>
+              </div>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>扫描间隔（分钟）</span>
+                <input id="cfg-speed-interval" type="number" min="5" max="240" />
+              </label>
+              <label>
+                <span>速度飙升触发阈值（%）</span>
+                <input id="cfg-speed-spike" type="number" min="10" max="200" />
+                <small class="muted">默认 +25%（如从 58 飙至 73+ tok/s）</small>
+              </label>
+              <label>
+                <span>最小样本数 / 触发冷却（分）</span>
+                <div class="form-grid cols-2" style="gap: 8px;">
+                  <input id="cfg-speed-samples" type="number" min="3" max="100" title="近 45 分钟最少有效样本数" />
+                  <input id="cfg-speed-cooldown" type="number" min="10" max="1440" title="同一账号提前触发冷却时间（分钟）" />
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>每日巡检简报</h2>
+                <p class="muted small">每天固定时间推送 1 条极简健康简报（近 24h 巡检/熔断统计与最低剩余额度）。</p>
+              </div>
+              <div class="row-gap">
+                <label class="switch">
+                  <input id="cfg-digest-enabled" type="checkbox" />
+                  <span>开启每日简报</span>
+                </label>
+                <button id="btn-send-digest" class="btn small" type="button">立即发一次日报</button>
+              </div>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>每日推送时间（北京时间 0-23 点）</span>
+                <input id="cfg-digest-hour" type="number" min="0" max="23" />
+              </label>
+            </div>
+          </div>
+
           <details class="card">
             <summary class="details-summary">高级连接与采样设置（通常留空自动发现即可）</summary>
             <div class="form-grid cols-3" style="margin-top: 12px;">
@@ -370,6 +453,88 @@
                   <input id="ntf-fs-secret" type="password" autocomplete="off" placeholder="飞书机器人安全设置里的签名密钥" />
                   <button class="eye-btn" type="button" data-toggle-secret="ntf-fs-secret" title="显示/隐藏" aria-label="显示/隐藏"></button>
                 </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>Telegram 机器人</h2>
+                <span id="status-telegram" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-tg-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="telegram">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>Bot Token</span>
+                <div class="secret-wrap">
+                  <input id="ntf-tg-token" type="password" autocomplete="off" placeholder="123456:ABC-DEF..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-tg-token" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>Chat ID</span>
+                <input id="ntf-tg-chatid" type="text" placeholder="个人 ID 或群组 -100..." />
+              </label>
+              <label>
+                <span>API 反代地址（可选）</span>
+                <input id="ntf-tg-apibase" type="text" placeholder="留空默认 https://api.telegram.org" />
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>Discord Webhook</h2>
+                <span id="status-discord" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-dc-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="discord">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-1">
+              <label>
+                <span>Webhook URL</span>
+                <div class="secret-wrap">
+                  <input id="ntf-dc-webhook" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/..." />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-dc-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="row-gap">
+                <h2>Bark（iOS 推送）</h2>
+                <span id="status-bark" class="badge muted">未配置</span>
+              </div>
+              <div class="row-gap">
+                <label class="switch"><input id="ntf-bk-enabled" type="checkbox" /><span>启用</span></label>
+                <button class="btn small" type="button" data-test-channel="bark">测试并保存</button>
+              </div>
+            </div>
+            <div class="form-grid cols-3">
+              <label>
+                <span>Bark 服务器地址</span>
+                <input id="ntf-bk-server" type="text" placeholder="https://api.day.app" />
+              </label>
+              <label>
+                <span>Device Key</span>
+                <div class="secret-wrap">
+                  <input id="ntf-bk-key" type="password" autocomplete="off" placeholder="你的 Bark Device Key" />
+                  <button class="eye-btn" type="button" data-toggle-secret="ntf-bk-key" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>通知分组（可选）</span>
+                <input id="ntf-bk-group" type="text" placeholder="FingerprintGuard" />
               </label>
             </div>
           </div>

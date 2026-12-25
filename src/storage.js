@@ -10,14 +10,19 @@ export function createInitialState() {
     lastPatrolAt: null,
     lastPatrolDurationMs: null,
     lastPatrolSummary: null,
+    lastDigestDate: null, // YYYY-MM-DD (Asia/Shanghai)
+    lastSpeedScanAt: null,
     // key: `${provider}::${account}::${model}`
     accountStates: {},
     // key: `${provider}::${account}`
     fusedAccounts: {},
+    // key: provider -> { at, count, accounts, hint }
+    proxyRiskAlerts: {},
+    // key: `${provider}::${account}::${model}` -> last triggered ISO
+    speedTriggerCooldowns: {},
     // 最近检测/告警/熔断记录（倒序，最新在前）
     events: [],
-    // 哨兵创建的 page-fingerprint job ID 记录，供智能清理历史时区分用户手动检测与哨兵检测
-    // { [jobId]: { createdAt, outcome: 'ok'|'degraded'|'uncertain'|'error', account, model } }
+    // 哨兵创建的 page-fingerprint job ID 记录
     managedJobs: {},
   };
 }
@@ -42,6 +47,8 @@ export class StateStore {
           ...parsed,
           accountStates: parsed.accountStates || {},
           fusedAccounts: parsed.fusedAccounts || {},
+          proxyRiskAlerts: parsed.proxyRiskAlerts || {},
+          speedTriggerCooldowns: parsed.speedTriggerCooldowns || {},
           events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : [],
           managedJobs: parsed.managedJobs || {},
         };
@@ -54,7 +61,6 @@ export class StateStore {
 
   save() {
     this.ensureDir();
-    // 裁剪事件和受管 Job 索引
     if (this.state.events.length > MAX_EVENTS) {
       this.state.events = this.state.events.slice(0, MAX_EVENTS);
     }

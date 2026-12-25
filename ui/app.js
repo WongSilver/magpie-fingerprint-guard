@@ -219,6 +219,8 @@
       scheduled_patrol: "定时巡检中",
       manual_patrol: "手动巡检中",
       single_check: "单目标检测中",
+      speed_triggered_check: "速度异常触发精测中",
+      cooldown_recheck: "熔断冷却复测中",
       recheck: "二次确认复测中",
     };
     const cur = run.current
@@ -328,10 +330,25 @@
       .join("");
   }
 
+  function renderProxyRiskBanner() {
+    const risks = Object.values(state.runtime?.proxyRiskAlerts || {});
+    const el = $("#proxy-risk-banner");
+    if (!risks.length) {
+      el.classList.add("hidden");
+      return;
+    }
+    const r = risks[0];
+    el.innerHTML =
+      `<span><strong>代理 / IP 并发风控预警</strong>：${esc(r.hint)}（涉及：${esc((r.accounts || []).join(", "))}）</span>` +
+      `<button class="btn small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">我知道了</button>`;
+    el.classList.remove("hidden");
+  }
+
   function renderAccounts() {
     const providers = state.catalog?.subscriptionProviders || [];
     const statesMap = state.runtime?.accountStates || {};
     const fusedMap = state.runtime?.fusedAccounts || {};
+    const speedMap = state.runtime?.speedMetrics || {};
     const rules = state.config?.targets || [];
     const el = $("#accounts-list");
 
@@ -348,23 +365,25 @@
         (p.chosenModels?.[0] ? (p.chosenModels[0].includes("/") ? p.chosenModels[0] : `${p.id}/${p.chosenModels[0]}`) : "");
 
       for (const acc of p.accounts) {
-        // 找到该账号最近的一条哨兵检测记录
         const matchingStates = Object.values(statesMap)
           .filter((s) => s.provider === p.id && String(s.account || "").toLowerCase() === String(acc.user).toLowerCase())
           .sort((a, b) => String(b.lastCheckedAt || "").localeCompare(String(a.lastCheckedAt || "")));
         const latest = matchingStates[0] || null;
         const fuseInfo = fusedMap[`${p.id}::${acc.user}`];
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
+        const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
 
         let magpieBadge = acc.enabled
           ? `<span class="badge ok">启用中</span>`
-          : isFusedByGuard
-            ? `<span class="badge bad">哨兵已熔断</span>`
-            : `<span class="badge muted">已暂停</span>`;
+          : isRecoveredReady
+            ? `<span class="badge ok">冷却已恢复真模型</span>`
+            : isFusedByGuard
+              ? `<span class="badge bad">哨兵已熔断</span>`
+              : `<span class="badge muted">已暂停</span>`;
 
         let fpBadge = `<span class="badge muted">未巡检</span>`;
         if (latest) {
-          if (latest.status === "healthy") {
+          if (latest.status === "healthy" || latest.status === "recovered_ready") {
             fpBadge = `<span class="badge ok">真模型 · ${esc(latest.lastPrediction || "一致")} (${esc(fmtPct(latest.lastProbability))})</span>`;
           } else if (latest.status === "suspect") {
             fpBadge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
@@ -377,8 +396,26 @@
           }
         }
 
-        const fpReady = state.health?.fingerprint?.ok !== false;
+        // 额度剩余徽章（优先显示 7 days 或剩余最低窗口）
+        const quotaBadges = (acc.quotas || []).slice(0, 2).map((w) => {
+          if (w.remaining === null || w.remaining === undefined) return "";
+          const cls = w.remaining <= 15 ? "bad" : w.remaining <= 30 ? "warn" : "muted";
+          const resetTip = w.resetsAt ? `重置时间：${fmtTime(w.resetsAt)}` : "";
+          const label = w.name ? `${w.name} 剩 ${w.remaining}%` : `剩 ${w.remaining}%`;
+          return `<span class="badge ${cls}" title="${esc(resetTip)}">${esc(label)}</span>`;
+        }).filter(Boolean).join("");
+
+        // 近期中位吐字速度（零额度旁路指标）
         const checkModel = latest?.model || defaultModel;
+        const modelBase = checkModel.includes("/") ? checkModel.split("/").slice(1).join("/") : checkModel;
+        const sm = speedMap[`${p.id}::${String(acc.user).toLowerCase()}::${modelBase.toLowerCase()}`];
+        let speedBadge = "";
+        if (sm?.recentMedianTps) {
+          const spike = sm.spikePct !== null && sm.spikePct >= (state.config?.speedWatch?.spikePercent ?? 25);
+          speedBadge = `<span class="badge ${spike ? "warn" : "muted"}" title="近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）">${sm.recentMedianTps} tok/s${spike ? ` (+${sm.spikePct}%)` : ""}</span>`;
+        }
+
+        const fpReady = state.health?.fingerprint?.ok !== false;
         const checkBtn = checkModel
           ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "请先安装并启用「模型指纹」插件"}">立即检测</button>`
           : "";
@@ -395,6 +432,8 @@
                 <span class="badge muted">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
                 ${magpieBadge}
                 ${fpBadge}
+                ${quotaBadges}
+                ${speedBadge}
               </div>
               <div class="item-meta">
                 <span>检测模型：<span class="mono">${esc(checkModel || "未配置")}</span></span>
@@ -438,6 +477,19 @@
     $("#cfg-fuse-duration").value = String(cfg.fuse.durationHours);
     $("#cfg-fuse-min-active").value = cfg.fuse.minActiveAccounts;
     $("#cfg-alert-cooldown").value = cfg.fuse.alertCooldownMinutes;
+
+    $("#cfg-cooldown-enabled").checked = cfg.cooldownRecheck?.enabled !== false;
+    $("#cfg-cooldown-hours").value = cfg.cooldownRecheck?.intervalHours ?? 12;
+    $("#cfg-cooldown-autorestore").checked = Boolean(cfg.cooldownRecheck?.autoRestore);
+
+    $("#cfg-speed-enabled").checked = cfg.speedWatch?.enabled !== false;
+    $("#cfg-speed-interval").value = cfg.speedWatch?.intervalMinutes ?? 20;
+    $("#cfg-speed-spike").value = cfg.speedWatch?.spikePercent ?? 25;
+    $("#cfg-speed-samples").value = cfg.speedWatch?.minRecentSamples ?? 8;
+    $("#cfg-speed-cooldown").value = cfg.speedWatch?.cooldownMinutes ?? 60;
+
+    $("#cfg-digest-enabled").checked = Boolean(cfg.digest?.enabled);
+    $("#cfg-digest-hour").value = cfg.digest?.hour ?? 9;
 
     $("#cfg-fp-url").value = cfg.connection.fingerprintUrl || "";
     $("#cfg-magpie-url").value = cfg.connection.magpieWebUrl || "";
@@ -483,6 +535,22 @@
     $("#ntf-fs-webhook").value = n.feishu.webhook || "";
     $("#ntf-fs-secret").value = n.feishu.secret || "";
     setBadge("#status-feishu", n.feishu.enabled, n.feishu._configured);
+
+    $("#ntf-tg-enabled").checked = Boolean(n.telegram?.enabled);
+    $("#ntf-tg-token").value = n.telegram?.botToken || "";
+    $("#ntf-tg-chatid").value = n.telegram?.chatId || "";
+    $("#ntf-tg-apibase").value = n.telegram?.apiBase || "";
+    setBadge("#status-telegram", Boolean(n.telegram?.enabled), Boolean(n.telegram?._configured));
+
+    $("#ntf-dc-enabled").checked = Boolean(n.discord?.enabled);
+    $("#ntf-dc-webhook").value = n.discord?.webhook || "";
+    setBadge("#status-discord", Boolean(n.discord?.enabled), Boolean(n.discord?._configured));
+
+    $("#ntf-bk-enabled").checked = Boolean(n.bark?.enabled);
+    $("#ntf-bk-server").value = n.bark?.server || "https://api.day.app";
+    $("#ntf-bk-key").value = n.bark?.deviceKey || "";
+    $("#ntf-bk-group").value = n.bark?.group || "FingerprintGuard";
+    setBadge("#status-bark", Boolean(n.bark?.enabled), Boolean(n.bark?._configured));
 
     $("#ntf-wh-enabled").checked = n.webhook.enabled;
     $("#ntf-wh-url").value = n.webhook.url || "";
@@ -575,6 +643,7 @@
   }
 
   function renderRuntimeViews() {
+    renderProxyRiskBanner();
     renderRunningBanner();
     renderKpis();
     renderRecheckQueue();
@@ -611,6 +680,22 @@
         enabled: $("#ntf-fs-enabled").checked,
         webhook: $("#ntf-fs-webhook").value.trim(),
         secret: $("#ntf-fs-secret").value.trim(),
+      },
+      telegram: {
+        enabled: $("#ntf-tg-enabled").checked,
+        botToken: $("#ntf-tg-token").value.trim(),
+        chatId: $("#ntf-tg-chatid").value.trim(),
+        apiBase: $("#ntf-tg-apibase").value.trim(),
+      },
+      discord: {
+        enabled: $("#ntf-dc-enabled").checked,
+        webhook: $("#ntf-dc-webhook").value.trim(),
+      },
+      bark: {
+        enabled: $("#ntf-bk-enabled").checked,
+        server: $("#ntf-bk-server").value.trim() || "https://api.day.app",
+        deviceKey: $("#ntf-bk-key").value.trim(),
+        group: $("#ntf-bk-group").value.trim(),
       },
       webhook: {
         enabled: $("#ntf-wh-enabled").checked,
@@ -816,6 +901,22 @@
           minActiveAccounts: Number($("#cfg-fuse-min-active").value),
           alertCooldownMinutes: Number($("#cfg-alert-cooldown").value),
         },
+        cooldownRecheck: {
+          enabled: $("#cfg-cooldown-enabled").checked,
+          intervalHours: Number($("#cfg-cooldown-hours").value),
+          autoRestore: $("#cfg-cooldown-autorestore").checked,
+        },
+        speedWatch: {
+          enabled: $("#cfg-speed-enabled").checked,
+          intervalMinutes: Number($("#cfg-speed-interval").value),
+          spikePercent: Number($("#cfg-speed-spike").value),
+          minRecentSamples: Number($("#cfg-speed-samples").value),
+          cooldownMinutes: Number($("#cfg-speed-cooldown").value),
+        },
+        digest: {
+          enabled: $("#cfg-digest-enabled").checked,
+          hour: Number($("#cfg-digest-hour").value),
+        },
         connection: {
           fingerprintUrl: $("#cfg-fp-url").value.trim(),
           magpieWebUrl: $("#cfg-magpie-url").value.trim(),
@@ -897,6 +998,44 @@
       } catch (err) {
         showToast(err.message, "err");
       }
+    });
+
+    $("#btn-scan-speed").addEventListener("click", async () => {
+      const btn = $("#btn-scan-speed");
+      btn.disabled = true;
+      try {
+        const res = await api("speed-watch/scan", { method: "POST" });
+        const n = (res.triggered || []).length;
+        showToast(n > 0 ? `发现 ${n} 个速度/模型异常，已提前触发指纹精测` : "扫描完成，近期吐字速度正常", "ok");
+        await loadBootstrap(true);
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("#btn-send-digest").addEventListener("click", async () => {
+      const btn = $("#btn-send-digest");
+      btn.disabled = true;
+      try {
+        const res = await api("digest/send", { method: "POST" });
+        const sent = (res.notifyResults || []).filter((r) => r.ok).length;
+        showToast(sent > 0 ? `每日简报已发送至 ${sent} 个渠道` : "已生成简报（当前暂无启用的推送渠道）", "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("#proxy-risk-banner").addEventListener("click", async (e) => {
+      const prov = e.target.dataset?.dismissProxyRisk;
+      if (!prov) return;
+      try {
+        await api("proxy-risk/dismiss", { method: "POST", body: { provider: prov } });
+        $("#proxy-risk-banner").classList.add("hidden");
+      } catch {}
     });
   }
 

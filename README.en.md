@@ -16,10 +16,10 @@ A zero-dependency sidebar page plugin for [Magpie](https://github.com/yetone/mag
 
 ## Features
 
-- **Scheduled Patrol**: Configurable interval, optional weekday/working-hours window, polite queueing when a manual batch is running, and automatic rolling cleanup of older passing jobs (prevents hitting the Fingerprint plugin's 200-job history cap).
-- **Two-Step Confirmation**: Flags suspected degradation when predicted model differs and confidence `>= 70%` (configurable), then schedules a targeted recheck after 3 minutes (configurable) before taking action.
-- **Concise Alerts**: Built-in DingTalk (with HMAC-SHA256 signing), WeCom, Feishu/Lark (signed interactive card), and Generic JSON Webhook (HMAC header + custom headers), with one-click **Test & Save**.
-- **Automatic Circuit Breaker**: Calls Magpie's native `POST /api/login/off` to pause confirmed degraded accounts (indefinitely until manual restore, or timed cooldown `1h / 24h / 72h / 168h`), with a safety floor that keeps at least `N` active accounts (default `1`) online.
+- **Scheduled Patrol & Zero-Cost Speed-Spike Pre-Check**: Configurable patrol interval and working-hours window, polite queueing around manual runs, rolling cleanup of older passing jobs (stays safely under the 200-job history cap), plus background `usage.jsonl` streaming tok/s and model-drift monitoring that triggers immediate fingerprint verification when speed spikes (e.g. `+25%`).
+- **Two-Step Confirmation & Proxy/IP Risk Alert**: Flags suspected degradation when predicted model differs and confidence `>= 70%`, schedules a targeted recheck after 3 minutes before taking action, and flags potential shared proxy/IP risk when 2+ accounts under the same provider degrade concurrently.
+- **7 Notification Channels & Daily Digest**: Built-in DingTalk (HMAC-SHA256), WeCom, Feishu/Lark (signed card), Telegram, Discord, Bark (iOS), and Generic JSON Webhook with one-click **Test & Save**, concise 4-line alerts, account quota & live tok/s badges, and optional daily summary digest.
+- **Automatic Circuit Breaker & Cooldown Auto-Recheck**: Calls Magpie's native `POST /api/login/off` to pause confirmed degraded accounts with a configurable minimum active-account safety floor (default `1`), and periodically rechecks fused accounts (default every 12h) to notify or optionally auto-restore once genuine model responses return.
 
 ---
 
