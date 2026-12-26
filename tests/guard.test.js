@@ -447,6 +447,76 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  test("manual check on already-fused/paused account stays silent when still degraded and marks recovered_ready when healthy", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({
+      schedule: { enabled: false },
+      recheck: { enabled: true, delayMinutes: 3 },
+      fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0 },
+      detection: { confidenceThreshold: 70, retryOnError: 0, autoCleanFingerprintHistory: false },
+      targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+    });
+    const stateStore = new StateStore(dir);
+    stateStore.state.fusedAccounts["codex::paused@example.com"] = {
+      provider: "codex",
+      providerName: "ChatGPT",
+      agent: "codex",
+      account: "paused@example.com",
+      model: "codex/gpt-6.3-astra",
+      fusedAt: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
+      restoredAt: null,
+    };
+    stateStore.save();
+
+    let mode = "degraded";
+    const alerts = [];
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {
+        checkHealth: async () => ({ ok: true }),
+        runSingleDetection: async () =>
+          mode === "degraded"
+            ? makeJob({ id: "j-still-bad", prediction: "gpt-5.6-luna", probability: 0.99 })
+            : makeJob({ id: "j-back-ok", prediction: "gpt-6.3-astra", probability: 0.97 }),
+        cleanupHistory: async () => ({ deleted: 0, total: 1 }),
+      },
+      magpieClient: {
+        getSubscriptionProviders: async () => [
+          {
+            id: "codex",
+            name: "ChatGPT",
+            agent: "codex",
+            accounts: [
+              { user: "paused@example.com", enabled: false },
+              { user: "ok@example.com", enabled: true },
+            ],
+          },
+        ],
+      },
+      notifyFn: async (_cfg, ev) => {
+        alerts.push(ev);
+        return [{ channel: "mock", ok: true }];
+      },
+    });
+
+    // 1. Manual check while still degraded -> no recheck scheduled, no alert sent
+    const r1 = await engine.runSingleCheckNow({ provider: "codex", account: "paused@example.com", model: "codex/gpt-6.3-astra" });
+    expect(r1.status).toBe("degraded");
+    expect(r1.fuseResult.action).toBe("already_disabled");
+    expect(engine.pendingRechecks.size).toBe(0);
+    expect(alerts.length).toBe(0);
+
+    // 2. Manual check once recovered -> marks recovered_ready so user can one-click restore
+    mode = "ok";
+    const r2 = await engine.runSingleCheckNow({ provider: "codex", account: "paused@example.com", model: "codex/gpt-6.3-astra" });
+    expect(r2.status).toBe("ok");
+    expect(stateStore.state.accountStates["codex::paused@example.com::codex/gpt-6.3-astra"].status).toBe("recovered_ready");
+    expect(stateStore.state.fusedAccounts["codex::paused@example.com"].recoveredReady).toBe(true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test("detects concurrent multi-account degradation as proxy/IP risk", async () => {
     const dir = makeTmpDir();
     const configStore = new ConfigStore(dir);

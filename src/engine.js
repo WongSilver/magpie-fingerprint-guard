@@ -1267,6 +1267,12 @@ export class GuardEngine extends EventEmitter {
     // Case 1: 正常一致
     if (evaluation.verdict === "ok") {
       const wasSuspect = phase === "recheck";
+      const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
+      const fk = item.account ? fuseKey(item.provider, item.account) : "";
+      if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
+        this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
+        this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
+      }
       this.stateStore.state.accountStates[key] = {
         ...prevState,
         provider: item.provider,
@@ -1274,7 +1280,7 @@ export class GuardEngine extends EventEmitter {
         agent: item.agent,
         account: item.account,
         model: item.model,
-        status: "healthy",
+        status: isDisabledAcc ? "recovered_ready" : "healthy",
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
         lastProbability: evaluation.probability,
@@ -1284,7 +1290,7 @@ export class GuardEngine extends EventEmitter {
         consecutiveDegraded: 0,
       };
       this.stateStore.addEvent({
-        type: wasSuspect ? "recheck_recovered" : "check_ok",
+        type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
         level: "success",
         phase,
         trigger,
@@ -1297,7 +1303,9 @@ export class GuardEngine extends EventEmitter {
         jobId: evaluation.jobId,
         title: wasSuspect
           ? `复测正常（排除误判）：${item.account || item.model}`
-          : `巡检正常：${item.account || item.model}`,
+          : isDisabledAcc
+            ? `已停用账号复测恢复真模型（可手动启用）：${item.account}`
+            : `巡检正常：${item.account || item.model}`,
         detail: evaluation.reason,
       });
 
@@ -1374,6 +1382,51 @@ export class GuardEngine extends EventEmitter {
       return { status: evaluation.verdict, evaluation };
     }
 
+    // Case 3 (静默旁路): 目标账号本就已停用/已熔断 -> 仅更新状态与日志，不排二次确认、不重复发群告警
+    if (Boolean(item.account) && item.accountEnabled === false) {
+      const fk = fuseKey(item.provider, item.account);
+      if (this.stateStore.state.fusedAccounts[fk]) {
+        this.stateStore.state.fusedAccounts[fk].recoveredReady = false;
+        this.stateStore.state.fusedAccounts[fk].lastCooldownCheckAt = nowIso;
+      }
+      this.stateStore.state.accountStates[key] = {
+        ...prevState,
+        provider: item.provider,
+        providerName: item.providerName,
+        agent: item.agent,
+        account: item.account,
+        model: item.model,
+        status: "degraded",
+        lastCheckedAt: nowIso,
+        lastPrediction: evaluation.prediction,
+        lastProbability: evaluation.probability,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+        recheckDueAt: null,
+      };
+      this.stateStore.addEvent({
+        type: "disabled_account_still_degraded",
+        level: "info",
+        phase,
+        trigger,
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        prediction: evaluation.prediction,
+        probability: evaluation.probability,
+        jobId: evaluation.jobId,
+        title: `已停用账号复测仍降智（静默，不重复告警）：${item.account}`,
+        detail: evaluation.reason,
+      });
+      return {
+        status: "degraded",
+        evaluation,
+        fuseResult: { action: "already_disabled", summary: "账号已处于停用状态，未重复告警或熔断" },
+        notifyResults: [],
+      };
+    }
+
     // Case 3a: 初次降智且开启二次确认
     if (phase === "primary" && cfg.recheck.enabled) {
       const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso });
@@ -1439,7 +1492,10 @@ export class GuardEngine extends EventEmitter {
 
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAlertAt = prevState.lastAlertAt ? Date.parse(prevState.lastAlertAt) : 0;
-    const shouldAlert = fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs;
+    // 双保险：若账号已处于停用状态（already_disabled），绝不重复往群里刷降智告警
+    const shouldAlert =
+      fuseResult.action !== "already_disabled" &&
+      (fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs);
 
     let notifyResults = [];
     if (shouldAlert) {
