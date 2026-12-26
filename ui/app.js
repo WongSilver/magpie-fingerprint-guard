@@ -13,6 +13,7 @@
   let toastTimer = null;
   let sse = null;
   const dirty = { policy: false, notify: false };
+  let channelsInitialized = false;
 
   const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
   const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
@@ -21,8 +22,10 @@
     dirty[which] = Boolean(isDirty);
     const hint = $(`#${which}-dirty-hint`);
     const saved = $(`#${which}-saved-hint`);
+    const footer = $(`#${which}-footer`);
     if (hint) hint.classList.toggle("hidden", !dirty[which]);
     if (saved) saved.classList.toggle("hidden", dirty[which]);
+    if (footer) footer.classList.toggle("is-dirty", dirty[which]);
   }
 
   const $ = (sel) => document.querySelector(sel);
@@ -373,47 +376,64 @@
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
         const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
 
-        let magpieBadge = acc.enabled
-          ? `<span class="badge ok">启用中</span>`
-          : isRecoveredReady
-            ? `<span class="badge ok">冷却已恢复真模型</span>`
-            : isFusedByGuard
-              ? `<span class="badge bad">哨兵已熔断</span>`
-              : `<span class="badge muted">已暂停</span>`;
-
-        let fpBadge = `<span class="badge muted">未巡检</span>`;
-        if (latest) {
-          if (latest.status === "healthy" || latest.status === "recovered_ready") {
-            fpBadge = `<span class="badge ok">真模型 · ${esc(latest.lastPrediction || "一致")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-          } else if (latest.status === "suspect") {
-            fpBadge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-          } else if (latest.status === "degraded") {
-            fpBadge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-          } else if (latest.status === "restored") {
-            fpBadge = `<span class="badge info">已恢复待检</span>`;
-          } else {
-            fpBadge = `<span class="badge warn">${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
-          }
+        // 02 亲密性：主行只留 1 个聚焦核心状态主胶囊，消除 6 个胶囊互相抢焦点的视觉噪声
+        let primaryBadge = "";
+        if (isRecoveredReady) {
+          primaryBadge = `<span class="badge ok">冷却已恢复真模型 · ${esc(latest?.lastPrediction || "一致")} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+        } else if (isFusedByGuard) {
+          const detailTag =
+            latest?.status === "error"
+              ? "采样出错"
+              : latest?.lastPrediction
+                ? `降智 ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
+                : "确认降智";
+          primaryBadge = `<span class="badge bad">已熔断 · ${esc(detailTag)}</span>`;
+        } else if (!acc.enabled) {
+          const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
+          primaryBadge = `<span class="badge muted">已暂停${esc(pausedNote)}</span>`;
+        } else if (!latest) {
+          primaryBadge = `<span class="badge ok">启用中 · 待巡检</span>`;
+        } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
+          primaryBadge = `<span class="badge ok">启用中 · ${esc(latest.lastPrediction || "真模型")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        } else if (latest.status === "suspect") {
+          primaryBadge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        } else if (latest.status === "degraded") {
+          primaryBadge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        } else if (latest.status === "restored") {
+          primaryBadge = `<span class="badge info">启用中 · 已恢复待检</span>`;
+        } else {
+          primaryBadge = `<span class="badge warn">启用中 · ${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
         }
 
-        // 额度剩余徽章（优先显示 7 days 或剩余最低窗口）
-        const quotaBadges = (acc.quotas || []).slice(0, 2).map((w) => {
-          if (w.remaining === null || w.remaining === undefined) return "";
-          const cls = w.remaining <= 15 ? "bad" : w.remaining <= 30 ? "warn" : "muted";
-          const resetTip = w.resetsAt ? `重置时间：${fmtTime(w.resetsAt)}` : "";
-          const label = w.name ? `${w.name} 剩 ${w.remaining}%` : `剩 ${w.remaining}%`;
-          return `<span class="badge ${cls}" title="${esc(resetTip)}">${esc(label)}</span>`;
-        }).filter(Boolean).join("");
-
-        // 近期中位吐字速度（零额度旁路指标）
+        // 次行聚合遥测指标（去边框降噪，仅在低额度/飙升时文字高亮）
+        const metrics = [];
         const checkModel = latest?.model || defaultModel;
+        metrics.push(`<span class="mono">${esc(checkModel || "未配置模型")}</span>`);
+
+        for (const w of (acc.quotas || []).slice(0, 2)) {
+          if (w.remaining === null || w.remaining === undefined) continue;
+          const cls = w.remaining <= 15 ? "text-bad" : w.remaining <= 30 ? "text-warn" : "";
+          const resetTip = w.resetsAt ? `重置时间：${fmtTime(w.resetsAt)}` : "";
+          const wName = w.name === "7 days" ? "7d" : w.name === "5 hours" ? "5h" : w.name || "额度";
+          metrics.push(`<span class="${cls}" title="${esc(resetTip)}">${esc(wName)} 剩 ${w.remaining}%</span>`);
+        }
+
         const modelBase = checkModel.includes("/") ? checkModel.split("/").slice(1).join("/") : checkModel;
         const sm = speedMap[`${p.id}::${String(acc.user).toLowerCase()}::${modelBase.toLowerCase()}`];
-        let speedBadge = "";
         if (sm?.recentMedianTps) {
           const spike = sm.spikePct !== null && sm.spikePct >= (state.config?.speedWatch?.spikePercent ?? 25);
-          speedBadge = `<span class="badge ${spike ? "warn" : "muted"}" title="近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）">${sm.recentMedianTps} tok/s${spike ? ` (+${sm.spikePct}%)` : ""}</span>`;
+          const tip = `近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）`;
+          metrics.push(`<span class="${spike ? "text-warn" : ""}" title="${esc(tip)}">${sm.recentMedianTps} tok/s${spike ? ` (+${sm.spikePct}%)` : ""}</span>`);
         }
+
+        if (latest?.lastCheckedAt) {
+          metrics.push(`<span>${esc(fmtAgo(latest.lastCheckedAt))}巡检</span>`);
+        }
+        if (acc.offUntil) {
+          metrics.push(`<span>自动恢复：${esc(fmtTime(acc.offUntil))}</span>`);
+        }
+
+        const showNote = latest?.lastReason && !["healthy", "recovered_ready"].includes(latest.status);
 
         const fpReady = state.health?.fingerprint?.ok !== false;
         const checkBtn = checkModel
@@ -429,18 +449,13 @@
             <div class="item-main">
               <div class="item-title">
                 <span>${esc(acc.user)}</span>
-                <span class="badge muted">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
-                ${magpieBadge}
-                ${fpBadge}
-                ${quotaBadges}
-                ${speedBadge}
+                <span class="acc-plan">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
+                ${primaryBadge}
               </div>
-              <div class="item-meta">
-                <span>检测模型：<span class="mono">${esc(checkModel || "未配置")}</span></span>
-                <span>最近巡检：${latest?.lastCheckedAt ? esc(fmtTime(latest.lastCheckedAt)) : "尚未检测"}</span>
-                ${acc.offUntil ? `<span>自动恢复时间：${esc(fmtTime(acc.offUntil))}</span>` : ""}
-                ${latest?.lastReason ? `<span>${esc(latest.lastReason)}</span>` : ""}
+              <div class="item-metrics">
+                ${metrics.join('<span class="sep">·</span>')}
               </div>
+              ${showNote ? `<div class="item-note">${esc(latest.lastReason)}</div>` : ""}
             </div>
             <div class="item-actions">
               ${checkBtn}
@@ -558,6 +573,25 @@
     $("#ntf-wh-secret").value = n.webhook.secret || "";
     $("#ntf-wh-headers").value = n.webhook.headersJson || "";
     setBadge("#status-webhook", n.webhook.enabled, n.webhook._configured);
+
+    // 首次加载时按「已启用/已配置则展开、未配置则折叠」自动收敛页面高度（全部未配时默认展开钉钉方便引导）
+    if (!channelsInitialized) {
+      channelsInitialized = true;
+      const entries = [
+        ["dingtalk", n.dingtalk?.enabled || n.dingtalk?._configured],
+        ["wecom", n.wecom?.enabled || n.wecom?._configured],
+        ["feishu", n.feishu?.enabled || n.feishu?._configured],
+        ["telegram", n.telegram?.enabled || n.telegram?._configured],
+        ["discord", n.discord?.enabled || n.discord?._configured],
+        ["bark", n.bark?.enabled || n.bark?._configured],
+        ["webhook", n.webhook?.enabled || n.webhook?._configured],
+      ];
+      const anyConfigured = entries.some(([, active]) => active);
+      for (const [id, active] of entries) {
+        const card = $(`#card-${id}`);
+        if (card) card.open = Boolean(active || (!anyConfigured && id === "dingtalk"));
+      }
+    }
   }
 
   function renderEvents() {
@@ -722,6 +756,21 @@
       setDirty("policy", false);
       setDirty("notify", false);
       loadBootstrap(false).then(() => showToast("状态已刷新", "ok"));
+    });
+
+    // 阻止点击渠道卡片右侧「启用开关 / 测试并保存」按钮时误触发 <details> 折叠/展开
+    $$("[data-stop-toggle]").forEach((wrap) => {
+      wrap.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (e.target.closest("button")) {
+          e.preventDefault();
+          return;
+        }
+        if (e.target?.type === "checkbox" && e.target.checked) {
+          const card = wrap.closest("details");
+          if (card) card.open = true;
+        }
+      });
     });
 
     // 密钥输入框显隐切换小眼睛

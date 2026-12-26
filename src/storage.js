@@ -20,6 +20,8 @@ export function createInitialState() {
     proxyRiskAlerts: {},
     // key: `${provider}::${account}::${model}` -> last triggered ISO
     speedTriggerCooldowns: {},
+    // key: `${provider}::${account}::${model}` -> 持久化的待二次确认队列（重启自动续跑）
+    pendingRechecks: {},
     // 最近检测/告警/熔断记录（倒序，最新在前）
     events: [],
     // 哨兵创建的 page-fingerprint job ID 记录
@@ -49,6 +51,7 @@ export class StateStore {
           fusedAccounts: parsed.fusedAccounts || {},
           proxyRiskAlerts: parsed.proxyRiskAlerts || {},
           speedTriggerCooldowns: parsed.speedTriggerCooldowns || {},
+          pendingRechecks: parsed.pendingRechecks || {},
           events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : [],
           managedJobs: parsed.managedJobs || {},
         };

@@ -5,6 +5,7 @@ import path from "node:path";
 import { ConfigStore, MASKED_PLACEHOLDER, sanitizeConfigForUI } from "../src/config.js";
 import { GuardEngine, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
 import { FingerprintPluginClient } from "../src/fingerprint-client.js";
+import { MagpieClient } from "../src/magpie-client.js";
 import { buildNotificationContent, dispatchNotifications, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
 import { analyzeUsageTail } from "../src/speed-watch.js";
@@ -819,10 +820,69 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       expect(configStore.get().notifications.dingtalk.webhook).toBe("https://dt.example/real");
       expect(configStore.get().notifications.dingtalk.secret).toBe("SECreal");
       expect(sanitizeConfigForUI(configStore.get()).notifications.dingtalk._configured).toBe(true);
+
+      // Verify XSS sanitization & server-rendered version badge on GET /
+      const htmlRes = await fetch(
+        `http://127.0.0.1:${srv.port}/?theme=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E&lang=zh%3Cimg%3E`,
+      );
+      const html = await htmlRes.text();
+      expect(htmlRes.status).toBe(200);
+      expect(html).not.toContain("alert(1)");
+      expect(html).not.toContain("__GUARD_VERSION__");
+      expect(html).toContain("v0.3.0");
     } finally {
       engine.stop();
       await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("persists pending rechecks across restarts and caches Magpie quotas", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({ schedule: { enabled: false }, recheck: { enabled: true, delayMinutes: 3 } });
+    const stateStore1 = new StateStore(dir);
+
+    const eng1 = new GuardEngine({ configStore, stateStore: stateStore1, fpClient: {}, magpieClient: {} });
+    eng1.scheduleRecheck(
+      { provider: "codex", providerName: "ChatGPT", agent: "codex", account: "recheck@example.com", model: "codex/gpt-6.3-astra" },
+      { prediction: "gpt-5.6-luna", probability: 0.99 },
+    );
+    // Also inject a stale >30m entry that should be pruned on restart
+    stateStore1.state.pendingRechecks["codex::stale@example.com::codex/gpt-6.3-astra"] = {
+      dueAt: new Date(Date.now() - 40 * 60 * 1000).toISOString(),
+      provider: "codex",
+      account: "stale@example.com",
+      model: "codex/gpt-6.3-astra",
+    };
+    stateStore1.save();
+    eng1.stop();
+
+    // Simulate process restart with fresh StateStore and GuardEngine
+    const stateStore2 = new StateStore(dir);
+    const eng2 = new GuardEngine({ configStore, stateStore: stateStore2, fpClient: {}, magpieClient: {} });
+    eng2.restorePendingRechecks();
+    expect(eng2.pendingRechecks.size).toBe(1);
+    expect(eng2.pendingRechecks.has("codex::recheck@example.com::codex/gpt-6.3-astra")).toBe(true);
+    expect(stateStore2.state.pendingRechecks["codex::stale@example.com::codex/gpt-6.3-astra"]).toBeUndefined();
+    eng2.stop();
+
+    // Verify 15s quota cache avoids duplicate HTTP calls
+    let quotaCalls = 0;
+    const mc = new MagpieClient({
+      getConfig: () => ({ connection: { magpieWebUrl: "http://127.0.0.1:20800", magpieWebKey: "k" } }),
+      quotaCacheTtlMs: 15000,
+    });
+    mc.api = async () => {
+      quotaCalls++;
+      return [{ provider: "codex", user: "u@example.com", windows: [{ name: "7 days", used: 20 }] }];
+    };
+    const m1 = await mc.getQuotasMap();
+    const m2 = await mc.getQuotasMap();
+    expect(quotaCalls).toBe(1);
+    expect(m1.get("codex::u@example.com")?.[0]?.remaining).toBe(80);
+    expect(m2.get("codex::u@example.com")?.[0]?.remaining).toBe(80);
+
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });

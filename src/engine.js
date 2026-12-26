@@ -2,6 +2,21 @@ import { EventEmitter } from "node:events";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { scanUsageSpeed } from "./speed-watch.js";
 
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted || ms <= 0) return resolve();
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function norm(s) {
   return String(s || "").trim().toLowerCase();
 }
@@ -294,11 +309,38 @@ export class GuardEngine extends EventEmitter {
       .catch(() => {})
       .finally(() => {
         if (!this.stopped) {
+          this.restorePendingRechecks();
           this.rescheduleAll();
           // 启动后先静默刷一次速度指标用于 UI 展示（不主动触发指纹检测）
           this.refreshSpeedMetricsOnly();
         }
       });
+  }
+
+  /**
+   * 服务重启后自动恢复尚未过期的二次确认队列，防止插件更新/重启丢掉 3 分钟复测任务
+   */
+  restorePendingRechecks() {
+    const saved = this.stateStore.state.pendingRechecks || {};
+    const now = Date.now();
+    const maxStaleMs = 30 * 60 * 1000;
+    let changed = false;
+
+    for (const [key, entry] of Object.entries(saved)) {
+      const dueMs = Date.parse(entry?.dueAt || "");
+      if (!entry || !entry.model || !Number.isFinite(dueMs) || now - dueMs > maxStaleMs) {
+        delete saved[key];
+        changed = true;
+        continue;
+      }
+      const delayMs = Math.max(5000, dueMs - now);
+      this.armRecheckTimer(key, entry, delayMs);
+    }
+
+    if (changed) {
+      this.stateStore.state.pendingRechecks = saved;
+      this.stateStore.save();
+    }
   }
 
   stop() {
@@ -1084,7 +1126,7 @@ export class GuardEngine extends EventEmitter {
 
           const delaySec = cfg.schedule.delayBetweenTargetsSec || 0;
           if (delaySec > 0 && i < items.length - 1 && !abortController.signal.aborted) {
-            await new Promise((r) => setTimeout(r, delaySec * 1000));
+            await sleepAbortable(delaySec * 1000, abortController.signal);
           }
         }
 
@@ -1180,19 +1222,18 @@ export class GuardEngine extends EventEmitter {
     return false;
   }
 
-  scheduleRecheck(item, firstEval) {
-    const cfg = this.configStore.get();
-    const key = stateKey(item.provider, item.account, item.model);
+  armRecheckTimer(key, entry, delayMs) {
     if (this.pendingRechecks.has(key)) {
       clearTimeout(this.pendingRechecks.get(key).timer);
       this.pendingRechecks.delete(key);
     }
 
-    const delayMs = Math.max(1000, Math.round(cfg.recheck.delayMinutes * 60 * 1000));
-    const dueAt = new Date(Date.now() + delayMs).toISOString();
-
     const timer = setTimeout(() => {
       this.pendingRechecks.delete(key);
+      if (this.stateStore.state.pendingRechecks?.[key]) {
+        delete this.stateStore.state.pendingRechecks[key];
+        this.stateStore.save();
+      }
       if (this.stopped) return;
       this.enqueue(async () => {
         const abortController = new AbortController();
@@ -1201,20 +1242,31 @@ export class GuardEngine extends EventEmitter {
           startedAt: new Date().toISOString(),
           total: 1,
           progress: 0,
-          current: { provider: item.provider, account: item.account, model: item.model },
+          current: { provider: entry.provider, account: entry.account, model: entry.model },
           abortController,
         };
         this.emitUpdate("recheck_start");
         try {
-          await this.executeCheck(item, {
-            phase: "recheck",
-            trigger: "recheck",
-            firstCheck: {
-              at: new Date().toISOString(),
-              ...firstEval,
+          await this.executeCheck(
+            {
+              rule: entry.rule || { provider: entry.provider, model: entry.model, allowedPredictions: [] },
+              provider: entry.provider,
+              providerName: entry.providerName || entry.provider,
+              agent: entry.agent || entry.provider,
+              account: entry.account,
+              accountEnabled: true,
+              model: entry.model,
             },
-            signal: abortController.signal,
-          });
+            {
+              phase: "recheck",
+              trigger: "recheck",
+              firstCheck: {
+                at: entry.firstEval?.at || new Date().toISOString(),
+                ...(entry.firstEval || {}),
+              },
+              signal: abortController.signal,
+            },
+          );
         } finally {
           this.runningTask = null;
           this.emitUpdate("recheck_done");
@@ -1227,12 +1279,39 @@ export class GuardEngine extends EventEmitter {
     if (typeof timer.unref === "function") timer.unref();
     this.pendingRechecks.set(key, {
       timer,
+      dueAt: entry.dueAt,
+      provider: entry.provider,
+      account: entry.account,
+      model: entry.model,
+      firstEval: entry.firstEval,
+    });
+  }
+
+  scheduleRecheck(item, firstEval) {
+    const cfg = this.configStore.get();
+    const key = stateKey(item.provider, item.account, item.model);
+    const delayMs = Math.max(1000, Math.round(cfg.recheck.delayMinutes * 60 * 1000));
+    const dueAt = new Date(Date.now() + delayMs).toISOString();
+
+    const entry = {
       dueAt,
       provider: item.provider,
+      providerName: item.providerName,
+      agent: item.agent,
       account: item.account,
       model: item.model,
-      firstEval,
-    });
+      rule: item.rule ? { id: item.rule.id, provider: item.rule.provider, model: item.rule.model, allowedPredictions: item.rule.allowedPredictions || [] } : null,
+      firstEval: {
+        at: firstEval?.at || new Date().toISOString(),
+        prediction: firstEval?.prediction || null,
+        probability: firstEval?.probability ?? null,
+        jobId: firstEval?.jobId || "",
+      },
+    };
+
+    this.stateStore.state.pendingRechecks[key] = entry;
+    this.stateStore.save();
+    this.armRecheckTimer(key, entry, delayMs);
     this.emitUpdate("recheck_scheduled");
     return dueAt;
   }

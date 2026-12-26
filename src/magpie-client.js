@@ -59,11 +59,13 @@ export function isLoginEnabled(login, offPickSet = new Set()) {
 }
 
 export class MagpieClient {
-  constructor({ getConfig, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ getConfig, fetchImpl = globalThis.fetch, quotaCacheTtlMs = 15000 } = {}) {
     this.getConfig = getConfig;
     this.fetch = fetchImpl;
     this.cookie = "";
     this.resolvedUrl = "";
+    this.quotaCacheTtlMs = quotaCacheTtlMs;
+    this.quotaCache = null; // { at, map }
   }
 
   getWebKey() {
@@ -228,7 +230,10 @@ export class MagpieClient {
    * 读取各订阅账号的额度窗口（优先从 Magpie Web /api/usage/quotas，失败回退 ~/.config/magpie/quotas.json）
    * 返回 Map<`${provider}::${userLower}`, Array<{ name, used, remaining, resetsAt }>>
    */
-  async getQuotasMap() {
+  async getQuotasMap({ force = false } = {}) {
+    if (!force && this.quotaCache && Date.now() - this.quotaCache.at < this.quotaCacheTtlMs) {
+      return this.quotaCache.map;
+    }
     const map = new Map();
     const ingest = (entry) => {
       if (!entry || !entry.provider || !entry.user) return;
@@ -254,7 +259,10 @@ export class MagpieClient {
       const data = await this.api("GET", "/api/usage/quotas", { timeoutMs: 8000 });
       const items = Array.isArray(data) ? data : Array.isArray(data?.quotas) ? data.quotas : [];
       for (const item of items) ingest(item?.quota || item);
-      if (map.size > 0) return map;
+      if (map.size > 0) {
+        this.quotaCache = { at: Date.now(), map };
+        return map;
+      }
     } catch {
       // fallback to local quotas.json
     }
@@ -270,6 +278,7 @@ export class MagpieClient {
     } catch {
       // ignore
     }
+    this.quotaCache = { at: Date.now(), map };
     return map;
   }
 

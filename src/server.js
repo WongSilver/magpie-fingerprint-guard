@@ -51,13 +51,33 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
   });
 }
 
-function isAllowedOrigin(origin, port) {
+function safeJsonForScript(obj) {
+  return JSON.stringify(obj)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+function sanitizeThemeParam(v) {
+  return v === "dark" || v === "light" ? v : "";
+}
+
+function sanitizeLangParam(v) {
+  const s = String(v || "").trim();
+  return /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(s) ? s : "";
+}
+
+function isAllowedOrigin(origin, port, allowedOrigins = null) {
   if (!origin || origin === "null") return true;
   try {
     const u = new URL(origin);
     if (!["http:", "https:"].includes(u.protocol)) return false;
-    // 允许本机和任意经由 magpie web 反向代理进入的来源（API 仍受 Bearer Token 保护）
-    return true;
+    const host = u.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "[::1]") return true;
+    if (allowedOrigins && allowedOrigins.has(u.origin)) return true;
+    return false;
   } catch {
     return false;
   }
@@ -115,6 +135,8 @@ export async function startGuardServer({
   const version = getPkgVersion();
   const token = crypto.randomBytes(32).toString("hex");
   const sseClients = new Set();
+  const MAX_SSE_CLIENTS = 12;
+  const knownUiOrigins = new Set();
 
   const broadcast = (payload) => {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
@@ -139,7 +161,7 @@ export async function startGuardServer({
       const origin = req.headers.origin;
       const corsHeaders = {
         Vary: "Origin",
-        ...(origin && isAllowedOrigin(origin, port)
+        ...(origin && isAllowedOrigin(origin, port, knownUiOrigins)
           ? {
               "Access-Control-Allow-Origin": origin,
               "Access-Control-Allow-Headers": "Authorization, Content-Type",
@@ -165,14 +187,24 @@ export async function startGuardServer({
         return;
       }
 
-      // 2. 首页 HTML（注入本次启动的随机 Bearer Token）
+      // 2. 首页 HTML（安全注入随机 Bearer Token 与当前版本号，防 XSS 与首屏版本闪烁）
       if ((pathname === "/" || pathname === "/index.html") && req.method === "GET") {
         const uiOrigin = url.searchParams.get("uiOrigin") || "";
-        const theme = url.searchParams.get("theme") || "";
-        const lang = url.searchParams.get("lang") || "";
+        if (uiOrigin) {
+          try {
+            const u = new URL(uiOrigin);
+            if (["http:", "https:"].includes(u.protocol)) knownUiOrigins.add(u.origin);
+          } catch {
+            // ignore invalid uiOrigin
+          }
+        }
+        const theme = sanitizeThemeParam(url.searchParams.get("theme") || "");
+        const lang = sanitizeLangParam(url.searchParams.get("lang") || "");
         const rawHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
-        const bootScript = `<script>window.__GUARD_BOOT__=${JSON.stringify({ token, version, theme, lang })};</script>`;
-        const html = rawHtml.replace("</head>", `${bootScript}</head>`);
+        const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang })};</script>`;
+        const html = rawHtml
+          .replace("__GUARD_VERSION__", `v${version}`)
+          .replace("</head>", `${bootScript}</head>`);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -210,8 +242,18 @@ export async function startGuardServer({
           return;
         }
 
-        // SSE 实时推送
+        // SSE 实时推送（带最大并发连接数上限，超出时自动淘汰最老连接防句柄泄漏）
         if (pathname === "/api/events" && req.method === "GET") {
+          while (sseClients.size >= MAX_SSE_CLIENTS) {
+            const oldest = sseClients.values().next().value;
+            if (!oldest) break;
+            sseClients.delete(oldest);
+            try {
+              oldest.end();
+            } catch {
+              // ignore
+            }
+          }
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-store",
@@ -228,6 +270,7 @@ export async function startGuardServer({
               sseClients.delete(res);
             }
           }, 25000);
+          if (typeof ping.unref === "function") ping.unref();
           req.on("close", () => {
             clearInterval(ping);
             sseClients.delete(res);

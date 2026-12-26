@@ -239,7 +239,7 @@ export class FingerprintPluginClient {
    * 若遇 200 条历史上限，自动清理旧正常记录后重试。
    */
   async runSingleDetection(
-    { model, account, api = "auto", effort = "", serviceTier = "default", strict = false, sampleParallel = 3, deadlineSeconds = 300 },
+    { model, account, api = "auto", effort = "", serviceTier = "default", strict = false, sampleParallel = 1, deadlineSeconds = 300 },
     { stateStore, signal, pollIntervalMs = 2000, maxWaitBusyMs = 360000 } = {},
   ) {
     const payload = {
