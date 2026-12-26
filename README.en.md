@@ -4,6 +4,12 @@
 
 A zero-dependency sidebar page plugin for [Magpie](https://github.com/yetone/magpie) that delegates detection to the installed community **Fingerprint** plugin (`@magpie-community/page-fingerprint`), adding **scheduled patrol, two-step confirmation, alert notifications, and an automatic account circuit breaker**.
 
+## Preview
+
+![Overview & Account Health](https://raw.githubusercontent.com/WongSilver/magpie-fingerprint-guard/main/docs/preview-overview.png)
+
+![Notification Channels](https://raw.githubusercontent.com/WongSilver/magpie-fingerprint-guard/main/docs/preview-notify.png)
+
 ---
 
 ## Decoupled Design

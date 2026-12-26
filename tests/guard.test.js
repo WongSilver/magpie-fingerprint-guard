@@ -829,7 +829,8 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       expect(htmlRes.status).toBe(200);
       expect(html).not.toContain("alert(1)");
       expect(html).not.toContain("__GUARD_VERSION__");
-      expect(html).toContain("v0.3.0");
+      const pkgVer = JSON.parse(fs.readFileSync(path.resolve(import.meta.dir, "..", "package.json"), "utf8")).version;
+      expect(html).toContain(`v${pkgVer}`);
     } finally {
       engine.stop();
       await srv.close();

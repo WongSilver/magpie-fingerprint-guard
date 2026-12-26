@@ -8,23 +8,25 @@
   const messages = {
     en: {
       title: 'Fingerprint Guard',
-      connecting: 'Connecting to Fingerprint Guard service…',
-      remote: 'Please upgrade Magpie to support remote plugin services, or forward port 3489 over SSH.',
+      connecting: 'Connecting to Fingerprint Guard…',
+      remote: 'Upgrade Magpie for remote plugin services, or forward port 3489 over SSH.',
       invalidPort: 'Invalid Fingerprint Guard service port.',
       failed: 'Could not connect',
-      fallback: 'If the page does not open, open this address in your browser:',
+      fallback: 'If the page did not open, copy this address into a browser on this computer:',
       copyAddress: 'Copy address',
       copied: 'Address copied.',
+      copyFallback: 'Address selected. Copy it and open it in a browser on this computer.',
     },
     'zh-Hans': {
       title: '指纹哨兵',
       connecting: '正在连接指纹哨兵服务…',
-      remote: '请升级 Magpie 以支持远程插件服务，或通过 SSH 转发服务端口。',
+      remote: '请升级 Magpie 以支持远程插件服务，或通过 SSH 转发服务端口到本机。',
       invalidPort: '指纹哨兵服务端口无效。',
       failed: '连接失败',
       fallback: '如果页面未自动打开，请复制此地址到浏览器访问：',
       copyAddress: '复制地址',
       copied: '地址已复制。',
+      copyFallback: '已选中地址，请复制后在浏览器中打开。',
     },
     'zh-Hant': {
       title: '指紋哨兵',
@@ -35,6 +37,7 @@
       fallback: '如果頁面未自動開啟，請複製此網址到瀏覽器存取：',
       copyAddress: '複製網址',
       copied: '網址已複製。',
+      copyFallback: '已選取網址，請複製後在瀏覽器中開啟。',
     },
   };
 
@@ -57,26 +60,6 @@
     status.textContent = text.connecting;
   }
 
-  function showFallback(urlStr, errMsg) {
-    status.textContent = errMsg ? `${text.failed}: ${errMsg}` : text.fallback;
-    const box = document.getElementById('fallback');
-    const input = document.getElementById('service-url');
-    const btn = document.getElementById('copy-service-url');
-    if (urlStr && box && input) {
-      box.hidden = false;
-      input.value = urlStr;
-      btn.textContent = text.copyAddress;
-      btn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(urlStr);
-          btn.textContent = text.copied;
-        } catch {
-          input.select();
-        }
-      };
-    }
-  }
-
   return (async () => {
     const theme = await window.magpie?.ready;
     followLanguage(theme);
@@ -87,6 +70,7 @@
     document.getElementById('static-fallback').hidden = true;
 
     let service = window.magpie?.service;
+    let localFallback = '';
     if (!service) {
       const host = String(location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
       const local =
@@ -104,34 +88,53 @@
         throw new Error(text.invalidPort);
       }
       service = `http://127.0.0.1:${port}/`;
+      localFallback = service;
     }
 
     const url = new URL(service, location.href);
-    const origin = location.origin && location.origin !== 'null' ? location.origin : url.origin;
-    url.searchParams.set('uiOrigin', origin);
-    if (theme?.dark !== undefined) url.searchParams.set('theme', theme.dark ? 'dark' : 'light');
-    if (theme?.lang) url.searchParams.set('lang', String(theme.lang));
+    // Opaque Magpie web frames need the concrete proxy origin in CSP connect-src.
+    url.searchParams.set('uiOrigin', url.origin);
+    if (theme) {
+      url.searchParams.set('theme', theme.dark ? 'dark' : 'light');
+      if (theme.lang) url.searchParams.set('lang', String(theme.lang));
+    }
 
-    const healthUrl = new URL('_guard/health', url);
-    let ready = false;
-    for (let i = 0; i < 20; i++) {
-      try {
-        const res = await fetch(healthUrl, { cache: 'no-store' });
-        if (res.ok) {
-          ready = true;
-          break;
+    // 避免在沙箱页内 fetch（受 CSP 拦截会导致 7 秒空转等待），直接导航秒开服务页
+    if (localFallback) {
+      const showFallback = () => {
+        status.textContent = text.fallback;
+        const field = document.getElementById('service-url');
+        const copy = document.getElementById('copy-service-url');
+        field.value = localFallback;
+        field.onclick = () => field.select();
+        copy.textContent = text.copyAddress;
+        copy.onclick = async () => {
+          try {
+            if (!window.navigator?.clipboard?.writeText) throw new Error('no clipboard');
+            await window.navigator.clipboard.writeText(localFallback);
+            status.textContent = text.copied;
+          } catch {
+            field.focus();
+            field.select();
+            status.textContent = text.copyFallback;
+          }
+        };
+        document.getElementById('fallback').hidden = false;
+      };
+      const retryDelays = [1000, 2000, 4000];
+      const connect = (attempt) => {
+        location.replace(url.href);
+        if (attempt < retryDelays.length) {
+          setTimeout(() => connect(attempt + 1), retryDelays[attempt]);
+        } else {
+          setTimeout(showFallback, 4000);
         }
-      } catch {
-        // retry while plugin service boots
-      }
-      await new Promise((r) => setTimeout(r, 350));
+      };
+      connect(0);
+    } else {
+      location.replace(url.href);
     }
-
-    if (!ready) {
-      showFallback(url.toString(), '');
-    }
-    location.replace(url.toString());
   })().catch((err) => {
-    showFallback('', err?.message || String(err));
+    status.textContent = `${text.failed}: ${String(err?.message || err)}`;
   });
 })();
