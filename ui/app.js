@@ -496,6 +496,7 @@
     $("#cfg-magpie-key").value = cfg.connection.magpieWebKey || "";
     $("#cfg-deadline").value = cfg.detection.deadlineSeconds;
     $("#cfg-sample-parallel").value = cfg.detection.sampleParallel;
+    $("#cfg-retry-on-error").value = cfg.detection.retryOnError ?? 1;
     $("#cfg-api").value = cfg.detection.api || "auto";
   }
 
@@ -889,6 +890,7 @@
           maxFingerprintHistory: Number($("#cfg-max-history").value),
           deadlineSeconds: Number($("#cfg-deadline").value),
           sampleParallel: Number($("#cfg-sample-parallel").value),
+          retryOnError: Number($("#cfg-retry-on-error").value),
           api: $("#cfg-api").value,
         },
         recheck: {

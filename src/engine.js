@@ -56,14 +56,26 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
   ];
 
   if (!job || job.state !== "completed" || !result || result.state !== "completed") {
-    const errMsg = result?.error || job?.error || `检测未完成 (job=${job?.state || "unknown"}, target=${result?.state || "none"})`;
+    const samples = Array.isArray(result?.samples) ? result.samples : [];
+    const okSamples = samples.filter((s) => s?.state === "complete" || s?.state === "truncated").length;
+    const sampleErrs = [...new Set(samples.map((s) => String(s?.error || "").trim()).filter(Boolean))];
+    let errMsg = result?.error || job?.error || "";
+    if (!errMsg && sampleErrs.length > 0) {
+      errMsg = `采样部分失败 (${okSamples}/${samples.length} 成功)：${sampleErrs.slice(0, 2).join("；")}`;
+    } else if (!errMsg) {
+      errMsg = `检测未完成 (job=${job?.state || "unknown"}, target=${result?.state || "none"})`;
+    }
+    const partialPred = result?.analysis?.decision === "partial" ? result?.analysis?.prediction : null;
+    if (partialPred) {
+      errMsg += `（已有样本偏向 ${partialPred}）`;
+    }
     return {
       verdict: "error",
       jobId,
       expectedModel,
       expectedBase: stripProviderPrefix(expectedModel),
-      prediction: null,
-      predictionName: null,
+      prediction: partialPred,
+      predictionName: result?.analysis?.prediction_name || partialPred,
       probability: null,
       decision: result?.analysis?.decision || null,
       topCandidates: [],
@@ -576,6 +588,82 @@ export class GuardEngine extends EventEmitter {
     return checked;
   }
 
+  /**
+   * 封装带失败自动重试的单目标检测：遇到上游瞬时过载或单条样本抽风（verdict === "error"）时，
+   * 自动等待 retryDelayMs 后重跑，大幅降低偶发采样失败率。
+   */
+  async detectAndEvaluateWithRetry(item, { signal, retryDelayMs = 8000 } = {}) {
+    const cfg = this.configStore.get();
+    const maxRetries = Math.max(0, Math.min(3, Number(cfg.detection?.retryOnError ?? 1)));
+    let lastEval = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (signal?.aborted) throw new Error("Aborted");
+      if (attempt > 0 && retryDelayMs > 0) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, retryDelayMs);
+          const onAbort = () => {
+            clearTimeout(t);
+            reject(new Error("Aborted"));
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+
+      try {
+        const job = await this.fpClient.runSingleDetection(
+          {
+            model: item.model,
+            account: item.account || undefined,
+            api: cfg.detection.api,
+            effort: cfg.detection.effort,
+            serviceTier: cfg.detection.serviceTier,
+            strict: cfg.detection.strict,
+            sampleParallel: cfg.detection.sampleParallel,
+            deadlineSeconds: cfg.detection.deadlineSeconds,
+          },
+          { stateStore: this.stateStore, signal },
+        );
+
+        const evaluation = evaluateFingerprintJob(job, item.model, {
+          confidenceThreshold: cfg.detection.confidenceThreshold,
+          allowedPredictions: item.rule?.allowedPredictions || [],
+        });
+        this.stateStore.recordManagedJob(job.id, {
+          outcome: evaluation.verdict,
+          account: item.account || "",
+          model: item.model,
+        });
+
+        lastEval = evaluation;
+        if (evaluation.verdict !== "error") {
+          return evaluation;
+        }
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        lastEval = {
+          verdict: "error",
+          jobId: "",
+          expectedModel: item.model,
+          expectedBase: stripProviderPrefix(item.model),
+          prediction: null,
+          predictionName: null,
+          probability: null,
+          decision: null,
+          topCandidates: [],
+          provenanceMismatch: false,
+          responseModels: [],
+          reason: err?.message || String(err),
+        };
+      }
+    }
+
+    return lastEval;
+  }
+
   async executeCooldownCheck(item, fk, signal) {
     const cfg = this.configStore.get();
     const nowIso = new Date().toISOString();
@@ -584,28 +672,7 @@ export class GuardEngine extends EventEmitter {
 
     let evaluation;
     try {
-      const job = await this.fpClient.runSingleDetection(
-        {
-          model: item.model,
-          account: item.account,
-          api: cfg.detection.api,
-          effort: cfg.detection.effort,
-          serviceTier: cfg.detection.serviceTier,
-          strict: cfg.detection.strict,
-          sampleParallel: cfg.detection.sampleParallel,
-          deadlineSeconds: cfg.detection.deadlineSeconds,
-        },
-        { stateStore: this.stateStore, signal },
-      );
-      evaluation = evaluateFingerprintJob(job, item.model, {
-        confidenceThreshold: cfg.detection.confidenceThreshold,
-        allowedPredictions: item.rule?.allowedPredictions || [],
-      });
-      this.stateStore.recordManagedJob(job.id, {
-        outcome: evaluation.verdict,
-        account: item.account,
-        model: item.model,
-      });
+      evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
       rec.lastCooldownCheckAt = nowIso;
       this.stateStore.save();
@@ -689,10 +756,16 @@ export class GuardEngine extends EventEmitter {
       return { status: "recovered", restored, evaluation };
     }
 
-    // 仍然降智：静默记录，不打扰群通知
+    // 仍然降智 / 出错：同步刷新最新 status（修复旧 error 状态残留），静默记录不打扰群通知
     rec.recoveredReady = false;
     this.stateStore.state.accountStates[key] = {
       ...(this.stateStore.state.accountStates[key] || {}),
+      provider: item.provider,
+      providerName: item.providerName,
+      agent: item.agent,
+      account: item.account,
+      model: item.model,
+      status: evaluation.verdict,
       lastCheckedAt: nowIso,
       lastPrediction: evaluation.prediction,
       lastProbability: evaluation.probability,
@@ -700,8 +773,8 @@ export class GuardEngine extends EventEmitter {
       lastReason: evaluation.reason,
     };
     this.stateStore.addEvent({
-      type: "cooldown_still_degraded",
-      level: "info",
+      type: evaluation.verdict === "error" ? "cooldown_check_error" : "cooldown_still_degraded",
+      level: evaluation.verdict === "error" ? "warning" : "info",
       provider: item.provider,
       providerName: item.providerName,
       account: item.account,
@@ -709,7 +782,10 @@ export class GuardEngine extends EventEmitter {
       prediction: evaluation.prediction,
       probability: evaluation.probability,
       jobId: evaluation.jobId,
-      title: `冷却复测仍处于降智（继续静置）：${item.account}`,
+      title:
+        evaluation.verdict === "error"
+          ? `冷却复测采样出错（下周期再试）：${item.account}`
+          : `冷却复测仍处于降智（继续静置）：${item.account}`,
       detail: evaluation.reason,
     });
     return { status: evaluation.verdict, evaluation };
@@ -1166,32 +1242,9 @@ export class GuardEngine extends EventEmitter {
     const key = stateKey(item.provider, item.account, item.model);
     const nowIso = new Date().toISOString();
 
-    let job;
     let evaluation;
     try {
-      job = await this.fpClient.runSingleDetection(
-        {
-          model: item.model,
-          account: item.account || undefined,
-          api: cfg.detection.api,
-          effort: cfg.detection.effort,
-          serviceTier: cfg.detection.serviceTier,
-          strict: cfg.detection.strict,
-          sampleParallel: cfg.detection.sampleParallel,
-          deadlineSeconds: cfg.detection.deadlineSeconds,
-        },
-        { stateStore: this.stateStore, signal },
-      );
-
-      evaluation = evaluateFingerprintJob(job, item.model, {
-        confidenceThreshold: cfg.detection.confidenceThreshold,
-        allowedPredictions: item.rule?.allowedPredictions || [],
-      });
-      this.stateStore.recordManagedJob(job.id, {
-        outcome: evaluation.verdict,
-        account: item.account || "",
-        model: item.model,
-      });
+      evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
       evaluation = {
         verdict: "error",

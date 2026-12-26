@@ -79,9 +79,29 @@ describe("evaluateFingerprintJob", () => {
     expect(ev.verdict).toBe("ok");
   });
 
-  test("returns error on incomplete job without false degradation", () => {
-    const ev = evaluateFingerprintJob(makeJob({ state: "failed", targetState: "failed" }), "codex/gpt-6.3-astra");
+  test("returns error on incomplete job with detailed sample errors and partial prediction", () => {
+    const partialJob = {
+      id: "job-part",
+      state: "failed",
+      results: [
+        {
+          id: "t1",
+          state: "failed",
+          samples: [
+            { state: "complete", count: 300, expected_count: 300, error: null },
+            { state: "complete", count: 298, expected_count: 298, error: null },
+            { state: "failed", count: 0, expected_count: 304, error: "Upstream error: Our servers are currently overloaded." },
+          ],
+          provenance: [{ mismatch: false }],
+          analysis: { decision: "partial", prediction: "gpt-5.6-luna", prediction_name: "gpt-5.6-luna", results: [] },
+        },
+      ],
+    };
+    const ev = evaluateFingerprintJob(partialJob, "codex/gpt-6.3-astra");
     expect(ev.verdict).toBe("error");
+    expect(ev.reason).toContain("2/3 成功");
+    expect(ev.reason).toContain("overloaded");
+    expect(ev.reason).toContain("gpt-5.6-luna");
   });
 });
 
@@ -366,6 +386,64 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(enabledCalls).toEqual([{ agent: "codex", user: "cooled@example.com" }]);
     expect(alerts.length).toBe(1);
     expect(alerts[0].title).toContain("冷却恢复");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("retries transient sampling error and updates stale error status on cooldown still-degraded", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({
+      schedule: { enabled: false },
+      detection: { confidenceThreshold: 70, retryOnError: 1, sampleParallel: 1, autoCleanFingerprintHistory: false },
+      targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+    });
+    const stateStore = new StateStore(dir);
+    stateStore.state.accountStates["codex::stale@example.com::codex/gpt-6.3-astra"] = {
+      provider: "codex",
+      account: "stale@example.com",
+      model: "codex/gpt-6.3-astra",
+      status: "error",
+    };
+    stateStore.state.fusedAccounts["codex::stale@example.com"] = {
+      provider: "codex",
+      providerName: "ChatGPT",
+      agent: "codex",
+      account: "stale@example.com",
+      model: "codex/gpt-6.3-astra",
+      fusedAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+      restoredAt: null,
+    };
+    stateStore.save();
+
+    let attempts = 0;
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {
+        runSingleDetection: async () => {
+          attempts++;
+          return attempts === 1
+            ? makeJob({ id: "j-fail", state: "failed", targetState: "failed" })
+            : makeJob({ id: "j-deg2", prediction: "gpt-5.6-luna", probability: 0.99 });
+        },
+      },
+      magpieClient: { getSubscriptionProviders: async () => [] },
+    });
+
+    const evalRes = await engine.detectAndEvaluateWithRetry(
+      { rule: configStore.get().targets[0], provider: "codex", account: "stale@example.com", model: "codex/gpt-6.3-astra" },
+      { retryDelayMs: 1 },
+    );
+    expect(attempts).toBe(2);
+    expect(evalRes.verdict).toBe("degraded");
+
+    // Verify executeCooldownCheck overwrites stale "error" status with "degraded"
+    attempts = 1; // next call directly returns degraded
+    await engine.executeCooldownCheck(
+      { rule: configStore.get().targets[0], provider: "codex", providerName: "ChatGPT", agent: "codex", account: "stale@example.com", model: "codex/gpt-6.3-astra" },
+      "codex::stale@example.com",
+    );
+    expect(stateStore.state.accountStates["codex::stale@example.com::codex/gpt-6.3-astra"].status).toBe("degraded");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

@@ -27,7 +27,8 @@ export function createDefaultConfig() {
     // 检测与判定规则
     detection: {
       confidenceThreshold: 70,
-      sampleParallel: 3,
+      sampleParallel: 1, // 默认串行采样，显著降低并发撞上游过载的概率
+      retryOnError: 1, // 采样出错时自动退避重试次数（0~3）
       deadlineSeconds: 300,
       api: "auto",
       effort: "",
@@ -221,6 +222,7 @@ export function normalizeConfig(input, existing = null) {
         def.detection.confidenceThreshold,
       ),
       sampleParallel: clampInt(d.sampleParallel ?? prev.detection.sampleParallel, 1, 3, def.detection.sampleParallel),
+      retryOnError: clampInt(d.retryOnError ?? prev.detection.retryOnError, 0, 3, def.detection.retryOnError),
       deadlineSeconds: clampInt(d.deadlineSeconds ?? prev.detection.deadlineSeconds, 30, 900, def.detection.deadlineSeconds),
       api: ["auto", "chat_completions", "responses", "anthropic", "gemini"].includes(d.api)
         ? d.api
