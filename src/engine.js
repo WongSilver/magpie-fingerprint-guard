@@ -201,6 +201,7 @@ export class GuardEngine extends EventEmitter {
     this.bankTimer = null;
 
     this.latestSpeedMetrics = {};
+    this.lastProbeResult = null;
     this.pendingRechecks = new Map();
     this.runningTask = null;
     this.queue = Promise.resolve();
@@ -978,6 +979,109 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
+  async runProbeOnly({ model, account = "", api = "auto" }) {
+    return this.enqueue(async () => {
+      if (typeof this.fpClient?.checkHealth === "function") {
+        const fpHealth = await this.fpClient.checkHealth();
+        if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
+      }
+
+      const cfg = this.configStore.get();
+      const provider = model.includes("/") ? model.split("/")[0] : "";
+      const startedAt = Date.now();
+      const abortController = new AbortController();
+
+      this.runningTask = {
+        type: "probe_only",
+        startedAt: new Date(startedAt).toISOString(),
+        total: 1,
+        progress: 0,
+        current: { provider, account, model },
+        abortController,
+      };
+      this.emitUpdate("probe_start");
+
+      try {
+        const job = await this.fpClient.runSingleDetection(
+          {
+            model,
+            account: account || undefined,
+            api: api || cfg.detection.api || "auto",
+            effort: cfg.detection.effort,
+            serviceTier: cfg.detection.serviceTier,
+            strict: cfg.detection.strict,
+            sampleParallel: cfg.detection.sampleParallel,
+            deadlineSeconds: cfg.detection.deadlineSeconds,
+            retryOnError: cfg.detection.retryOnError ?? 1,
+          },
+          { signal: abortController.signal },
+        );
+
+        const evaluation = evaluateFingerprintJob(job, model, {
+          confidenceThreshold: cfg.detection.confidenceThreshold,
+        });
+        const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
+        const probe = {
+          id: job?.id || "",
+          at: new Date().toISOString(),
+          durationMs: Date.now() - startedAt,
+          provider,
+          account: account || "",
+          model,
+          api: targetRes?.api || api || "auto",
+          bankBuiltAt: job?.bank?.builtAt || null,
+          sdkVersion: job?.bank?.sdk || null,
+          verdict: evaluation.verdict,
+          prediction: evaluation.prediction,
+          predictionName: evaluation.predictionName,
+          probability: evaluation.probability,
+          reason: evaluation.reason,
+          topCandidates: evaluation.topCandidates || [],
+          samples: (targetRes?.samples || []).map((s, idx) => ({
+            index: idx + 1,
+            state: s.state,
+            count: s.count,
+            expected: s.expected_count,
+            firstByteMs: s.first_byte_ms ?? null,
+            responseModel: s.response_model || null,
+            error: s.error || null,
+          })),
+        };
+        this.lastProbeResult = probe;
+        return probe;
+      } catch (err) {
+        const probe = {
+          id: "",
+          at: new Date().toISOString(),
+          durationMs: Date.now() - startedAt,
+          provider,
+          account: account || "",
+          model,
+          api: api || "auto",
+          bankBuiltAt: null,
+          sdkVersion: null,
+          verdict: "error",
+          prediction: null,
+          predictionName: null,
+          probability: null,
+          reason: err?.message || String(err),
+          topCandidates: [],
+          samples: [],
+        };
+        this.lastProbeResult = probe;
+        return probe;
+      } finally {
+        this.runningTask = null;
+        this.emitUpdate("probe_done");
+      }
+    });
+  }
+
+  clearLastProbe() {
+    this.lastProbeResult = null;
+    this.emitUpdate("probe_cleared");
+  }
+
   cancelRunning() {
     if (!this.runningTask?.abortController) return false;
     this.runningTask.abortController.abort();
@@ -1505,6 +1609,7 @@ export class GuardEngine extends EventEmitter {
       lastSpeedScanAt: this.stateStore.state.lastSpeedScanAt,
       lastDigestDate: this.stateStore.state.lastDigestDate,
       bankStatus: this.fpClient?.getBankStatus?.() || null,
+      lastProbe: this.lastProbeResult,
       speedMetrics: this.latestSpeedMetrics,
       proxyRiskAlerts: activeProxyRisks,
       accountStates: this.stateStore.state.accountStates,

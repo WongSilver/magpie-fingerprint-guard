@@ -428,6 +428,81 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(sent[0].customLines.join("\n")).toContain("剩 38%");
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test("runProbeOnly returns rich Top-3 & sample details without fusing, alerting, or mutating account state", async () => {
+    const dir = makeTmpDir();
+    const configStore = new ConfigStore(dir);
+    configStore.save({
+      schedule: { enabled: false },
+      recheck: { enabled: true, delayMinutes: 3 },
+      fuse: { enabled: true, minActiveAccounts: 0, durationHours: 0 },
+    });
+    const stateStore = new StateStore(dir);
+
+    let fuseCalls = 0;
+    let notifyCalls = 0;
+    const engine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {
+        checkHealth: async () => ({ ok: true }),
+        runSingleDetection: async () => ({
+          id: "probe-job-1",
+          state: "completed",
+          bank: { builtAt: "2026-12-22T07:32:45.044Z", sdk: SDK_VERSION },
+          results: [{
+            id: "t1",
+            api: "responses",
+            state: "completed",
+            samples: [
+              { state: "complete", count: 310, expected_count: 310, first_byte_ms: 2100, response_model: "codex/gpt-6.3-astra", error: null },
+              { state: "complete", count: 300, expected_count: 300, first_byte_ms: 1950, response_model: "codex/gpt-6.3-astra", error: null },
+              { state: "complete", count: 320, expected_count: 320, first_byte_ms: 2250, response_model: "codex/gpt-6.3-astra", error: null },
+            ],
+            provenance: [{ mismatch: false }],
+            analysis: {
+              decision: "scored",
+              prediction: "gpt-5.6-luna",
+              prediction_name: "gpt-5.6-luna",
+              results: [
+                { model: "gpt-5.6-luna", display_name: "gpt-5.6-luna", probability: 0.998, score: 4.1 },
+                { model: "gpt-6.3-astra", display_name: "gpt-6.3-astra", probability: 0.002, score: 1.2 },
+              ],
+            },
+          }],
+        }),
+      },
+      magpieClient: {
+        disableAccount: async () => {
+          fuseCalls++;
+        },
+        enableAccount: async () => {
+          fuseCalls++;
+        },
+      },
+      notifyFn: async () => {
+        notifyCalls++;
+        return [];
+      },
+    });
+
+    const probe = await engine.runProbeOnly({ model: "codex/gpt-6.3-astra", account: "active@example.com" });
+    expect(probe.verdict).toBe("degraded");
+    expect(probe.prediction).toBe("gpt-5.6-luna");
+    expect(probe.topCandidates.length).toBe(2);
+    expect(probe.samples.length).toBe(3);
+    expect(fuseCalls).toBe(0);
+    expect(notifyCalls).toBe(0);
+    expect(engine.pendingRechecks.size).toBe(0);
+    expect(Object.keys(stateStore.state.accountStates).length).toBe(0);
+    expect(Object.keys(stateStore.state.fusedAccounts).length).toBe(0);
+    expect(stateStore.state.events.length).toBe(0);
+    expect(engine.getRuntimeSnapshot().lastProbe.id).toBe("probe-job-1");
+
+    engine.clearLastProbe();
+    expect(engine.getRuntimeSnapshot().lastProbe).toBeNull();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 describe("SpeedWatch zero-cost anomaly detection", () => {

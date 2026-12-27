@@ -366,6 +366,38 @@ export async function startGuardServer({
           return;
         }
 
+        if (pathname === "/api/probe" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          if (!body?.model || typeof body.model !== "string" || !body.model.trim()) {
+            sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
+            return;
+          }
+          if (engine.runningTask) {
+            sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
+            return;
+          }
+          const fpHealth = await fpClient.checkHealth();
+          if (!fpHealth?.ok) {
+            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
+            return;
+          }
+          engine
+            .runProbeOnly({
+              model: body.model.trim(),
+              account: body.account ? String(body.account).trim() : "",
+              api: body.api ? String(body.api).trim() : "auto",
+            })
+            .catch((e) => console.warn(`[fingerprint-guard] Quick probe error: ${e?.message || e}`));
+          sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          return;
+        }
+
+        if (pathname === "/api/probe/clear" && req.method === "POST") {
+          engine.clearLastProbe();
+          sendJson(res, 200, { ok: true }, corsHeaders);
+          return;
+        }
+
         if (pathname === "/api/check-one" && req.method === "POST") {
           const body = await readJsonBody(req);
           if (!body?.model) {

@@ -255,6 +255,7 @@
       scheduled_patrol: "定时巡检中",
       manual_patrol: "手动巡检中",
       single_check: "单目标检测中",
+      probe_only: "快速单次校验中（纯看结果）",
       speed_triggered_check: "速度异常触发精测中",
       cooldown_recheck: "熔断冷却复测中",
       recheck: "二次确认复测中",
@@ -724,6 +725,155 @@
       .join("");
   }
 
+  function populateProbeDropdown() {
+    const select = $("#probe-model");
+    if (!select) return;
+    const prevVal = select.value;
+    const models = state.catalog?.models || [];
+    if (models.length === 0) {
+      select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
+      renderProbeAccountsDropdown();
+      return;
+    }
+    const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
+    const sorted = [...models].sort((a, b) => {
+      const sa = subIds.has(a.provider) ? 0 : 1;
+      const sb = subIds.has(b.provider) ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    select.innerHTML = sorted
+      .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.name ? ` (${esc(m.name)})` : ""}</option>`)
+      .join("");
+    if (prevVal && sorted.some((m) => m.id === prevVal)) {
+      select.value = prevVal;
+    }
+    renderProbeAccountsDropdown();
+  }
+
+  function renderProbeAccountsDropdown() {
+    const select = $("#probe-account");
+    if (!select) return;
+    const prevVal = select.value;
+    const modelId = $("#probe-model")?.value || "";
+    const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
+    const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
+    const accounts = pInfo?.accounts || [];
+    const opts = [`<option value="">自动路由（不指定账号）</option>`];
+    for (const a of accounts) {
+      opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : " (已暂停)"}</option>`);
+    }
+    select.innerHTML = opts.join("");
+    if (prevVal && accounts.some((a) => a.user === prevVal)) {
+      select.value = prevVal;
+    }
+  }
+
+  function renderProbe() {
+    const btn = $("#btn-run-probe");
+    const detReady = state.health?.detector?.ok !== false;
+    const running = state.runtime?.running;
+    const isProbing = running?.type === "probe_only";
+    if (btn) {
+      btn.disabled = Boolean(running) || !detReady;
+      btn.textContent = isProbing ? "校验中…" : "开始单次校验";
+    }
+
+    const probe = state.runtime?.lastProbe;
+    const box = $("#probe-result");
+    const summaryEl = $("#probe-summary-badge");
+    if (!box || !summaryEl) return;
+
+    if (isProbing) {
+      summaryEl.innerHTML = `<span class="badge info">正在校验 ${esc(running.current?.model || "")}…</span>`;
+      const card = $("#card-quick-probe");
+      if (card) card.open = true;
+    } else if (!probe) {
+      summaryEl.textContent = "展开任选模型即时校验";
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+
+    if (!probe) return;
+
+    const verdictMap = {
+      ok: { cls: "ok", text: "指纹一致" },
+      degraded: { cls: "bad", text: "疑似降智" },
+      uncertain: { cls: "warn", text: "置信度不足" },
+      error: { cls: "warn", text: "采样出错" },
+    };
+    const v = verdictMap[probe.verdict] || verdictMap.error;
+    const predBrief = probe.prediction ? `${probe.prediction} (${fmtPct(probe.probability)})` : v.text;
+    if (!isProbing) {
+      summaryEl.innerHTML = `<span class="badge ${v.cls}">上次：${esc(predBrief)}</span>`;
+    }
+
+    const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
+    const topHtml = (probe.topCandidates || []).length
+      ? `<div class="probe-bars">
+          ${probe.topCandidates
+            .map((c, i) => {
+              const pct = Math.max(0, Math.min(100, Number(c.probability || 0) * 100));
+              const isBadBar = i === 0 && probe.verdict === "degraded";
+              return `
+                <div class="probe-bar-row">
+                  <span class="mono" title="${esc(c.displayName || c.model)}">#${i + 1} ${esc(c.displayName || c.model)}</span>
+                  <div class="probe-bar-track"><div class="probe-bar-fill${isBadBar ? " bad" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
+                  <span class="probe-bar-pct">${pct.toFixed(1)}%</span>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    const sampleStateMap = {
+      complete: { cls: "ok", text: "完成" },
+      truncated: { cls: "warn", text: "截断" },
+      failed: { cls: "bad", text: "失败" },
+      cancelled: { cls: "muted", text: "取消" },
+    };
+    const samplesHtml = (probe.samples || []).length
+      ? `<div class="probe-samples">
+          ${probe.samples
+            .map((s) => {
+              const st = sampleStateMap[s.state] || { cls: "muted", text: s.state || "-" };
+              const ttft = Number.isFinite(s.firstByteMs) ? `TTFT ${(s.firstByteMs / 1000).toFixed(1)}s` : "";
+              return `
+                <div class="probe-sample">
+                  <div class="probe-sample-head">
+                    <span>样本 #${s.index}</span>
+                    <span class="badge ${st.cls}">${esc(st.text)}</span>
+                  </div>
+                  <div class="muted">${s.count ?? 0}/${s.expected ?? 0}${ttft ? ` · ${esc(ttft)}` : ""}</div>
+                  ${s.error ? `<div class="text-bad">${esc(s.error)}</div>` : s.responseModel ? `<div class="mono muted">${esc(s.responseModel)}</div>` : ""}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    box.innerHTML = `
+      <div class="probe-result-head">
+        <div class="row-gap">
+          <span class="badge ${v.cls}">${esc(v.text)}</span>
+          <span class="mono">${esc(probe.model)}</span>
+          ${probe.account ? `<span class="muted small">账号：${esc(probe.account)}</span>` : `<span class="muted small">自动路由</span>`}
+        </div>
+        <div class="row-gap">
+          <span class="muted small">${esc(probe.api)} · 耗时 ${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+          <button id="btn-clear-probe" class="btn small" type="button">清除</button>
+        </div>
+      </div>
+      <div class="small muted">${esc(probe.reason || "")}</div>
+      ${topHtml}
+      ${samplesHtml}
+    `;
+    box.classList.remove("hidden");
+  }
+
   function renderRuntimeViews() {
     renderHealth();
     renderProxyRiskBanner();
@@ -731,12 +881,14 @@
     renderKpis();
     renderRecheckQueue();
     renderAccounts();
+    renderProbe();
     renderEvents();
   }
 
   function renderAll(forceForms = true) {
     renderRules();
     populateAddRuleDropdown();
+    populateProbeDropdown();
     if (forceForms || !dirty.policy) fillPolicyForm();
     if (forceForms || !dirty.notify) fillNotifyForm();
     renderRuntimeViews();
@@ -860,6 +1012,30 @@
     });
     $("#new-rule-model").addEventListener("change", renderAccountCheckboxesForSelectedModel);
     $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
+
+    $("#probe-model")?.addEventListener("change", renderProbeAccountsDropdown);
+    $("#btn-run-probe")?.addEventListener("click", async () => {
+      const model = $("#probe-model")?.value;
+      if (!model) return showToast("请先选择要校验的模型", "err");
+      const account = $("#probe-account")?.value || "";
+      const apiProto = $("#probe-api")?.value || "auto";
+      try {
+        await api("probe", { method: "POST", body: { model, account, api: apiProto } });
+        const card = $("#card-quick-probe");
+        if (card) card.open = true;
+        showToast(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, "ok");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+    $("#probe-result")?.addEventListener("click", async (e) => {
+      if (e.target.id !== "btn-clear-probe") return;
+      try {
+        await api("probe/clear", { method: "POST" });
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
 
     $("#btn-add-rule-confirm").addEventListener("click", async () => {
       const model = $("#new-rule-model").value;
