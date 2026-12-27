@@ -62,7 +62,7 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
 /**
  * 根据指纹检测返回的 Job 对象进行降智判定。
  */
-export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 70, allowedPredictions = [] } = {}) {
+export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 85, allowedPredictions = [] } = {}) {
   const jobId = job?.id || "";
   const result = Array.isArray(job?.results) ? job.results[0] : null;
   const provenanceMismatch = Boolean(result?.provenance?.some((p) => p?.mismatch));

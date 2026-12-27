@@ -25,7 +25,7 @@ export function createDefaultConfig() {
     },
     // 检测与判定规则
     detection: {
-      confidenceThreshold: 70,
+      confidenceThreshold: 85,
       sampleParallel: 1, // 默认串行采样，显著降低并发撞上游过载的概率
       retryOnError: 1, // 采样出错时自动退避重试次数（0~3）
       deadlineSeconds: 300,

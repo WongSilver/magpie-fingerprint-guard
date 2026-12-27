@@ -81,6 +81,18 @@ describe("evaluateFingerprintJob", () => {
     expect(ev.verdict).toBe("uncertain");
   });
 
+  test("defaults confidence threshold to 85% for new installs", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = new ConfigStore(dir);
+      expect(store.get().detection.confidenceThreshold).toBe(85);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    expect(evaluateFingerprintJob(makeJob({ prediction: "gpt-5.6-luna", probability: 0.84 }), "codex/gpt-6.3-astra").verdict).toBe("uncertain");
+    expect(evaluateFingerprintJob(makeJob({ prediction: "gpt-5.6-luna", probability: 0.86 }), "codex/gpt-6.3-astra").verdict).toBe("degraded");
+  });
+
   test("respects allowedPredictions whitelist", () => {
     const ev = evaluateFingerprintJob(makeJob({ prediction: "gpt-6.3-astra-preview", probability: 0.95 }), "codex/gpt-6.3-astra", {
       confidenceThreshold: 70,
