@@ -14,6 +14,7 @@
   let sse = null;
   const dirty = { policy: false, notify: false };
   let channelsInitialized = false;
+  let eventFilter = "all";
 
   const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
   const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
@@ -212,7 +213,7 @@
       if (bank?.updating) {
         bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在从云端下载最新模型指纹库…`;
       } else if (bank?.ready) {
-        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 已收录 ${bank.modelCount || 0} 个模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`;
+        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 已收录 ${bank.modelCount || 0} 个模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}（主源 lm.ikale.io，自动回退国内镜像）`;
       } else if (bank?.error) {
         bankLine.textContent = `指纹库同步失败：${bank.error}`;
       } else {
@@ -349,18 +350,21 @@
             : "全部启用中账号";
         const allowText = r.allowedPredictions?.length ? ` · 白名单: ${r.allowedPredictions.join(", ")}` : "";
         return `
-          <div class="item-row">
+          <div class="item-row${r.enabled ? "" : " is-paused"}">
             <div class="item-main">
               <div class="item-title">
-                <span class="badge ${r.enabled ? "ok" : "muted"}">${r.enabled ? "启用" : "停用"}</span>
                 <span class="mono">${esc(r.model)}</span>
+                <span class="badge ${r.enabled ? "ok" : "muted"}">${r.enabled ? "监控中" : "已停用"}</span>
               </div>
               <div class="item-meta">
                 <span>范围：${esc(scopeText)}${esc(allowText)}</span>
               </div>
             </div>
             <div class="item-actions">
-              <button class="btn small" type="button" data-rule-toggle="${esc(r.id)}">${r.enabled ? "禁用" : "启用"}</button>
+              <label class="switch" title="${r.enabled ? "关闭此规则" : "启用此规则"}">
+                <input type="checkbox" data-rule-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} />
+                <span>${r.enabled ? "启用" : "停用"}</span>
+              </label>
               <button class="btn small danger" type="button" data-rule-del="${esc(r.id)}">删除</button>
             </div>
           </div>
@@ -550,6 +554,20 @@
     $("#cfg-sample-parallel").value = cfg.detection.sampleParallel;
     $("#cfg-retry-on-error").value = cfg.detection.retryOnError ?? 1;
     $("#cfg-api").value = cfg.detection.api === "anthropic" ? "messages" : cfg.detection.api || "auto";
+    syncPolicyVisualStates();
+  }
+
+  function syncPolicyVisualStates() {
+    $("#body-schedule")?.classList.toggle("is-dimmed", !$("#cfg-schedule-enabled").checked);
+    $("#field-recheck-delay")?.classList.toggle("is-dimmed", !$("#cfg-recheck-enabled").checked);
+    $("#body-fuse")?.classList.toggle("is-dimmed", !$("#cfg-fuse-enabled").checked);
+    $("#body-cooldown")?.classList.toggle("is-dimmed", !$("#cfg-cooldown-enabled").checked);
+    $("#body-speed")?.classList.toggle("is-dimmed", !$("#cfg-speed-enabled").checked);
+    $("#body-digest")?.classList.toggle("is-dimmed", !$("#cfg-digest-enabled").checked);
+    const curInterval = String($("#cfg-interval")?.value || "").trim();
+    $$(".pill-btn[data-interval]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.interval === curInterval);
+    });
   }
 
   function fillNotifyForm() {
@@ -632,7 +650,7 @@
   }
 
   function renderEvents() {
-    const onlyAlerts = $("#filter-alerts-only")?.checked;
+    const onlyAlerts = eventFilter === "alerts";
     let events = state.runtime?.events || [];
     if (onlyAlerts) {
       events = events.filter((e) => e.level === "critical" || e.level === "warning");
@@ -896,26 +914,33 @@
       }
     });
 
-    // 规则操作委托
-    $("#rules-list").addEventListener("click", async (e) => {
-      const toggleId = e.target.dataset?.ruleToggle;
-      const delId = e.target.dataset?.ruleDel;
-      if (!toggleId && !delId) return;
-      let nextTargets = [...(state.config?.targets || [])];
-      if (toggleId) {
-        nextTargets = nextTargets.map((r) => (r.id === toggleId ? { ...r, enabled: !r.enabled } : r));
-      } else if (delId) {
-        nextTargets = nextTargets.filter((r) => r.id !== delId);
-      }
+    // 规则操作委托（滑动开关即时启停 + 删除按钮）
+    const mutateRule = async (nextTargets, toastMsg) => {
       try {
         const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
         state.config = res.config;
         renderRules();
         renderAccounts();
-        showToast(delId ? "规则已删除" : "规则状态已更新", "ok");
+        showToast(toastMsg, "ok");
       } catch (err) {
         showToast(err.message, "err");
+        renderRules();
       }
+    };
+
+    $("#rules-list").addEventListener("change", (e) => {
+      const toggleId = e.target.dataset?.ruleToggle;
+      if (!toggleId) return;
+      const enabled = Boolean(e.target.checked);
+      const nextTargets = (state.config?.targets || []).map((r) => (r.id === toggleId ? { ...r, enabled } : r));
+      mutateRule(nextTargets, enabled ? "监控规则已启用" : "监控规则已停用");
+    });
+
+    $("#rules-list").addEventListener("click", (e) => {
+      const delId = e.target.dataset?.ruleDel;
+      if (!delId) return;
+      const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
+      mutateRule(nextTargets, "规则已删除");
     });
 
     // 账号列表按钮委托
@@ -944,13 +969,24 @@
       }
     });
 
-    // 快捷周期按钮
+    // 快捷周期按钮（位于巡检周期标签行右侧，实时高亮当前值）
     $$(".pill-btn[data-interval]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("#cfg-interval").value = btn.dataset.interval;
+        syncPolicyVisualStates();
         setDirty("policy", true);
       });
     });
+
+    $("#cfg-interval").addEventListener("input", syncPolicyVisualStates);
+    [
+      "#cfg-schedule-enabled",
+      "#cfg-recheck-enabled",
+      "#cfg-fuse-enabled",
+      "#cfg-cooldown-enabled",
+      "#cfg-speed-enabled",
+      "#cfg-digest-enabled",
+    ].forEach((sel) => $(sel)?.addEventListener("change", syncPolicyVisualStates));
 
     $("#cfg-work-hours").addEventListener("change", (e) => {
       $("#work-hours-row").classList.toggle("hidden", !e.target.checked);
@@ -1071,7 +1107,13 @@
       });
     });
 
-    $("#filter-alerts-only").addEventListener("change", renderEvents);
+    $$(".seg-btn[data-event-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        eventFilter = btn.dataset.eventFilter || "all";
+        $$(".seg-btn[data-event-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderEvents();
+      });
+    });
 
     const triggerBankCheck = async (btn) => {
       if (btn) btn.disabled = true;
