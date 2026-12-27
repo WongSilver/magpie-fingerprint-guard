@@ -26,7 +26,7 @@ A **standalone, zero-external-plugin** sidebar page plugin for [Magpie](https://
 - **Two-Step Confirmation & Proxy/IP Risk Alert**: Flags suspected degradation when predicted model differs and confidence `>= 85%`, persists and schedules a targeted recheck after 3 minutes before taking action, and flags potential shared proxy/IP risk when 2+ accounts under the same provider degrade concurrently.
 - **7 Notification Channels & Daily Digest**: Built-in DingTalk (HMAC-SHA256), WeCom, Feishu/Lark (signed card), Telegram, Discord, Bark (iOS), and Generic JSON Webhook with one-click **Test & Save**, concise 4-line alerts, account quota & live tok/s badges, and optional daily summary digest.
 - **Automatic Circuit Breaker & Cooldown Auto-Recheck**: Calls Magpie's native `POST /api/login/off` to pause confirmed degraded accounts with a configurable minimum active-account safety floor (default `1`), and periodically rechecks fused accounts (default every 12h) to notify or optionally auto-restore once genuine model responses return.
-- **Quick Read-Only Probe**: Collapsible single-run probe card on the Overview page to inspect any Magpie model (optionally pinned to a specific account) with Top-3 candidate bars and per-sample timing—without fusing, rechecking, or sending group alerts.
+- **Dedicated Single-Run Probe Tab**: Standalone read-only probe tab to inspect any Magpie model (optionally pinned to a specific account) with Top-3 candidate bars and per-sample timing—without fusing, rechecking, or sending group alerts.
 
 ---
 

@@ -35,6 +35,7 @@
 
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="overview" role="tab">总览与账号</button>
+        <button class="tab" data-tab="probe" role="tab">单次校验</button>
         <button class="tab" data-tab="policy" role="tab">巡检与熔断策略</button>
         <button class="tab" data-tab="notify" role="tab">异常推送</button>
         <button class="tab" data-tab="events" role="tab">巡检日志</button>
@@ -63,45 +64,6 @@
           </div>
           <div id="accounts-list" class="list"></div>
         </div>
-
-        <details id="card-quick-probe" class="card channel-card">
-          <summary class="channel-summary">
-            <div class="channel-title-wrap">
-              <span class="channel-caret">▸</span>
-              <h2>快速单次校验</h2>
-              <span class="badge info">纯看结果 · 不熔断不推送</span>
-            </div>
-            <span id="probe-summary-badge" class="muted small">展开任选模型即时校验</span>
-          </summary>
-          <div class="channel-body">
-            <div class="form-grid cols-3">
-              <label>
-                <span>选择校验模型</span>
-                <select id="probe-model"></select>
-              </label>
-              <label>
-                <span>指定订阅账号（可选）</span>
-                <select id="probe-account">
-                  <option value="">自动路由（不指定账号）</option>
-                </select>
-              </label>
-              <label>
-                <span>API 协议</span>
-                <select id="probe-api">
-                  <option value="auto">auto（按模型自动选择）</option>
-                  <option value="responses">responses</option>
-                  <option value="chat_completions">chat_completions</option>
-                  <option value="messages">messages (Anthropic)</option>
-                </select>
-              </label>
-            </div>
-            <div class="probe-actions">
-              <span class="muted small">纯只读探测：不改动账号启停状态、不排二次确认队列、不发送群机器人告警</span>
-              <button id="btn-run-probe" class="btn primary small" type="button">开始单次校验</button>
-            </div>
-            <div id="probe-result" class="probe-result hidden"></div>
-          </div>
-        </details>
 
         <div class="card">
           <div class="card-head">
@@ -142,7 +104,57 @@
         </div>
       </section>
 
-      <!-- Tab 2: 巡检与熔断策略 -->
+      <!-- Tab 2: 单次校验 -->
+      <section id="panel-probe" class="panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="row-gap">
+                <h2>模型单次校验</h2>
+                <span class="badge info">纯看结果 · 不熔断不推送</span>
+              </div>
+              <p class="muted small">任选 Magpie 网关中的任意模型进行只读指纹探测，不改动账号启停、不排二次确认、不推送群通知。</p>
+            </div>
+            <button id="btn-run-probe" class="btn primary" type="button">开始单次校验</button>
+          </div>
+          <div class="form-grid cols-3">
+            <label>
+              <span>选择校验模型</span>
+              <select id="probe-model"></select>
+            </label>
+            <label>
+              <span>指定订阅账号（可选）</span>
+              <select id="probe-account">
+                <option value="">自动路由（不指定账号）</option>
+              </select>
+            </label>
+            <label>
+              <span>API 协议</span>
+              <select id="probe-api">
+                <option value="auto">auto（按模型自动选择）</option>
+                <option value="responses">responses</option>
+                <option value="chat_completions">chat_completions</option>
+                <option value="messages">messages (Anthropic)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>校验结果</h2>
+              <p class="muted small">展示指纹判定结论、Top-3 候选模型概率分布与 3 条样本采集明细。</p>
+            </div>
+            <button id="btn-clear-probe" class="btn small hidden" type="button">清除结果</button>
+          </div>
+          <div id="probe-result" class="probe-body">
+            <div class="empty">选择上方模型并点击「开始单次校验」，结果将在此展示。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: 巡检与熔断策略 -->
       <section id="panel-policy" class="panel">
         <div id="policy-form" class="stack">
           <div class="section-label">核心巡检与熔断</div>

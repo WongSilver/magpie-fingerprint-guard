@@ -771,6 +771,7 @@
 
   function renderProbe() {
     const btn = $("#btn-run-probe");
+    const clearBtn = $("#btn-clear-probe");
     const detReady = state.health?.detector?.ok !== false;
     const running = state.runtime?.running;
     const isProbing = running?.type === "probe_only";
@@ -781,21 +782,19 @@
 
     const probe = state.runtime?.lastProbe;
     const box = $("#probe-result");
-    const summaryEl = $("#probe-summary-badge");
-    if (!box || !summaryEl) return;
+    if (!box) return;
 
-    if (isProbing) {
-      summaryEl.innerHTML = `<span class="badge info">正在校验 ${esc(running.current?.model || "")}…</span>`;
-      const card = $("#card-quick-probe");
-      if (card) card.open = true;
-    } else if (!probe) {
-      summaryEl.textContent = "展开任选模型即时校验";
-      box.classList.add("hidden");
-      box.innerHTML = "";
+    if (clearBtn) clearBtn.classList.toggle("hidden", !probe || isProbing);
+
+    if (isProbing && !probe) {
+      box.innerHTML = `<div class="empty">正在对 <span class="mono">${esc(running.current?.model || "")}</span> 执行 3 轮数字指纹采样，请稍候…</div>`;
       return;
     }
 
-    if (!probe) return;
+    if (!probe) {
+      box.innerHTML = `<div class="empty">选择上方模型并点击「开始单次校验」，结果将在此展示。</div>`;
+      return;
+    }
 
     const verdictMap = {
       ok: { cls: "ok", text: "指纹一致" },
@@ -804,12 +803,8 @@
       error: { cls: "warn", text: "采样出错" },
     };
     const v = verdictMap[probe.verdict] || verdictMap.error;
-    const predBrief = probe.prediction ? `${probe.prediction} (${fmtPct(probe.probability)})` : v.text;
-    if (!isProbing) {
-      summaryEl.innerHTML = `<span class="badge ${v.cls}">上次：${esc(predBrief)}</span>`;
-    }
-
     const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
+
     const topHtml = (probe.topCandidates || []).length
       ? `<div class="probe-bars">
           ${probe.topCandidates
@@ -862,16 +857,12 @@
           <span class="mono">${esc(probe.model)}</span>
           ${probe.account ? `<span class="muted small">账号：${esc(probe.account)}</span>` : `<span class="muted small">自动路由</span>`}
         </div>
-        <div class="row-gap">
-          <span class="muted small">${esc(probe.api)} · 耗时 ${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
-          <button id="btn-clear-probe" class="btn small" type="button">清除</button>
-        </div>
+        <span class="muted small">${esc(probe.api)} · 耗时 ${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
       </div>
       <div class="small muted">${esc(probe.reason || "")}</div>
       ${topHtml}
       ${samplesHtml}
     `;
-    box.classList.remove("hidden");
   }
 
   function renderRuntimeViews() {
@@ -1021,15 +1012,12 @@
       const apiProto = $("#probe-api")?.value || "auto";
       try {
         await api("probe", { method: "POST", body: { model, account, api: apiProto } });
-        const card = $("#card-quick-probe");
-        if (card) card.open = true;
         showToast(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, "ok");
       } catch (err) {
         showToast(err.message, "err");
       }
     });
-    $("#probe-result")?.addEventListener("click", async (e) => {
-      if (e.target.id !== "btn-clear-probe") return;
+    $("#btn-clear-probe")?.addEventListener("click", async () => {
       try {
         await api("probe/clear", { method: "POST" });
       } catch (err) {

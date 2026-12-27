@@ -942,24 +942,10 @@ select:focus {
   opacity: 0.65;
 }
 
-.probe-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2) var(--sp-3);
-  margin-top: var(--sp-3);
-}
-
-.probe-result {
-  margin-top: var(--sp-3);
-  padding: 14px 16px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--fg) 2%, var(--bg));
+.probe-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .probe-result-head {
