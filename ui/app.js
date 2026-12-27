@@ -25,7 +25,6 @@
   let lastSeenCompletionId = null;
   let bootstrapLoadedOnce = false;
   const dirty = { policy: false, notify: false };
-  let channelsInitialized = false;
   let eventFilter = "all";
   let eventAccountFilter = "";
   let selectedProbeId = "";
@@ -956,15 +955,6 @@
     $("#ntf-wh-headers").value = n.webhook.headersJson || "";
 
     renderNotifyBadges();
-
-    if (!channelsInitialized) {
-      channelsInitialized = true;
-      const anyConfigured = NOTIFY_CHANNEL_IDS.some((id) => n[id]?.enabled || n[id]?._configured);
-      for (const id of NOTIFY_CHANNEL_IDS) {
-        const card = $(`#card-${id}`);
-        if (card) card.open = Boolean(n[id]?.enabled || n[id]?._configured || (!anyConfigured && id === "dingtalk"));
-      }
-    }
   }
 
   function renderEvents() {
@@ -1506,7 +1496,9 @@
         }
         if (e.target?.type === "checkbox" && e.target.checked) {
           const card = wrap.closest("details");
-          if (card) card.open = true;
+          const chId = card?.id?.startsWith("card-") ? card.id.slice(5) : "";
+          const isConfiguredChannel = chId && state.config?.notifications?.[chId]?._configured;
+          if (card && !isConfiguredChannel) card.open = true;
         }
       });
     });
