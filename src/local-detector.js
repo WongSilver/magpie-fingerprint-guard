@@ -290,6 +290,8 @@ class ScopedGatewayProxy {
   }
 
   async handleRequest(req, res) {
+    req.on("error", () => {});
+    res.on("error", () => {});
     if (req.method !== "POST") {
       res.writeHead(405, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: "Method not allowed" } }));
@@ -338,7 +340,16 @@ class ScopedGatewayProxy {
     }
 
     const upstreamAbort = new AbortController();
-    const onParentAbort = () => upstreamAbort.abort();
+    const onParentAbort = () => {
+      upstreamAbort.abort();
+      if (res.headersSent && !res.writableEnded) {
+        try {
+          res.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    };
     const onResClose = () => {
       if (!res.writableEnded) upstreamAbort.abort();
     };

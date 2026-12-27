@@ -1009,6 +1009,27 @@ select:focus {
   font-weight: 550;
 }
 
+.probe-live {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--card));
+  font-size: 13px;
+}
+
+.probe-stale {
+  opacity: 0.6;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .checkbox-row {
   display: flex;
   flex-wrap: wrap;
@@ -1130,6 +1151,11 @@ select:focus {
 .toast.ok {
   background: var(--green);
   color: #fff;
+}
+
+.toast.warn {
+  background: var(--amber);
+  color: #111;
 }
 
 .events-list {

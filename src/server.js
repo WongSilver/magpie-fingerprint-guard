@@ -37,10 +37,17 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
     req.on("data", (c) => {
+      if (settled) return;
       total += c.length;
       if (total > maxBytes) {
-        reject(Object.assign(new Error("Request body too large"), { status: 413 }));
+        finish(reject, Object.assign(new Error("Request body too large"), { status: 413 }));
         req.destroy();
         return;
       }
@@ -48,14 +55,14 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
     });
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) return resolve({});
+      if (!raw) return finish(resolve, {});
       try {
-        resolve(JSON.parse(raw));
+        finish(resolve, JSON.parse(raw));
       } catch {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
+        finish(reject, Object.assign(new Error("Invalid JSON body"), { status: 400 }));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => finish(reject, err));
   });
 }
 
@@ -176,6 +183,8 @@ export async function startGuardServer({
   engine.on("update", onEngineUpdate);
 
   const server = http.createServer(async (req, res) => {
+    req.on("error", () => {});
+    res.on("error", () => {});
     try {
       const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
       const pathname = url.pathname;
@@ -392,10 +401,23 @@ export async function startGuardServer({
             sendJson(res, 409, { error: "当前已有巡检或复测任务正在执行中，请稍候" }, corsHeaders);
             return;
           }
+          const cfg = configStore.get();
+          const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
+          if (enabledRules.length === 0) {
+            sendJson(res, 400, { error: "请先在下方「监控目标规则」中添加并启用至少 1 条监控模型" }, corsHeaders);
+            return;
+          }
           const fpHealth = await fpClient.checkHealth();
           if (!fpHealth?.ok) {
             sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
             return;
+          }
+          if (typeof engine.resolvePatrolItems === "function") {
+            const items = await engine.resolvePatrolItems(cfg);
+            if (items.length === 0) {
+              sendJson(res, 400, { error: "当前监控规则下暂无「启用中」的在线账号可巡检（已熔断账号由下方冷却复测跟踪）" }, corsHeaders);
+              return;
+            }
           }
           engine.runPatrol({ trigger: "manual" }).catch((e) => console.warn(`[fingerprint-guard] Manual patrol error: ${e?.message || e}`));
           sendJson(res, 202, { ok: true, started: true }, corsHeaders);
@@ -541,13 +563,28 @@ export async function startGuardServer({
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not found");
     } catch (err) {
-      sendJson(res, Number(err?.status) || 500, { error: err?.message || String(err) });
+      if (!res.headersSent && !res.writableEnded) {
+        sendJson(res, Number(err?.status) || 500, { error: err?.message || String(err) });
+      } else if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
     }
   });
 
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
   server.requestTimeout = 300000;
+  server.on("clientError", (_err, socket) => {
+    try {
+      if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    } catch {
+      // ignore
+    }
+  });
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

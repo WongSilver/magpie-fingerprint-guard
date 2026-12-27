@@ -501,6 +501,9 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(Object.keys(stateStore.state.fusedAccounts).length).toBe(0);
     expect(stateStore.state.events.length).toBe(0);
     expect(engine.getRuntimeSnapshot().lastProbe.id).toBe("probe-job-1");
+    expect(engine.getRuntimeSnapshot().lastCompletion.type).toBe("probe_only");
+    expect(engine.getRuntimeSnapshot().lastCompletion.level).toBe("warning");
+    expect(engine.getRuntimeSnapshot().lastCompletion.message).toContain("gpt-5.6-luna");
 
     engine.clearLastProbe();
     expect(engine.getRuntimeSnapshot().lastProbe).toBeNull();
@@ -849,6 +852,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
         body: JSON.stringify({ channel: "__proto__" }),
       });
       expect(badChan.status).toBe(400);
+
+      const noRulesPatrol = await fetch(`http://127.0.0.1:${srv.port}/api/patrol/run`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(noRulesPatrol.status).toBe(400);
+      expect((await noRulesPatrol.json()).error).toContain("监控模型");
 
       const bankRes = await fetch(`http://127.0.0.1:${srv.port}/api/bank/check`, {
         method: "POST",

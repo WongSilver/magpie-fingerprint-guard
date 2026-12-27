@@ -17,7 +17,10 @@
   let sseRetryAttempt = 0;
   let sseRetryTimer = null;
   let fallbackPollTimer = null;
+  let runningElapsedTimer = null;
   let lastBootstrapAt = 0;
+  let lastSeenCompletionId = null;
+  let bootstrapLoadedOnce = false;
   const dirty = { policy: false, notify: false };
   let channelsInitialized = false;
   let eventFilter = "all";
@@ -92,6 +95,86 @@
   function fmtPct(prob) {
     if (prob === null || prob === undefined || !Number.isFinite(Number(prob))) return "-";
     return `${(Number(prob) * 100).toFixed(1)}%`;
+  }
+
+  function fmtElapsed(startedAt) {
+    const t = Date.parse(startedAt || "");
+    if (!Number.isFinite(t)) return "";
+    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
+  }
+
+  async function withButtonLoading(btn, loadingText, fn) {
+    if (!btn) return fn();
+    if (btn.dataset.busy === "1") return;
+    const prevText = btn.textContent;
+    btn.dataset.busy = "1";
+    btn.disabled = true;
+    if (loadingText) btn.textContent = loadingText;
+    try {
+      return await fn();
+    } finally {
+      delete btn.dataset.busy;
+      btn.textContent = prevText;
+      btn.disabled = false;
+      if (state.runtime && (btn.id === "btn-run-patrol" || btn.id === "btn-cancel-patrol" || btn.id === "btn-run-probe")) {
+        renderRunningBanner();
+        renderProbe();
+      }
+    }
+  }
+
+  function armInlineConfirm(btn, confirmLabel, onConfirm) {
+    if (btn.dataset.confirmArmed === "1") {
+      clearTimeout(Number(btn.dataset.confirmTimer || 0));
+      delete btn.dataset.confirmArmed;
+      delete btn.dataset.confirmTimer;
+      btn.textContent = btn.dataset.confirmOrig || btn.textContent;
+      delete btn.dataset.confirmOrig;
+      return onConfirm();
+    }
+    btn.dataset.confirmOrig = btn.textContent;
+    btn.dataset.confirmArmed = "1";
+    btn.textContent = confirmLabel;
+    const tid = setTimeout(() => {
+      if (btn.dataset.confirmArmed === "1") {
+        btn.textContent = btn.dataset.confirmOrig || btn.textContent;
+        delete btn.dataset.confirmArmed;
+        delete btn.dataset.confirmOrig;
+        delete btn.dataset.confirmTimer;
+      }
+    }, 3500);
+    btn.dataset.confirmTimer = String(tid);
+  }
+
+  function maybeToastCompletion(runtime, suppress = false) {
+    const comp = runtime?.lastCompletion;
+    if (!comp?.id || comp.id === lastSeenCompletionId) return;
+    lastSeenCompletionId = comp.id;
+    if (suppress) return;
+    const kind = comp.level === "success" ? "ok" : comp.level === "error" ? "err" : comp.level === "warning" ? "warn" : "";
+    showToast(comp.message, kind);
+  }
+
+  function syncElapsedTicker() {
+    const isRunning = Boolean(state.runtime?.running);
+    if (isRunning && !runningElapsedTimer) {
+      runningElapsedTimer = setInterval(() => {
+        if (!state.runtime?.running) {
+          clearInterval(runningElapsedTimer);
+          runningElapsedTimer = null;
+          return;
+        }
+        renderRunningBanner();
+        if (state.runtime.running.type === "probe_only") renderProbe();
+      }, 1000);
+    } else if (!isRunning && runningElapsedTimer) {
+      clearInterval(runningElapsedTimer);
+      runningElapsedTimer = null;
+    }
   }
 
   function shouldAutoReloadOn401() {
@@ -183,6 +266,7 @@
           if (res?.runtime) {
             const prevRunning = Boolean(state.runtime?.running);
             state.runtime = res.runtime;
+            maybeToastCompletion(res.runtime, !bootstrapLoadedOnce);
             renderRuntimeViews();
             if (prevRunning && !res.runtime.running) {
               loadBootstrap(true).catch(() => {});
@@ -235,6 +319,7 @@
           if (msg.runtime) {
             const prevRunning = Boolean(state.runtime?.running);
             state.runtime = msg.runtime;
+            maybeToastCompletion(msg.runtime, !bootstrapLoadedOnce);
             const nowRunning = Boolean(state.runtime?.running);
             renderRuntimeViews();
             if (prevRunning && !nowRunning) {
@@ -263,6 +348,8 @@
   async function loadBootstrap(silent = false) {
     try {
       const data = await api("bootstrap", { timeoutMs: 18000 });
+      const firstLoad = !bootstrapLoadedOnce;
+      bootstrapLoadedOnce = true;
       lastBootstrapAt = Date.now();
       state = {
         version: data.version || state.version,
@@ -271,9 +358,17 @@
         health: data.health,
         catalog: data.catalog || { subscriptionProviders: [], models: [] },
       };
+      maybeToastCompletion(data.runtime, firstLoad);
       renderAll(!silent);
+      return true;
     } catch (err) {
+      if (!bootstrapLoadedOnce) {
+        const errHtml = `<div class="empty">加载失败：${esc(err.message)} <button class="btn small" type="button" data-retry-boot="1" style="margin-left:8px;">重试加载</button></div>`;
+        if ($("#accounts-list")) $("#accounts-list").innerHTML = errHtml;
+        if ($("#rules-list")) $("#rules-list").innerHTML = `<div class="empty">等待连接恢复…</div>`;
+      }
       if (!silent) showToast(err.message, "err");
+      return false;
     }
   }
 
@@ -364,16 +459,21 @@
       btnRun.disabled = !fpReady;
       btnRun.title = fpReady ? "" : "Magpie 本地网关未连接";
       btnCancel.classList.add("hidden");
+      btnCancel.disabled = false;
+      btnCancel.textContent = "取消任务";
+      syncElapsedTicker();
       return;
     }
 
     btnRun.disabled = true;
     btnCancel.classList.remove("hidden");
+    btnCancel.disabled = Boolean(run.cancelling);
+    btnCancel.textContent = run.cancelling ? "正在取消…" : "取消任务";
     const labelMap = {
       scheduled_patrol: "定时巡检中",
       manual_patrol: "手动巡检中",
       single_check: "单目标检测中",
-      probe_only: "快速单次校验中（纯看结果）",
+      probe_only: "单次校验中（纯看结果）",
       speed_triggered_check: "速度异常触发精测中",
       cooldown_recheck: "熔断冷却复测中",
       recheck: "二次确认复测中",
@@ -382,11 +482,16 @@
     const sampleText = sp
       ? ` · 样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试中）" : sp.completedSamples > 0 ? `（已完成 ${sp.completedSamples}/${sp.totalSamples}）` : ""}`
       : "";
-    const cur = run.current
-      ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}`
-      : "准备中…";
+    const elapsed = fmtElapsed(run.startedAt);
+    const elapsedText = elapsed ? ` · 已耗时 ${elapsed}` : "";
+    const cur = run.cancelling
+      ? "正在中止当前采样，请稍候…"
+      : run.current
+        ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
+        : `准备中…${esc(elapsedText)}`;
     banner.innerHTML = `⏳ <strong>${labelMap[run.type] || "检测中"}</strong>（${run.progress}/${run.total}）— ${cur}`;
     banner.classList.remove("hidden");
+    syncElapsedTicker();
   }
 
   function renderKpis() {
@@ -894,11 +999,13 @@
     const btn = $("#btn-run-probe");
     const clearBtn = $("#btn-clear-probe");
     const detReady = state.health?.detector?.ok !== false;
+    const hasModels = (state.catalog?.models || []).length > 0;
     const running = state.runtime?.running;
     const isProbing = running?.type === "probe_only";
-    if (btn) {
-      btn.disabled = Boolean(running) || !detReady;
-      btn.textContent = isProbing ? "校验中…" : "开始单次校验";
+    if (btn && btn.dataset.busy !== "1") {
+      btn.disabled = Boolean(running) || !detReady || !hasModels;
+      btn.textContent = isProbing ? (running?.cancelling ? "正在取消…" : "校验中…") : "开始单次校验";
+      btn.title = !detReady ? "Magpie 本地网关未连接" : !hasModels ? "暂无可校验的模型" : running ? "当前已有检测任务在运行" : "";
     }
 
     const probe = state.runtime?.lastProbe;
@@ -907,12 +1014,26 @@
 
     if (clearBtn) clearBtn.classList.toggle("hidden", !probe || isProbing);
 
+    const sp = running?.sampleProgress;
+    const elapsed = isProbing ? fmtElapsed(running?.startedAt) : "";
+    const stepHint = running?.cancelling
+      ? "正在取消本次校验，请稍候…"
+      : sp
+        ? `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? ` · 已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`
+        : "正在初始化 3 轮数字指纹采样…";
+    const liveHtml = isProbing
+      ? `<div class="probe-live">
+          <div>
+            <strong>⏳ 正在校验 <span class="mono">${esc(running.current?.model || "")}</span></strong>
+            ${running.current?.account ? `<span class="muted small"> · ${esc(running.current.account)}</span>` : ""}
+            <div class="muted small" style="margin-top:3px;">${esc(stepHint)}${elapsed ? ` · 已耗时 ${esc(elapsed)}` : ""}</div>
+          </div>
+          <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${running?.cancelling ? "正在取消…" : "取消校验"}</button>
+        </div>`
+      : "";
+
     if (isProbing && !probe) {
-      const sp = running?.sampleProgress;
-      const stepHint = sp
-        ? `当前正在采集样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? `，已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`
-        : "正在初始化 3 轮数字指纹采样";
-      box.innerHTML = `<div class="empty">正在对 <span class="mono">${esc(running.current?.model || "")}</span> 执行只读指纹探测：${esc(stepHint)}…</div>`;
+      box.innerHTML = liveHtml;
       return;
     }
 
@@ -925,6 +1046,7 @@
       ok: { cls: "ok", text: "指纹一致" },
       degraded: { cls: "bad", text: "疑似降智" },
       uncertain: { cls: "warn", text: "置信度不足" },
+      cancelled: { cls: "muted", text: "已取消" },
       error: { cls: "warn", text: "采样出错" },
     };
     const v = verdictMap[probe.verdict] || verdictMap.error;
@@ -975,7 +1097,7 @@
         </div>`
       : "";
 
-    box.innerHTML = `
+    const resultInner = `
       <div class="probe-result-head">
         <div class="row-gap">
           <span class="badge ${v.cls}">${esc(v.text)}</span>
@@ -988,6 +1110,10 @@
       ${topHtml}
       ${samplesHtml}
     `;
+
+    box.innerHTML = isProbing
+      ? `${liveHtml}<div class="probe-stale"><div class="small muted">上一次校验结果（新校验完成后自动替换）：</div>${resultInner}</div>`
+      : resultInner;
   }
 
   function renderRuntimeViews() {
@@ -1067,9 +1193,14 @@
     });
 
     $("#btn-refresh").addEventListener("click", () => {
-      setDirty("policy", false);
-      setDirty("notify", false);
-      loadBootstrap(false).then(() => showToast("状态已刷新", "ok"));
+      withButtonLoading($("#btn-refresh"), "刷新中…", async () => {
+        const ok = await loadBootstrap(false);
+        if (ok) {
+          setDirty("policy", false);
+          setDirty("notify", false);
+          showToast("状态已刷新", "ok");
+        }
+      });
     });
 
     $$("[data-stop-toggle]").forEach((wrap) => {
@@ -1102,22 +1233,32 @@
     $("#notify-form").addEventListener("input", () => setDirty("notify", true));
     $("#notify-form").addEventListener("change", () => setDirty("notify", true));
 
-    $("#btn-run-patrol").addEventListener("click", async () => {
-      try {
-        await api("patrol/run", { method: "POST" });
-        showToast("已开始巡检，请稍候查看结果", "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+    $("#btn-run-patrol").addEventListener("click", () => {
+      withButtonLoading($("#btn-run-patrol"), "启动中…", async () => {
+        try {
+          await api("patrol/run", { method: "POST" });
+          showToast("已开始巡检，顶部将实时显示样本进度", "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
-    $("#btn-cancel-patrol").addEventListener("click", async () => {
-      try {
-        await api("patrol/cancel", { method: "POST" });
-        showToast("已请求取消当前任务");
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+    const requestCancelCurrent = (btn) =>
+      withButtonLoading(btn, "正在取消…", async () => {
+        try {
+          const res = await api("patrol/cancel", { method: "POST" });
+          showToast(res?.cancelled ? "正在中止当前任务…" : "当前没有正在运行的任务");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+
+    $("#btn-cancel-patrol").addEventListener("click", () => requestCancelCurrent($("#btn-cancel-patrol")));
+
+    $("#probe-result")?.addEventListener("click", (e) => {
+      const btn = e.target.closest?.("[data-cancel-probe]");
+      if (btn) requestCancelCurrent(btn);
     });
 
     $("#btn-add-rule-toggle").addEventListener("click", () => {
@@ -1130,35 +1271,46 @@
     $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
 
     $("#probe-model")?.addEventListener("change", renderProbeAccountsDropdown);
-    $("#btn-run-probe")?.addEventListener("click", async () => {
+    $("#btn-run-probe")?.addEventListener("click", () => {
       const model = $("#probe-model")?.value;
       if (!model) return showToast("请先选择要校验的模型", "err");
       const account = $("#probe-account")?.value || "";
       const apiProto = $("#probe-api")?.value || "auto";
-      try {
-        await api("probe", { method: "POST", body: { model, account, api: apiProto } });
-        showToast(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+      withButtonLoading($("#btn-run-probe"), "启动中…", async () => {
+        try {
+          await api("probe", { method: "POST", body: { model, account, api: apiProto } });
+          showToast(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
-    $("#btn-clear-probe")?.addEventListener("click", async () => {
-      try {
-        await api("probe/clear", { method: "POST" });
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+    $("#btn-clear-probe")?.addEventListener("click", () => {
+      withButtonLoading($("#btn-clear-probe"), "清除中…", async () => {
+        try {
+          await api("probe/clear", { method: "POST" });
+          showToast("校验结果已清除");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
-    $("#btn-add-rule-confirm").addEventListener("click", async () => {
+    $("#btn-add-rule-confirm").addEventListener("click", () => {
       const model = $("#new-rule-model").value;
       if (!model) return showToast("请先选择一个模型", "err");
+      if ((state.config?.targets || []).some((r) => r.model === model)) {
+        return showToast(`模型 ${model} 已在监控规则中`, "warn");
+      }
       const provider = model.includes("/") ? model.split("/")[0] : "";
       const accountScope = $("#new-rule-scope").value;
       const accounts =
         accountScope === "selected"
           ? $$("#new-rule-accounts input:checked").map((x) => x.value)
           : [];
+      if (accountScope === "selected" && accounts.length === 0) {
+        return showToast("选择「仅指定账号」时，请至少勾选 1 个账号", "warn");
+      }
       const allowedPredictions = $("#new-rule-allowed")
         .value.split(/[,，]/)
         .map((s) => s.trim())
@@ -1176,17 +1328,19 @@
           allowedPredictions,
         },
       ];
-      try {
-        const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
-        state.config = res.config;
-        $("#add-rule-form").classList.add("hidden");
-        $("#new-rule-allowed").value = "";
-        renderRules();
-        renderAccounts();
-        showToast("监控规则已添加", "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+      withButtonLoading($("#btn-add-rule-confirm"), "保存中…", async () => {
+        try {
+          const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
+          state.config = res.config;
+          $("#add-rule-form").classList.add("hidden");
+          $("#new-rule-allowed").value = "";
+          renderRules();
+          renderAccounts();
+          showToast("监控规则已添加", "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
     const mutateRule = async (nextTargets, toastMsg) => {
@@ -1211,35 +1365,50 @@
     });
 
     $("#rules-list").addEventListener("click", (e) => {
-      const delId = e.target.dataset?.ruleDel;
+      const btn = e.target.closest?.("[data-rule-del]");
+      const delId = btn?.dataset?.ruleDel;
       if (!delId) return;
-      const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
-      mutateRule(nextTargets, "规则已删除");
+      armInlineConfirm(btn, "确认删除？", () => {
+        const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
+        mutateRule(nextTargets, "规则已删除");
+      });
     });
 
-    $("#accounts-list").addEventListener("click", async (e) => {
-      const checkData = e.target.dataset?.checkOne;
-      const restoreData = e.target.dataset?.accRestore;
-      const pauseData = e.target.dataset?.accPause;
-      try {
-        if (checkData) {
-          const params = JSON.parse(checkData);
-          await api("check-one", { method: "POST", body: params });
-          showToast(`已开始检测 ${params.account} (${params.model})`, "ok");
-        } else if (restoreData) {
-          const params = JSON.parse(restoreData);
-          await api("accounts/restore", { method: "POST", body: params });
-          showToast(`已恢复账号 ${params.account}`, "ok");
-          await loadBootstrap(true);
-        } else if (pauseData) {
-          const params = JSON.parse(pauseData);
-          await api("accounts/pause", { method: "POST", body: { ...params, hours: 0 } });
-          showToast(`已暂停账号 ${params.account}`, "ok");
-          await loadBootstrap(true);
-        }
-      } catch (err) {
-        showToast(err.message, "err");
+    $("#accounts-list").addEventListener("click", (e) => {
+      const retryBtn = e.target.closest?.("[data-retry-boot]");
+      if (retryBtn) {
+        withButtonLoading(retryBtn, "重试中…", () => loadBootstrap(false));
+        return;
       }
+      const btn = e.target.closest?.("button");
+      if (!btn) return;
+      const checkData = btn.dataset?.checkOne;
+      const restoreData = btn.dataset?.accRestore;
+      const pauseData = btn.dataset?.accPause;
+      if (!checkData && !restoreData && !pauseData) return;
+
+      const label = checkData ? "启动中…" : restoreData ? "启用中…" : "暂停中…";
+      withButtonLoading(btn, label, async () => {
+        try {
+          if (checkData) {
+            const params = JSON.parse(checkData);
+            await api("check-one", { method: "POST", body: params });
+            showToast(`已开始检测 ${params.account} (${params.model})`, "ok");
+          } else if (restoreData) {
+            const params = JSON.parse(restoreData);
+            await api("accounts/restore", { method: "POST", body: params });
+            showToast(`已恢复启用账号 ${params.account}`, "ok");
+            await loadBootstrap(true);
+          } else if (pauseData) {
+            const params = JSON.parse(pauseData);
+            await api("accounts/pause", { method: "POST", body: { ...params, hours: 0 } });
+            showToast(`已暂停账号 ${params.account}`, "ok");
+            await loadBootstrap(true);
+          }
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
     $$(".pill-btn[data-interval]").forEach((btn) => {
@@ -1264,29 +1433,51 @@
       $("#work-hours-row").classList.toggle("hidden", !e.target.checked);
     });
 
-    $("#btn-save-policy").addEventListener("click", async () => {
-      const btn = $("#btn-save-policy");
-      btn.disabled = true;
+    $("#btn-save-policy").addEventListener("click", () => {
+      const intervalMinutes = Number($("#cfg-interval").value);
+      const confidenceThreshold = Number($("#cfg-confidence").value);
+      const delayMinutes = Number($("#cfg-recheck-delay").value);
+      const deadlineSeconds = Number($("#cfg-deadline").value);
+      const onlyWorkHours = $("#cfg-work-hours").checked;
+      const workStartHour = Number($("#cfg-work-start").value);
+      const workEndHour = Number($("#cfg-work-end").value);
+
+      if (!Number.isFinite(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 10080) {
+        return showToast("巡检周期需在 5 ~ 10080 分钟之间", "warn");
+      }
+      if (!Number.isFinite(confidenceThreshold) || confidenceThreshold < 1 || confidenceThreshold > 100) {
+        return showToast("置信度判定阈值需在 1 ~ 100% 之间", "warn");
+      }
+      if (!Number.isFinite(delayMinutes) || delayMinutes < 0.5 || delayMinutes > 60) {
+        return showToast("二次确认间隔需在 0.5 ~ 60 分钟之间", "warn");
+      }
+      if (!Number.isFinite(deadlineSeconds) || deadlineSeconds < 30 || deadlineSeconds > 900) {
+        return showToast("单次检测超时上限需在 30 ~ 900 秒之间", "warn");
+      }
+      if (onlyWorkHours && workStartHour === workEndHour) {
+        return showToast("指定巡检时段的开始小时与结束小时不能相同", "warn");
+      }
+
       const body = {
         schedule: {
           enabled: $("#cfg-schedule-enabled").checked,
-          intervalMinutes: Number($("#cfg-interval").value),
+          intervalMinutes,
           delayBetweenTargetsSec: Number($("#cfg-delay-targets").value),
           workDaysOnly: $("#cfg-work-days").checked,
-          onlyWorkHours: $("#cfg-work-hours").checked,
-          workStartHour: Number($("#cfg-work-start").value),
-          workEndHour: Number($("#cfg-work-end").value),
+          onlyWorkHours,
+          workStartHour,
+          workEndHour,
         },
         detection: {
-          confidenceThreshold: Number($("#cfg-confidence").value),
-          deadlineSeconds: Number($("#cfg-deadline").value),
+          confidenceThreshold,
+          deadlineSeconds,
           sampleParallel: Number($("#cfg-sample-parallel").value),
           retryOnError: Number($("#cfg-retry-on-error").value),
           api: $("#cfg-api").value,
         },
         recheck: {
           enabled: $("#cfg-recheck-enabled").checked,
-          delayMinutes: Number($("#cfg-recheck-delay").value),
+          delayMinutes,
         },
         fuse: {
           enabled: $("#cfg-fuse-enabled").checked,
@@ -1321,53 +1512,51 @@
           magpieWebKey: $("#cfg-magpie-key").value.trim(),
         },
       };
-      try {
-        const res = await api("config", { method: "PUT", body });
-        state.config = res.config;
-        setDirty("policy", false);
-        await loadBootstrap(true);
-        showToast("巡检与熔断策略已保存", "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    $("#btn-save-notify").addEventListener("click", async () => {
-      const btn = $("#btn-save-notify");
-      btn.disabled = true;
-      try {
-        const res = await api("config", { method: "PUT", body: { notifications: collectNotifyDraft() } });
-        state.config = res.config;
-        setDirty("notify", false);
-        fillNotifyForm();
-        showToast("异常推送配置已保存", "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    $$("button[data-test-channel]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const channel = btn.dataset.testChannel;
-        btn.disabled = true;
+      withButtonLoading($("#btn-save-policy"), "保存中…", async () => {
         try {
-          const draft = collectNotifyDraft();
-          await api("notify/test", { method: "POST", body: { channel, notifications: draft } });
-          if (draft[channel]) draft[channel].enabled = true;
-          const res = await api("config", { method: "PUT", body: { notifications: draft } });
+          const res = await api("config", { method: "PUT", body });
+          state.config = res.config;
+          setDirty("policy", false);
+          fillPolicyForm();
+          await loadBootstrap(true);
+          showToast("巡检与熔断策略已保存", "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+
+    $("#btn-save-notify").addEventListener("click", () => {
+      withButtonLoading($("#btn-save-notify"), "保存中…", async () => {
+        try {
+          const res = await api("config", { method: "PUT", body: { notifications: collectNotifyDraft() } });
           state.config = res.config;
           setDirty("notify", false);
           fillNotifyForm();
-          showToast(`测试推送成功，已自动启用并保存（${channel}）`, "ok");
+          showToast("异常推送配置已保存", "ok");
         } catch (err) {
           showToast(err.message, "err");
-        } finally {
-          btn.disabled = false;
         }
+      });
+    });
+
+    $$("button[data-test-channel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const channel = btn.dataset.testChannel;
+        withButtonLoading(btn, "发送测试中…", async () => {
+          try {
+            const draft = collectNotifyDraft();
+            await api("notify/test", { method: "POST", body: { channel, notifications: draft } });
+            if (draft[channel]) draft[channel].enabled = true;
+            const res = await api("config", { method: "PUT", body: { notifications: draft } });
+            state.config = res.config;
+            setDirty("notify", false);
+            fillNotifyForm();
+            showToast(`测试推送成功，已自动启用并保存（${channel}）`, "ok");
+          } catch (err) {
+            showToast(err.message, "err");
+          }
+        });
       });
     });
 
@@ -1379,23 +1568,21 @@
       });
     });
 
-    const triggerBankCheck = async (btn) => {
-      if (btn) btn.disabled = true;
-      showToast("正在检查云端最新模型指纹库…");
-      try {
-        const res = await api("bank/check", { method: "POST", body: { apply: true } });
-        if (res.updated) {
-          showToast(`模型指纹库已更新（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
-        } else {
-          showToast(`当前已是最新指纹库（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+    const triggerBankCheck = (btn) =>
+      withButtonLoading(btn, "检查更新中…", async () => {
+        showToast("正在检查云端最新模型指纹库…");
+        try {
+          const res = await api("bank/check", { method: "POST", body: { apply: true }, timeoutMs: 45000 });
+          if (res.updated) {
+            showToast(`模型指纹库已更新（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+          } else {
+            showToast(`当前已是最新指纹库（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+          }
+          await loadBootstrap(true);
+        } catch (err) {
+          showToast(`检查指纹库失败：${err.message}`, "err");
         }
-        await loadBootstrap(true);
-      } catch (err) {
-        showToast(`检查指纹库失败：${err.message}`, "err");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    };
+      });
 
     $("#btn-check-bank")?.addEventListener("click", () => triggerBankCheck($("#btn-check-bank")));
 
@@ -1413,42 +1600,43 @@
       }
     });
 
-    $("#btn-clear-events").addEventListener("click", async () => {
-      try {
-        await api("events/clear", { method: "POST" });
-        showToast("日志已清空");
-      } catch (err) {
-        showToast(err.message, "err");
-      }
+    $("#btn-clear-events").addEventListener("click", () => {
+      const btn = $("#btn-clear-events");
+      armInlineConfirm(btn, "确认清空？", () => {
+        withButtonLoading(btn, "清空中…", async () => {
+          try {
+            await api("events/clear", { method: "POST" });
+            showToast("日志已清空");
+          } catch (err) {
+            showToast(err.message, "err");
+          }
+        });
+      });
     });
 
-    $("#btn-scan-speed").addEventListener("click", async () => {
-      const btn = $("#btn-scan-speed");
-      btn.disabled = true;
-      try {
-        const res = await api("speed-watch/scan", { method: "POST" });
-        const n = (res.triggered || []).length;
-        showToast(n > 0 ? `发现 ${n} 个速度/模型异常，已提前触发指纹精测` : "扫描完成，近期吐字速度正常", "ok");
-        await loadBootstrap(true);
-      } catch (err) {
-        showToast(err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
+    $("#btn-scan-speed").addEventListener("click", () => {
+      withButtonLoading($("#btn-scan-speed"), "扫描中…", async () => {
+        try {
+          const res = await api("speed-watch/scan", { method: "POST" });
+          const n = (res.triggered || []).length;
+          showToast(n > 0 ? `发现 ${n} 个速度/模型异常，已提前触发指纹精测` : "扫描完成，近期吐字速度正常", "ok");
+          await loadBootstrap(true);
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
-    $("#btn-send-digest").addEventListener("click", async () => {
-      const btn = $("#btn-send-digest");
-      btn.disabled = true;
-      try {
-        const res = await api("digest/send", { method: "POST" });
-        const sent = (res.notifyResults || []).filter((r) => r.ok).length;
-        showToast(sent > 0 ? `每日简报已发送至 ${sent} 个渠道` : "已生成简报（当前暂无启用的推送渠道）", "ok");
-      } catch (err) {
-        showToast(err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
+    $("#btn-send-digest").addEventListener("click", () => {
+      withButtonLoading($("#btn-send-digest"), "发送中…", async () => {
+        try {
+          const res = await api("digest/send", { method: "POST" });
+          const sent = (res.notifyResults || []).filter((r) => r.ok).length;
+          showToast(sent > 0 ? `每日简报已发送至 ${sent} 个渠道` : "已生成简报（当前暂无启用的推送渠道）", "ok");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
     });
 
     $("#proxy-risk-banner").addEventListener("click", async (e) => {

@@ -202,10 +202,31 @@ export class GuardEngine extends EventEmitter {
 
     this.latestSpeedMetrics = {};
     this.lastProbeResult = null;
+    this.lastCompletion = null;
     this.pendingRechecks = new Map();
     this.runningTask = null;
     this.queue = Promise.resolve();
     this.stopped = false;
+  }
+
+  recordCompletion({ type, level = "info", message }) {
+    this.lastCompletion = {
+      id: `done-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      at: new Date().toISOString(),
+      type,
+      level,
+      message,
+    };
+  }
+
+  armTaskWatchdog(abortController, timeoutMs) {
+    const timer = setTimeout(() => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(new Error("任务超过安全时限自动中止"));
+      }
+    }, Math.max(30000, timeoutMs));
+    if (typeof timer.unref === "function") timer.unref();
+    return () => clearTimeout(timer);
   }
 
   emitUpdate(reason = "state") {
@@ -891,12 +912,17 @@ export class GuardEngine extends EventEmitter {
       }
 
       const abortController = new AbortController();
+      const clearWatchdog = this.armTaskWatchdog(
+        abortController,
+        ((Number(cfg.detection?.deadlineSeconds) || 300) * items.length + 120) * 1000,
+      );
       this.runningTask = {
         type: trigger === "schedule" ? "scheduled_patrol" : "manual_patrol",
         startedAt: new Date(startedAt).toISOString(),
         total: items.length,
         progress: 0,
         current: null,
+        cancelling: false,
         abortController,
       };
       this.emitUpdate("patrol_start");
@@ -913,6 +939,7 @@ export class GuardEngine extends EventEmitter {
           }
 
           this.runningTask.current = { provider: item.provider, account: item.account, model: item.model };
+          this.runningTask.sampleProgress = null;
           this.emitUpdate("patrol_progress");
 
           const outcome = await this.executeCheck(item, { phase: "primary", trigger, signal: abortController.signal });
@@ -928,11 +955,23 @@ export class GuardEngine extends EventEmitter {
           }
         }
       } finally {
+        clearWatchdog();
+        const wasCancelled = abortController.signal.aborted;
         this.runningTask = null;
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
         this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
         this.stateStore.state.lastPatrolSummary = summary;
         this.stateStore.save();
+        if (wasCancelled) {
+          this.recordCompletion({ type: "patrol", level: "info", message: "巡检任务已取消" });
+        } else {
+          const level = summary.degraded > 0 || summary.suspect > 0 ? "warning" : summary.error > 0 ? "warning" : "success";
+          this.recordCompletion({
+            type: "patrol",
+            level,
+            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
+          });
+        }
         this.emitUpdate("patrol_done");
       }
       return summary;
@@ -956,18 +995,21 @@ export class GuardEngine extends EventEmitter {
       };
 
       const abortController = new AbortController();
+      const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
       this.runningTask = {
         type: trigger === "speed_watch" ? "speed_triggered_check" : "single_check",
         startedAt: new Date().toISOString(),
         total: 1,
         progress: 0,
         current: { provider, account, model },
+        cancelling: false,
         abortController,
       };
       this.emitUpdate("single_start");
 
+      let outcome = null;
       try {
-        return await this.executeCheck(
+        outcome = await this.executeCheck(
           {
             rule,
             provider,
@@ -979,8 +1021,27 @@ export class GuardEngine extends EventEmitter {
           },
           { phase: "primary", trigger, allowFuse, signal: abortController.signal },
         );
+        return outcome;
       } finally {
+        clearWatchdog();
+        const wasCancelled = abortController.signal.aborted;
         this.runningTask = null;
+        const targetLabel = account || model;
+        if (wasCancelled) {
+          this.recordCompletion({ type: "single_check", level: "info", message: `已取消检测：${targetLabel}` });
+        } else if (outcome) {
+          const ev = outcome.evaluation;
+          const pct = Number.isFinite(ev?.probability) ? ` (${(ev.probability * 100).toFixed(1)}%)` : "";
+          const msgMap = {
+            ok: { level: "success", message: `检测正常：${targetLabel} → ${ev?.prediction || model}${pct}` },
+            suspect: { level: "warning", message: `疑似降智：${targetLabel} → ${ev?.prediction || "?"}${pct}，已排程二次确认` },
+            degraded: { level: "warning", message: `确认降智：${targetLabel} → ${ev?.prediction || "?"}${pct}` },
+            uncertain: { level: "info", message: `置信度不足：${targetLabel}（暂不判定降智）` },
+            error: { level: "error", message: `检测出错：${targetLabel}（${ev?.reason || "采样未完成"}）` },
+          };
+          const rec = msgMap[outcome.status] || { level: "info", message: `检测完成：${targetLabel}` };
+          this.recordCompletion({ type: "single_check", ...rec });
+        }
         this.emitUpdate("single_done");
       }
     });
@@ -997,6 +1058,7 @@ export class GuardEngine extends EventEmitter {
       const provider = model.includes("/") ? model.split("/")[0] : "";
       const startedAt = Date.now();
       const abortController = new AbortController();
+      const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
 
       this.runningTask = {
         type: "probe_only",
@@ -1004,6 +1066,7 @@ export class GuardEngine extends EventEmitter {
         total: 1,
         progress: 0,
         current: { provider, account, model },
+        cancelling: false,
         abortController,
       };
       this.emitUpdate("probe_start");
@@ -1015,6 +1078,7 @@ export class GuardEngine extends EventEmitter {
         }
       };
 
+      let finalProbe = null;
       try {
         const job = await this.fpClient.runSingleDetection(
           {
@@ -1031,6 +1095,7 @@ export class GuardEngine extends EventEmitter {
           { signal: abortController.signal, onProgress },
         );
 
+        const wasCancelled = abortController.signal.aborted || job?.state === "cancelled";
         const evaluation = evaluateFingerprintJob(job, model, {
           confidenceThreshold: cfg.detection.confidenceThreshold,
         });
@@ -1045,11 +1110,11 @@ export class GuardEngine extends EventEmitter {
           api: targetRes?.api || api || "auto",
           bankBuiltAt: job?.bank?.builtAt || null,
           sdkVersion: job?.bank?.sdk || null,
-          verdict: evaluation.verdict,
+          verdict: wasCancelled ? "cancelled" : evaluation.verdict,
           prediction: evaluation.prediction,
           predictionName: evaluation.predictionName,
           probability: evaluation.probability,
-          reason: evaluation.reason,
+          reason: wasCancelled ? "已手动取消本次单次校验" : evaluation.reason,
           topCandidates: evaluation.topCandidates || [],
           samples: (targetRes?.samples || []).map((s, idx) => ({
             index: idx + 1,
@@ -1062,8 +1127,10 @@ export class GuardEngine extends EventEmitter {
           })),
         };
         this.lastProbeResult = probe;
+        finalProbe = probe;
         return probe;
       } catch (err) {
+        const wasCancelled = abortController.signal.aborted;
         const probe = {
           id: "",
           at: new Date().toISOString(),
@@ -1074,18 +1141,31 @@ export class GuardEngine extends EventEmitter {
           api: api || "auto",
           bankBuiltAt: null,
           sdkVersion: null,
-          verdict: "error",
+          verdict: wasCancelled ? "cancelled" : "error",
           prediction: null,
           predictionName: null,
           probability: null,
-          reason: err?.message || String(err),
+          reason: wasCancelled ? "已手动取消本次单次校验" : err?.message || String(err),
           topCandidates: [],
           samples: [],
         };
         this.lastProbeResult = probe;
+        finalProbe = probe;
         return probe;
       } finally {
+        clearWatchdog();
         this.runningTask = null;
+        if (finalProbe) {
+          const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
+          const map = {
+            ok: { level: "success", message: `单次校验完成：${model} → 指纹一致 ${finalProbe.prediction || ""}${pct}` },
+            degraded: { level: "warning", message: `单次校验完成：${model} → 疑似降智 ${finalProbe.prediction || ""}${pct}` },
+            uncertain: { level: "info", message: `单次校验完成：${model} → 置信度不足` },
+            cancelled: { level: "info", message: `已取消单次校验：${model}` },
+            error: { level: "error", message: `单次校验出错：${finalProbe.reason}` },
+          };
+          this.recordCompletion({ type: "probe_only", ...(map[finalProbe.verdict] || map.error) });
+        }
         this.emitUpdate("probe_done");
       }
     });
@@ -1098,8 +1178,9 @@ export class GuardEngine extends EventEmitter {
 
   cancelRunning() {
     if (!this.runningTask?.abortController) return false;
+    this.runningTask.cancelling = true;
     this.runningTask.abortController.abort();
-    this.emitUpdate("cancelled");
+    this.emitUpdate("cancelling");
     return true;
   }
 
@@ -1620,9 +1701,11 @@ export class GuardEngine extends EventEmitter {
             total: this.runningTask.total,
             progress: this.runningTask.progress,
             current: this.runningTask.current,
+            cancelling: Boolean(this.runningTask.cancelling),
             sampleProgress: this.runningTask.sampleProgress || null,
           }
         : null,
+      lastCompletion: this.lastCompletion,
       nextPatrolAt: this.nextPatrolAt,
       pendingRechecks: pending,
       lastPatrolAt: this.stateStore.state.lastPatrolAt,
