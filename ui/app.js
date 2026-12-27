@@ -489,12 +489,21 @@
     const fusedActive = Object.values(rt.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
     const pendingCount = (rt.pendingRechecks || []).length;
     const sum = rt.lastPatrolSummary;
-    const sumText = sum
-      ? tr(
-          `正常 ${sum.ok} · 疑似 ${sum.suspect} · 降智 ${sum.degraded}${sum.error ? ` · 错 ${sum.error}` : ""}`,
-          `OK ${sum.ok} · Suspect ${sum.suspect} · Degraded ${sum.degraded}${sum.error ? ` · Err ${sum.error}` : ""}`,
-        )
-      : tr("尚未执行过巡检", "No patrol yet");
+    const sumText = (() => {
+      if (!sum) return tr("尚未执行过巡检", "No patrol yet");
+      const total = Number(sum.total) || 0;
+      if (total === 0) return tr("本次无在线目标", "No online targets");
+      if (sum.ok === total && !sum.suspect && !sum.degraded && !sum.uncertain && !sum.error) {
+        return tr(`本次巡检 ${total}/${total} 正常`, `All ${total}/${total} healthy`);
+      }
+      const parts = [];
+      if (sum.ok) parts.push(tr(`正常 ${sum.ok}`, `OK ${sum.ok}`));
+      if (sum.suspect) parts.push(tr(`疑似 ${sum.suspect}`, `Suspect ${sum.suspect}`));
+      if (sum.degraded) parts.push(tr(`降智 ${sum.degraded}`, `Degraded ${sum.degraded}`));
+      if (sum.uncertain) parts.push(tr(`存疑 ${sum.uncertain}`, `Uncertain ${sum.uncertain}`));
+      if (sum.error) parts.push(tr(`出错 ${sum.error}`, `Err ${sum.error}`));
+      return parts.join(" · ") || tr(`本次巡检 ${total} 项`, `${total} checked`);
+    })();
 
     $("#kpi-grid").innerHTML = `
       <div class="kpi">
