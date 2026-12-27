@@ -235,8 +235,9 @@ export async function startGuardServer({
         const theme = sanitizeThemeParam(url.searchParams.get("theme") || "");
         const lang = sanitizeLangParam(url.searchParams.get("lang") || "");
         const provider = sanitizeProviderParam(url.searchParams.get("provider") || "");
+        const wall = url.searchParams.get("wall") === "1";
         const rawHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
-        const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang, provider })};</script>`;
+        const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang, provider, wall })};</script>`;
         const html = rawHtml.replace("__GUARD_VERSION__", `v${version}`).replace("</head>", `${bootScript}</head>`);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -327,6 +328,9 @@ export async function startGuardServer({
             fpClient.checkHealth(),
             fpClient.getModelsAndAccounts().catch(() => ({ models: [] })),
           ]);
+          if (magpieBundle.health?.ok) {
+            engine.reconcileFusedAccounts?.(magpieBundle.subscriptionProviders);
+          }
           sendJson(
             res,
             200,

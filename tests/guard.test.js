@@ -452,10 +452,12 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     });
 
     const bj10am = new Date("2026-12-26T02:00:00.000Z");
+    await engine.sendDailyDigest({ trigger: "manual", now: bj10am });
+    expect(stateStore.state.lastDigestDate).toBeNull();
     expect(await engine.maybeSendDailyDigest(bj10am)).toBe(true);
     expect(await engine.maybeSendDailyDigest(bj10am)).toBe(false);
-    expect(sent.length).toBe(1);
-    expect(sent[0].customLines.join("\n")).toContain("剩 38%");
+    expect(sent.length).toBe(2);
+    expect(sent[1].customLines.join("\n")).toContain("剩 38%");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -908,11 +910,12 @@ describe("Schedule window, HTTP server, and persistence", () => {
       });
       expect((await bankRes.json()).modelCount).toBe(90);
 
-      const html = await (await fetch(`http://127.0.0.1:${srv.port}/?theme=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E&lang=en&provider=codex`)).text();
+      const html = await (await fetch(`http://127.0.0.1:${srv.port}/?theme=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E&lang=en&provider=codex&wall=1`)).text();
       expect(html).not.toContain("alert(1)");
       expect(html).not.toContain("__GUARD_VERSION__");
       expect(html).toContain('"lang":"en"');
       expect(html).toContain('"provider":"codex"');
+      expect(html).toContain('"wall":true');
       const badProvHtml = await (await fetch(`http://127.0.0.1:${srv.port}/?provider=../bad`)).text();
       expect(badProvHtml).toContain('"provider":""');
       expect((await fetch(`http://127.0.0.1:${srv.port}/i18n.js`)).status).toBe(200);
@@ -1088,6 +1091,70 @@ describe("Schedule window, HTTP server, and persistence", () => {
       } finally {
         globalThis.setTimeout = origSetTimeout;
         await timeoutDet.close();
+      }
+
+      // 8. Cancelling a check preserves healthy account state, emits no error alert, and skips deleted fused accounts
+      const cancelDir = makeTmpDir();
+      try {
+        const ccs = new ConfigStore(cancelDir);
+        ccs.save({
+          schedule: { enabled: false },
+          notifications: { notifyOnError: true },
+          targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+        });
+        const cssStore = new StateStore(cancelDir);
+        cssStore.state.accountStates["codex::ok@example.com::codex/gpt-6.3-astra"] = {
+          provider: "codex",
+          account: "ok@example.com",
+          model: "codex/gpt-6.3-astra",
+          status: "healthy",
+          lastPrediction: "gpt-6.3-astra",
+          lastProbability: 0.99,
+        };
+        cssStore.state.fusedAccounts["codex::removed@example.com"] = {
+          provider: "codex",
+          account: "removed@example.com",
+          model: "codex/gpt-6.3-astra",
+          fusedAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+          restoredAt: null,
+        };
+        cssStore.state.lastPatrolAt = "2026-12-26T00:00:00.000Z";
+        cssStore.state.lastPatrolSummary = { total: 1, ok: 1, suspect: 0, degraded: 0, error: 0 };
+        cssStore.save();
+
+        let errNotifies = 0;
+        const cEng = new GuardEngine({
+          configStore: ccs,
+          stateStore: cssStore,
+          fpClient: {
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async (_opts, { signal }) => {
+              await new Promise((r) => setTimeout(r, 30));
+              if (signal?.aborted) return makeJob({ id: "j-c", state: "cancelled", targetState: "cancelled", decision: null });
+              return makeJob({ id: "j-ok" });
+            },
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "ok@example.com", enabled: true }] }],
+          },
+          notifyFn: async () => {
+            errNotifies++;
+            return [];
+          },
+        });
+        const patrolP = cEng.runPatrol({ trigger: "manual" });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(cEng.cancelRunning()).toBe(true);
+        await patrolP;
+        expect(cssStore.state.accountStates["codex::ok@example.com::codex/gpt-6.3-astra"].status).toBe("healthy");
+        expect(errNotifies).toBe(0);
+        expect(cssStore.state.lastPatrolAt).toBe("2026-12-26T00:00:00.000Z");
+
+        expect(cEng.reconcileFusedAccounts([{ id: "codex", accounts: [{ user: "ok@example.com", enabled: true }] }])).toBe(true);
+        expect(Boolean(cssStore.state.fusedAccounts["codex::removed@example.com"].restoredAt)).toBe(true);
+        cEng.stop();
+      } finally {
+        fs.rmSync(cancelDir, { recursive: true, force: true });
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

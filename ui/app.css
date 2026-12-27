@@ -382,6 +382,12 @@ details.group-row[open] > .group-summary .caret {
   padding: 14px 0 4px 20px;
 }
 
+.group-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
 details.card {
   padding: 14px 20px;
 }

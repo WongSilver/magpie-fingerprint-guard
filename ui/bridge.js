@@ -70,9 +70,11 @@
 
   const boot = window.__GUARD_BOOT__ || {};
   if (boot.theme === "dark" || boot.theme === "light") {
-    applyTheme({ dark: boot.theme === "dark", lang: boot.lang || "zh-CN" });
+    applyTheme({ dark: boot.theme === "dark", lang: boot.lang || "zh-CN", wall: Boolean(boot.wall) });
   } else if (window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
-    applyTheme({ dark: true, lang: boot.lang || "zh-CN" });
+    applyTheme({ dark: true, lang: boot.lang || "zh-CN", wall: Boolean(boot.wall) });
+  } else if (boot.wall) {
+    applyTheme({ wall: true });
   }
 
   let ready = Promise.resolve(null);

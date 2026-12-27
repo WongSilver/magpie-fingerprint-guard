@@ -506,8 +506,9 @@ export class GuardEngine extends EventEmitter {
 
         const pInfo = subProviders.find((p) => p.id === rec.provider);
         const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
-        if (accInfo?.enabled) {
+        if (!accInfo || accInfo.enabled) {
           rec.restoredAt = new Date().toISOString();
+          rec.recoveredReady = false;
           this.stateStore.state.fusedAccounts[fk] = rec;
           this.stateStore.save();
           continue;
@@ -616,10 +617,12 @@ export class GuardEngine extends EventEmitter {
     try {
       evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
+      if (signal?.aborted) return { status: "cancelled" };
       rec.lastCooldownCheckAt = new Date().toISOString();
       this.stateStore.save();
       return { status: "error", error: err?.message || String(err) };
     }
+    if (signal?.aborted) return { status: "cancelled" };
 
     const nowIso = new Date().toISOString();
     rec.lastCooldownCheckAt = nowIso;
@@ -795,7 +798,9 @@ export class GuardEngine extends EventEmitter {
       customLines,
     }).catch((e) => [{ channel: "dispatch", ok: false, error: e?.message || String(e) }]);
 
-    this.stateStore.state.lastDigestDate = fmtBeijingTime(nowIso, { dateOnly: true });
+    if (trigger === "schedule") {
+      this.stateStore.state.lastDigestDate = fmtBeijingTime(nowIso, { dateOnly: true });
+    }
     this.stateStore.addEvent({
       type: "daily_digest",
       level: "info",
@@ -958,6 +963,7 @@ export class GuardEngine extends EventEmitter {
           this.emitUpdate("patrol_progress");
 
           const outcome = await this.executeCheck(item, { phase: "primary", trigger, signal: abortController.signal });
+          if (outcome.status === "cancelled" || abortController.signal.aborted) break;
           if (outcome.status in summary) summary[outcome.status]++;
           else summary.error++;
 
@@ -971,11 +977,14 @@ export class GuardEngine extends EventEmitter {
         }
       } finally {
         const wasCancelled = abortController.signal.aborted;
+        const completedCount = summary.ok + summary.suspect + summary.degraded + summary.uncertain + summary.error;
         this.runningTask = null;
-        this.stateStore.state.lastPatrolAt = new Date().toISOString();
-        this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
-        this.stateStore.state.lastPatrolSummary = summary;
-        this.stateStore.save();
+        if (!wasCancelled || completedCount > 0) {
+          this.stateStore.state.lastPatrolAt = new Date().toISOString();
+          this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
+          this.stateStore.state.lastPatrolSummary = summary;
+          this.stateStore.save();
+        }
         if (wasCancelled) {
           this.recordCompletion({ type: "patrol", level: "info", message: "巡检任务已取消" });
         } else {
@@ -1321,8 +1330,10 @@ export class GuardEngine extends EventEmitter {
     try {
       evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
+      if (signal?.aborted) return { status: "cancelled" };
       evaluation = makeErrorEvaluation(item.model, err?.message || String(err));
     }
+    if (signal?.aborted) return { status: "cancelled" };
 
     const nowIso = new Date().toISOString();
     const prevState = this.stateStore.state.accountStates[key] || {};
@@ -1730,6 +1741,24 @@ export class GuardEngine extends EventEmitter {
     });
     this.emitUpdate("paused");
     return { ok: true };
+  }
+
+  reconcileFusedAccounts(subscriptionProviders) {
+    if (!Array.isArray(subscriptionProviders) || subscriptionProviders.length === 0) return false;
+    let changed = false;
+    for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
+      if (!rec || rec.restoredAt) continue;
+      const pInfo = subscriptionProviders.find((p) => p.id === rec.provider);
+      const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
+      if (!accInfo || accInfo.enabled) {
+        rec.restoredAt = new Date().toISOString();
+        rec.recoveredReady = false;
+        this.stateStore.state.fusedAccounts[fk] = rec;
+        changed = true;
+      }
+    }
+    if (changed) this.stateStore.save();
+    return changed;
   }
 
   dismissProxyRisk(provider) {

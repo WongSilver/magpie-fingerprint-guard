@@ -457,7 +457,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-dt-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="dingtalk">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -487,6 +486,9 @@
                     </div>
                   </label>
                 </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="dingtalk">测试并保存</button>
+                </div>
               </div>
             </details>
 
@@ -499,7 +501,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-wc-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="wecom">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -511,6 +512,9 @@
                       <button class="eye-btn" type="button" data-toggle-secret="ntf-wc-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
                     </div>
                   </label>
+                </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="wecom">测试并保存</button>
                 </div>
               </div>
             </details>
@@ -524,7 +528,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-fs-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="feishu">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -544,8 +547,12 @@
                     </div>
                   </label>
                 </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="feishu">测试并保存</button>
+                </div>
               </div>
             </details>
+
             <details id="card-telegram" class="group-row">
               <summary class="group-summary">
                 <div class="row-title">
@@ -555,7 +562,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-tg-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="telegram">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -576,6 +582,9 @@
                     <input id="ntf-tg-apibase" type="text" placeholder="默认 https://api.telegram.org" />
                   </label>
                 </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="telegram">测试并保存</button>
+                </div>
               </div>
             </details>
 
@@ -588,7 +597,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-dc-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="discord">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -600,6 +608,9 @@
                       <button class="eye-btn" type="button" data-toggle-secret="ntf-dc-webhook" title="显示/隐藏" aria-label="显示/隐藏"></button>
                     </div>
                   </label>
+                </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="discord">测试并保存</button>
                 </div>
               </div>
             </details>
@@ -613,7 +624,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-bk-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="bark">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -634,6 +644,9 @@
                     <input id="ntf-bk-group" type="text" placeholder="FingerprintGuard" />
                   </label>
                 </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="bark">测试并保存</button>
+                </div>
               </div>
             </details>
 
@@ -646,7 +659,6 @@
                 </div>
                 <div class="row-gap" data-stop-toggle>
                   <label class="switch"><input id="ntf-wh-enabled" type="checkbox" /><span>启用</span></label>
-                  <button class="btn ghost small" type="button" data-test-channel="webhook">测试并保存</button>
                 </div>
               </summary>
               <div class="group-body">
@@ -669,6 +681,9 @@
                     <span>自定义 Headers JSON（可选）</span>
                     <input id="ntf-wh-headers" type="text" placeholder='{"Authorization":"Bearer xxx"}' />
                   </label>
+                </div>
+                <div class="group-actions">
+                  <button class="btn small" type="button" data-test-channel="webhook">测试并保存</button>
                 </div>
               </div>
             </details>

@@ -417,7 +417,7 @@
     const missBanner = $("#missing-fp-banner");
     if (det && !det.ok) {
       missBanner.innerHTML = tr(
-        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。请确认 Magpie 网关正在运行，或在「巡检与熔断策略 → 高级连接」核对网关地址后点击右上角「刷新」。`,
+        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。请确认 Magpie 网关正在运行，或在「策略 → 高级连接与采样设置」核对网关地址后点击右上角「刷新」。`,
         `⚠️ <strong>Cannot reach local Magpie gateway</strong> (${esc(det.error || det.url)}). Check that Magpie is running or verify the Gateway URL under Policy → Advanced, then click Refresh.`,
       );
       missBanner.classList.remove("hidden");
@@ -486,7 +486,14 @@
     const rt = state.runtime;
     if (!cfg || !rt) return;
 
-    const fusedActive = Object.values(rt.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
+    const subProviders = state.catalog?.subscriptionProviders || [];
+    const fusedActive = Object.values(rt.fusedAccounts || {}).filter((x) => {
+      if (!x || x.restoredAt) return false;
+      if (!subProviders.length) return true;
+      const p = subProviders.find((sp) => sp.id === x.provider);
+      const a = p?.accounts?.find((acc) => String(acc.user).toLowerCase() === String(x.account).toLowerCase());
+      return Boolean(a && !a.enabled);
+    }).length;
     const pendingCount = (rt.pendingRechecks || []).length;
     const sum = rt.lastPatrolSummary;
     const sumText = (() => {
@@ -562,7 +569,7 @@
     const rules = state.config?.targets || [];
     const el = $("#rules-list");
     if (rules.length === 0) {
-      el.innerHTML = `<div class="empty">${esc(tr("还没有监控规则，点击右上角「+ 添加监控模型」选择一个模型即可开始巡检。", "No monitoring rules yet. Click + Add Rule above to get started."))}</div>`;
+      el.innerHTML = `<div class="empty">${esc(tr("还没有监控规则，点击右上角「+ 添加模型」选择一个模型即可开始巡检。", "No monitoring rules yet. Click + Add Rule above to get started."))}</div>`;
       return;
     }
     el.innerHTML = rules
@@ -812,7 +819,7 @@
               `<div class="item-row${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
           )
           .join("")
-      : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控目标规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
+      : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
   }
 
   function fillPolicyForm() {
@@ -1970,7 +1977,7 @@
           const failList = results.filter((r) => !r.ok);
           if (results.length === 0) {
             showToast(
-              tr("已生成简报，但未启用任何推送渠道（请先在「异常推送」启用至少 1 个渠道）", "Digest built, but no alert channel is enabled"),
+              tr("已生成简报，但未启用任何推送渠道（请先在「推送」启用至少 1 个渠道）", "Digest built, but no alert channel is enabled"),
               "warn",
             );
           } else if (failList.length === 0) {
