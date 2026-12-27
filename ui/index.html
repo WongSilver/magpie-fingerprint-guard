@@ -60,7 +60,7 @@
           <div class="card-head">
             <div>
               <h2>订阅账号监控状态</h2>
-              <p class="muted small">主行展示账号与核心健康态，次行聚合模型、剩余额度与实时吐字速度；已停用账号手动复测静默不刷群告警。</p>
+              <p class="muted small">各账号健康态、剩余额度与实时吐字速度；已停用账号复测不刷群告警。</p>
             </div>
           </div>
           <div id="accounts-list" class="list"><div class="empty">正在加载订阅账号状态…</div></div>
@@ -70,7 +70,7 @@
           <div class="card-head">
             <div>
               <h2>监控目标规则</h2>
-              <p class="muted small">内置 lm-detector (lmfpd-sdk) 引擎，云端模型指纹库自动热更，单插件开箱即用。</p>
+              <p class="muted small">配置定时巡检要监控的模型与账号范围。</p>
             </div>
             <button id="btn-add-rule-toggle" class="btn primary small" type="button">+ 添加监控模型</button>
           </div>
@@ -112,27 +112,27 @@
             <div>
               <div class="row-gap">
                 <h2>模型单次校验</h2>
-                <span class="badge info">纯看结果 · 不熔断不推送</span>
+                <span class="badge info">只读 · 不熔断不推送</span>
               </div>
-              <p class="muted small">任选 Magpie 网关中的任意模型进行只读指纹探测，不改动账号启停、不排二次确认、不推送群通知。</p>
+              <p class="muted small">任选模型做一次只读探测，不影响巡检与熔断状态。</p>
             </div>
             <button id="btn-run-probe" class="btn primary" type="button">开始单次校验</button>
           </div>
           <div class="form-grid cols-3">
             <label>
-              <span>选择校验模型</span>
+              <span>模型</span>
               <select id="probe-model"></select>
             </label>
             <label>
-              <span>指定订阅账号（可选）</span>
+              <span>账号（可选）</span>
               <select id="probe-account">
-                <option value="">自动路由（不指定账号）</option>
+                <option value="">自动路由</option>
               </select>
             </label>
             <label>
-              <span>API 协议</span>
+              <span>协议</span>
               <select id="probe-api">
-                <option value="auto">auto（按模型自动选择）</option>
+                <option value="auto">auto（自动）</option>
                 <option value="responses">responses</option>
                 <option value="chat_completions">chat_completions</option>
                 <option value="messages">messages (Anthropic)</option>
@@ -143,14 +143,11 @@
 
         <div class="card">
           <div class="card-head">
-            <div>
-              <h2>校验结果</h2>
-              <p class="muted small">展示指纹判定结论、Top-3 候选模型概率分布与 3 条样本采集明细。</p>
-            </div>
+            <h2>校验结果</h2>
             <button id="btn-clear-probe" class="btn small hidden" type="button">清除结果</button>
           </div>
           <div id="probe-result" class="probe-body">
-            <div class="empty">选择上方模型并点击「开始单次校验」，结果将在此展示。</div>
+            <div class="empty">选择模型后点击「开始单次校验」。</div>
           </div>
         </div>
       </section>
@@ -184,12 +181,12 @@
                     </span>
                   </span>
                   <input id="cfg-interval" type="number" min="5" max="10080" />
-                  <small class="muted">推荐 60 ~ 240 分钟，兼顾发现速度与额度开销</small>
+                  <small class="muted">推荐 60 ~ 240 分钟</small>
                 </label>
                 <label>
                   <span>目标间延迟（秒）</span>
                   <input id="cfg-delay-targets" type="number" min="0" max="120" />
-                  <small class="muted">多个账号依次检测之间的间隔，避免瞬间集中并发</small>
+                  <small class="muted">多账号依次检测的间隔</small>
                 </label>
               </div>
 
@@ -224,7 +221,7 @@
             <div class="card-head">
               <div>
                 <h2>降智判定与二次确认</h2>
-                <p class="muted small">首次疑似降智不立即熔断，先定向复测 1 次以排除偶发误判。</p>
+                <p class="muted small">首次疑似降智先复测 1 次，排除偶发误判后再熔断。</p>
               </div>
               <label class="switch">
                 <input id="cfg-recheck-enabled" type="checkbox" />
@@ -235,12 +232,12 @@
               <label>
                 <span>置信度判定阈值（%）</span>
                 <input id="cfg-confidence" type="number" min="1" max="100" step="1" />
-                <small class="muted">预测模型不符且置信度 ≥ 此值判为疑似降智（默认 85%）</small>
+                <small class="muted">预测不符且置信度达标时判为降智（默认 85%）</small>
               </label>
               <label id="field-recheck-delay">
                 <span>二次确认间隔（分钟）</span>
                 <input id="cfg-recheck-delay" type="number" min="0.5" max="60" step="0.5" />
-                <small class="muted">默认 3 分钟后自动针对该账号复测确认</small>
+                <small class="muted">默认 3 分钟后定向复测</small>
               </label>
             </div>
           </div>
@@ -249,7 +246,7 @@
             <div class="card-head">
               <div>
                 <h2>自动熔断保护</h2>
-                <p class="muted small">二次确认降智后自动停用异常账号，并受最小保底可用数约束。</p>
+                <p class="muted small">二次确认降智后自动停用异常账号，并受保底数量保护。</p>
               </div>
               <label class="switch">
                 <input id="cfg-fuse-enabled" type="checkbox" />
@@ -269,14 +266,14 @@
                   </select>
                 </label>
                 <label>
-                  <span>保底最少保留可用账号数</span>
+                  <span>保底最少保留账号数</span>
                   <input id="cfg-fuse-min-active" type="number" min="0" max="20" />
-                  <small class="muted">默认 1：仅剩最后 1 个可用号时只告警不关停</small>
+                  <small class="muted">至少保留几个可用号（默认 1，防全停）</small>
                 </label>
                 <label>
                   <span>重复告警冷却（分钟）</span>
                   <input id="cfg-alert-cooldown" type="number" min="1" max="10080" />
-                  <small class="muted">冷却期内不重复刷屏告警（触发新熔断除外）</small>
+                  <small class="muted">同账号不重复刷屏间隔</small>
                 </label>
               </div>
             </div>
@@ -288,114 +285,117 @@
             <div class="card-head compact-head">
               <div>
                 <h2>云端模型指纹库</h2>
-                <p class="muted small" id="bank-info-line">内置 lmfpd-sdk v0.4.0 · 正在读取指纹库信息…</p>
+                <p class="muted small" id="bank-info-line">内置 lmfpd-sdk v0.4.0 · 读取中…</p>
               </div>
               <div class="row-gap">
                 <label class="switch">
                   <input id="cfg-bank-autocheck" type="checkbox" />
                   <span>每 24h 自动热更</span>
                 </label>
-                <button id="btn-check-bank" class="btn small" type="button">检查并更新</button>
+                <button id="btn-check-bank" class="btn small" type="button">检查更新</button>
               </div>
             </div>
           </div>
 
-          <div class="card" id="card-cooldown">
-            <div class="card-head">
-              <div>
-                <h2>熔断账号冷却自动复测</h2>
-                <p class="muted small">对已熔断账号按低频自动复测指纹，恢复真模型后发通知或自动回池。</p>
+          <details class="card channel-card" id="card-cooldown">
+            <summary class="channel-summary">
+              <div class="channel-title-wrap">
+                <span class="channel-caret">▸</span>
+                <h2>熔断冷却复测</h2>
+                <span id="summary-cooldown" class="badge muted">每 12h</span>
               </div>
-              <label class="switch">
-                <input id="cfg-cooldown-enabled" type="checkbox" />
-                <span>开启冷却复测</span>
-              </label>
-            </div>
-            <div class="card-body" id="body-cooldown">
+              <div class="row-gap" data-stop-toggle>
+                <label class="switch">
+                  <input id="cfg-cooldown-enabled" type="checkbox" />
+                  <span>开启</span>
+                </label>
+              </div>
+            </summary>
+            <div class="channel-body card-body" id="body-cooldown">
+              <p class="muted small" style="margin: 0 0 12px;">对已熔断账号按低频复测指纹，恢复真模型后发通知或自动回池。</p>
               <div class="form-grid cols-2">
                 <label>
-                  <span>冷却复测间隔（小时）</span>
+                  <span>复测间隔（小时）</span>
                   <input id="cfg-cooldown-hours" type="number" min="1" max="168" step="1" />
-                  <small class="muted">默认每 12 小时自动复测 1 次已熔断账号</small>
                 </label>
                 <label>
                   <span>恢复后自动回池</span>
                   <div class="check-field">
                     <label class="switch">
                       <input id="cfg-cooldown-autorestore" type="checkbox" />
-                      <span>测出恢复真模型后自动重新启用</span>
+                      <span>测出恢复真模型后自动启用</span>
                     </label>
                   </div>
-                  <small class="muted">关闭时仅推送恢复通知，由你在总览页一键启用</small>
+                  <small class="muted">关闭时仅发恢复通知，手动启用</small>
                 </label>
               </div>
             </div>
-          </div>
+          </details>
 
-          <div class="card" id="card-speed">
-            <div class="card-head">
-              <div>
+          <details class="card channel-card" id="card-speed">
+            <summary class="channel-summary">
+              <div class="channel-title-wrap">
+                <span class="channel-caret">▸</span>
                 <h2>速度 / 模型突变预检</h2>
-                <p class="muted small">零额度扫描近期流式吐字速度与响应模型，相对基线骤升时立刻提前触发指纹精测。</p>
+                <span id="summary-speed" class="badge muted">每 20m · ≥25%</span>
               </div>
-              <div class="row-gap">
+              <div class="row-gap" data-stop-toggle>
                 <label class="switch">
                   <input id="cfg-speed-enabled" type="checkbox" />
-                  <span>开启速度预检</span>
+                  <span>开启</span>
                 </label>
                 <button id="btn-scan-speed" class="btn small" type="button">立即扫描</button>
               </div>
-            </div>
-            <div class="card-body" id="body-speed">
+            </summary>
+            <div class="channel-body card-body" id="body-speed">
+              <p class="muted small" style="margin: 0 0 12px;">零额度扫描近期吐字速度与响应模型，相对基线骤升时提前触发精测。</p>
               <div class="form-grid cols-2">
                 <label>
                   <span>扫描间隔（分钟）</span>
                   <input id="cfg-speed-interval" type="number" min="5" max="240" />
-                  <small class="muted">仅读取日志尾部，零额外 API 额度消耗</small>
                 </label>
                 <label>
-                  <span>速度飙升触发阈值（%）</span>
+                  <span>速度飙升阈值（%）</span>
                   <input id="cfg-speed-spike" type="number" min="10" max="200" />
-                  <small class="muted">默认 +25%（如从 58 飙至 73+ tok/s）</small>
+                  <small class="muted">默认 +25%</small>
                 </label>
                 <label>
                   <span>近 45 分钟最小样本数</span>
                   <input id="cfg-speed-samples" type="number" min="3" max="100" />
-                  <small class="muted">低于此样本量时不触发，防冷清时段偶发抖动</small>
                 </label>
                 <label>
-                  <span>单账号提前触发冷却（分钟）</span>
+                  <span>单账号触发冷却（分钟）</span>
                   <input id="cfg-speed-cooldown" type="number" min="10" max="1440" />
-                  <small class="muted">冷却期内不重复因速度波动触发精测</small>
                 </label>
               </div>
             </div>
-          </div>
+          </details>
 
-          <div class="card" id="card-digest">
-            <div class="card-head">
-              <div>
+          <details class="card channel-card" id="card-digest">
+            <summary class="channel-summary">
+              <div class="channel-title-wrap">
+                <span class="channel-caret">▸</span>
                 <h2>每日巡检简报</h2>
-                <p class="muted small">每天固定时间推送 1 条极简健康简报（近 24h 巡检/熔断统计与最低剩余额度）。</p>
+                <span id="summary-digest" class="badge muted">每天 09:00</span>
               </div>
-              <div class="row-gap">
+              <div class="row-gap" data-stop-toggle>
                 <label class="switch">
                   <input id="cfg-digest-enabled" type="checkbox" />
-                  <span>开启每日简报</span>
+                  <span>开启</span>
                 </label>
-                <button id="btn-send-digest" class="btn small" type="button">立即发一次日报</button>
+                <button id="btn-send-digest" class="btn small" type="button">发一次日报</button>
               </div>
-            </div>
-            <div class="card-body" id="body-digest">
+            </summary>
+            <div class="channel-body card-body" id="body-digest">
+              <p class="muted small" style="margin: 0 0 12px;">每天定时推送 1 条极简简报（近 24h 巡检/熔断统计与最低额度）。</p>
               <div class="form-grid cols-2">
                 <label>
-                  <span>每日推送时间（北京时间 0-23 点）</span>
+                  <span>推送时间（北京时间 0-23 点）</span>
                   <input id="cfg-digest-hour" type="number" min="0" max="23" />
-                  <small class="muted">默认每天上午 9 点汇总推送前 24 小时状态</small>
                 </label>
               </div>
             </div>
-          </div>
+          </details>
 
           <details class="card">
             <summary class="details-summary">高级连接与采样设置（通常留空自动发现即可）</summary>
@@ -451,8 +451,8 @@
           </details>
 
           <div id="policy-footer" class="form-footer">
-            <span id="policy-dirty-hint" class="dirty-hint hidden">● 有未保存的更改 — 点击右侧保存后生效</span>
-            <span class="muted small" id="policy-saved-hint">修改本页任意策略或开关后，点击右侧保存立即生效</span>
+            <span id="policy-dirty-hint" class="dirty-hint hidden">● 有未保存的更改</span>
+            <span class="muted small" id="policy-saved-hint">修改后点击右侧保存生效</span>
             <button id="btn-save-policy" class="btn primary" type="button">保存策略配置</button>
           </div>
         </div>
@@ -465,7 +465,7 @@
             <div class="card-head">
               <div>
                 <h2>推送触发事件</h2>
-                <p class="muted small">勾选需要推送到已启用渠道的事件类型；确认降智与自动熔断始终推送。</p>
+                <p class="muted small">确认降智与熔断默认必推，按需勾选其他事件。</p>
               </div>
             </div>
             <div class="checkbox-row">
@@ -707,8 +707,8 @@
           </details>
 
           <div id="notify-footer" class="form-footer">
-            <span id="notify-dirty-hint" class="dirty-hint hidden">● 有未保存的更改 — 点击右侧保存后生效</span>
-            <span class="muted small" id="notify-saved-hint">已保存的密钥以 •••••••• 脱敏显示，留原掩码保存不会覆盖</span>
+            <span id="notify-dirty-hint" class="dirty-hint hidden">● 有未保存的更改</span>
+            <span class="muted small" id="notify-saved-hint">已存密钥脱敏显示，留原掩码不会覆盖</span>
             <button id="btn-save-notify" class="btn primary" type="button">保存推送配置</button>
           </div>
         </div>
@@ -720,7 +720,7 @@
           <div class="card-head">
             <div>
               <h2>巡检与熔断日志</h2>
-              <p class="muted small">记录最近的巡检结论、复测状态、熔断动作与推送回执。</p>
+              <p class="muted small">最近的巡检、复测、熔断与推送记录。</p>
             </div>
             <div class="row-gap">
               <div class="segmented" role="group" aria-label="筛选日志">

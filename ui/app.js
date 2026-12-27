@@ -344,32 +344,32 @@
     if (det?.ok) {
       if (bank?.updating) {
         pills.push(
-          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>内置引擎 v${esc(det.sdkVersion || det.version)} · 同步指纹库中…</span>`,
+          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>指纹库同步中…</span>`,
         );
       } else if (bank?.ready) {
-        const dTag = bank.builtAt ? ` · 库 ${fmtShortDate(bank.builtAt)}` : "";
-        const mTag = bank.modelCount ? ` · ${bank.modelCount} 模型` : "";
+        const dTag = bank.builtAt ? ` (${fmtShortDate(bank.builtAt)})` : "";
+        const mTag = bank.modelCount ? ` ${bank.modelCount} 模型` : "";
         pills.push(
-          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(det.sdkVersion || det.version)} · 直连网关 ${esc(det.url)} · 指纹库构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>内置引擎 v${esc(det.sdkVersion || det.version)}${esc(mTag)}${esc(dTag)}</span>`,
+          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(det.sdkVersion || det.version)} · 直连网关 ${esc(det.url)} · 构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>指纹库${esc(mTag)}${esc(dTag)}</span>`,
         );
       } else {
         pills.push(
-          `<span class="badge warn" title="首次巡检或点击更新按钮时将自动下载云端指纹库"><span class="dot"></span>内置引擎就绪 · 待下载指纹库</span>`,
+          `<span class="badge warn" title="首次巡检或点击检查更新时将自动下载云端指纹库"><span class="dot"></span>指纹库待下载</span>`,
         );
       }
     } else {
       pills.push(
-        `<span class="badge bad" title="${esc(det?.error || "未连接")}"><span class="dot"></span>Magpie 网关未连接</span>`,
+        `<span class="badge bad" title="${esc(det?.error || "未连接")}"><span class="dot"></span>网关未连接</span>`,
       );
     }
 
     if (mp?.ok) {
       pills.push(
-        `<span class="badge ok" title="本机控制接口 ${esc(mp.url)}"><span class="dot"></span>Magpie 熔断控制就绪</span>`,
+        `<span class="badge ok" title="本机控制接口 ${esc(mp.url)}"><span class="dot"></span>熔断控制就绪</span>`,
       );
     } else {
       pills.push(
-        `<span class="badge warn" title="${esc(mp?.error || "未连接")}"><span class="dot"></span>Magpie 控制未连（仅巡检告警）</span>`,
+        `<span class="badge warn" title="${esc(mp?.error || "未连接")}"><span class="dot"></span>熔断控制未连</span>`,
       );
     }
     $("#health-pills").innerHTML = pills.join("");
@@ -377,13 +377,13 @@
     const bankLine = $("#bank-info-line");
     if (bankLine) {
       if (bank?.updating) {
-        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在从云端下载最新模型指纹库…`;
+        bankLine.textContent = `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在同步云端指纹库…`;
       } else if (bank?.ready) {
-        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 已收录 ${bank.modelCount || 0} 个模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}（主源 lm.ikale.io，自动回退国内镜像）`;
+        bankLine.textContent = `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} 模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`;
       } else if (bank?.error) {
         bankLine.textContent = `指纹库同步失败：${bank.error}`;
       } else {
-        bankLine.textContent = `内置 lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载（首次巡检或点右侧按钮自动拉取）`;
+        bankLine.textContent = `lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载`;
       }
     }
 
@@ -651,7 +651,7 @@
           metrics.push(`<span>自动恢复：${esc(fmtTime(acc.offUntil))}</span>`);
         }
 
-        const showNote = latest?.lastReason && !["healthy", "recovered_ready"].includes(latest.status);
+        const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
         const fpReady = state.health?.detector?.ok !== false;
         const checkBtn = checkModel
@@ -745,6 +745,32 @@
     $$(".pill-btn[data-interval]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.interval === curInterval);
     });
+
+    const cdOn = $("#cfg-cooldown-enabled")?.checked;
+    const cdHours = $("#cfg-cooldown-hours")?.value || 12;
+    const cdAuto = $("#cfg-cooldown-autorestore")?.checked;
+    const cdSum = $("#summary-cooldown");
+    if (cdSum) {
+      cdSum.className = `badge ${cdOn ? "ok" : "muted"}`;
+      cdSum.textContent = cdOn ? `每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}` : "已关闭";
+    }
+
+    const spOn = $("#cfg-speed-enabled")?.checked;
+    const spInt = $("#cfg-speed-interval")?.value || 20;
+    const spPct = $("#cfg-speed-spike")?.value || 25;
+    const spSum = $("#summary-speed");
+    if (spSum) {
+      spSum.className = `badge ${spOn ? "ok" : "muted"}`;
+      spSum.textContent = spOn ? `每 ${spInt}m · ≥${spPct}%` : "已关闭";
+    }
+
+    const dgOn = $("#cfg-digest-enabled")?.checked;
+    const dgHr = String($("#cfg-digest-hour")?.value ?? 9).padStart(2, "0");
+    const dgSum = $("#summary-digest");
+    if (dgSum) {
+      dgSum.className = `badge ${dgOn ? "ok" : "muted"}`;
+      dgSum.textContent = dgOn ? `每天 ${dgHr}:00` : "已关闭";
+    }
   }
 
   function fillNotifyForm() {
@@ -941,7 +967,7 @@
     const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
     const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
     const accounts = pInfo?.accounts || [];
-    const opts = [`<option value="">自动路由（不指定账号）</option>`];
+    const opts = [`<option value="">自动路由</option>`];
     for (const a of accounts) {
       opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : " (已暂停)"}</option>`);
     }
@@ -994,7 +1020,7 @@
     }
 
     if (!probe) {
-      box.innerHTML = `<div class="empty">选择上方模型并点击「开始单次校验」，结果将在此展示。</div>`;
+      box.innerHTML = `<div class="empty">选择模型后点击「开始单次校验」。</div>`;
       return;
     }
 
@@ -1378,9 +1404,13 @@
       "#cfg-recheck-enabled",
       "#cfg-fuse-enabled",
       "#cfg-cooldown-enabled",
+      "#cfg-cooldown-autorestore",
       "#cfg-speed-enabled",
       "#cfg-digest-enabled",
     ].forEach((sel) => $(sel)?.addEventListener("change", syncPolicyVisualStates));
+    ["#cfg-cooldown-hours", "#cfg-speed-interval", "#cfg-speed-spike", "#cfg-digest-hour"].forEach((sel) =>
+      $(sel)?.addEventListener("input", syncPolicyVisualStates),
+    );
 
     $("#cfg-work-hours").addEventListener("change", (e) => {
       $("#work-hours-row").classList.toggle("hidden", !e.target.checked);

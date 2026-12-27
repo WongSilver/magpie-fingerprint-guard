@@ -1078,8 +1078,8 @@ select:focus {
   margin-top: var(--sp-2);
   padding: 10px 16px;
   border-radius: var(--radius);
-  background: color-mix(in srgb, var(--card) 92%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--card);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
   border: 1px solid var(--line);
   transition: border-color 0.2s, box-shadow 0.2s;
 }
