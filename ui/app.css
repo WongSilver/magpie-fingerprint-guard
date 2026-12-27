@@ -276,20 +276,7 @@ body {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px 16px;
-}
-
-.strip-divider {
-  width: 1px;
-  height: 16px;
-  background: var(--line);
-  flex-shrink: 0;
-}
-
-@media (max-width: 640px) {
-  .strip-divider {
-    display: none;
-  }
+  gap: 12px 24px;
 }
 
 .sub-panel {
@@ -932,10 +919,6 @@ select:focus {
 .inline-check input[type="checkbox"]:disabled {
   opacity: 0.55;
   cursor: default;
-}
-
-.checkbox-row.compact {
-  gap: 8px 16px;
 }
 
 .item-row.is-paused {

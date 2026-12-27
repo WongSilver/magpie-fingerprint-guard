@@ -819,7 +819,7 @@ export class GuardEngine extends EventEmitter {
           const wanted = new Set(rule.accounts.map(norm));
           candidates = candidates.filter((a) => wanted.has(norm(a.user)));
         }
-        if (cfg.detection.onlyEnabledAccounts) candidates = candidates.filter((a) => a.enabled);
+        candidates = candidates.filter((a) => a.enabled);
         for (const acc of candidates) {
           items.push({
             rule,

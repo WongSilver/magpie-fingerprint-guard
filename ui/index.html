@@ -163,7 +163,7 @@
             <div class="card-head">
               <div>
                 <h2>定时巡检计划</h2>
-                <p class="muted small">按设定周期与时段自动轮询监控目标，避免人工盯盘。</p>
+                <p class="muted small">按设定周期轮询在线账号；已熔断下线的账号由下方「冷却复测」低频跟踪恢复。</p>
               </div>
               <label class="switch">
                 <input id="cfg-schedule-enabled" type="checkbox" />
@@ -195,14 +195,13 @@
               <div class="divider-row">
                 <div class="control-strip">
                   <label class="switch">
-                    <input id="cfg-only-enabled" type="checkbox" />
-                    <span>仅巡检已启用账号</span>
+                    <input id="cfg-work-days" type="checkbox" />
+                    <span>仅工作日（周一至周五）</span>
                   </label>
-                  <span class="strip-divider" aria-hidden="true"></span>
-                  <div class="checkbox-row compact">
-                    <label class="inline-check"><input id="cfg-work-days" type="checkbox" /> 仅工作日（周一至周五）</label>
-                    <label class="inline-check"><input id="cfg-work-hours" type="checkbox" /> 仅在指定时段内巡检</label>
-                  </div>
+                  <label class="switch">
+                    <input id="cfg-work-hours" type="checkbox" />
+                    <span>仅在指定时段内巡检</span>
+                  </label>
                 </div>
                 <div id="work-hours-row" class="sub-panel hidden">
                   <div class="form-grid cols-2">

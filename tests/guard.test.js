@@ -386,6 +386,9 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(engine.pendingRechecks.size).toBe(0);
     expect(alerts.length).toBe(0);
 
+    const patrolItems = await engine.resolvePatrolItems(configStore.get());
+    expect(patrolItems.map((i) => i.account)).toEqual(["ok@example.com"]);
+
     mode = "ok";
     const r2 = await engine.runSingleCheckNow({ provider: "codex", account: "paused@example.com", model: "codex/gpt-6.3-astra" });
     expect(r2.status).toBe("ok");

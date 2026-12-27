@@ -519,7 +519,6 @@
     $("#cfg-confidence").value = cfg.detection.confidenceThreshold;
     $("#cfg-recheck-enabled").checked = cfg.recheck.enabled;
     $("#cfg-recheck-delay").value = cfg.recheck.delayMinutes;
-    $("#cfg-only-enabled").checked = cfg.detection.onlyEnabledAccounts;
     $("#cfg-bank-autocheck").checked = cfg.bank?.autoCheck !== false;
 
     $("#cfg-fuse-enabled").checked = cfg.fuse.enabled;
@@ -1154,7 +1153,6 @@
         },
         detection: {
           confidenceThreshold: Number($("#cfg-confidence").value),
-          onlyEnabledAccounts: $("#cfg-only-enabled").checked,
           deadlineSeconds: Number($("#cfg-deadline").value),
           sampleParallel: Number($("#cfg-sample-parallel").value),
           retryOnError: Number($("#cfg-retry-on-error").value),

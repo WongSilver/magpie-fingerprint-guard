@@ -34,7 +34,6 @@ export function createDefaultConfig() {
       effort: "",
       serviceTier: "default",
       strict: false,
-      onlyEnabledAccounts: true,
     },
     targets: [],
     recheck: {
@@ -231,7 +230,6 @@ export function normalizeConfig(input, existing = null) {
       effort: typeof d.effort === "string" ? d.effort.slice(0, 64) : prev.detection.effort || "",
       serviceTier: VALID_TIERS.includes(d.serviceTier) ? d.serviceTier : prev.detection.serviceTier || "default",
       strict: pickBool(d.strict, prev.detection.strict),
-      onlyEnabledAccounts: pickBool(d.onlyEnabledAccounts, prev.detection.onlyEnabledAccounts),
     },
     targets,
     recheck: {
