@@ -28,6 +28,7 @@ async function isCompatibleServiceRunning(port) {
 export async function startGuardService(options = {}) {
   const port = parsePort(options.port ?? process.env.MAGPIE_GUARD_PORT, DEFAULT_PORT);
   const dataDir = options.dataDir;
+  const pluginAutoCheckBank = typeof options.autoCheckBank === "boolean" ? options.autoCheckBank : undefined;
 
   let srv = null;
   let engine = null;
@@ -41,6 +42,9 @@ export async function startGuardService(options = {}) {
     if (await isCompatibleServiceRunning(port)) return;
 
     const configStore = new ConfigStore(dataDir);
+    if (pluginAutoCheckBank !== undefined && !configStore.existsOnDisk()) {
+      configStore.config.bank.autoCheck = pluginAutoCheckBank;
+    }
     const stateStore = new StateStore(dataDir);
     let eng = null;
     const det = new LocalFingerprintDetector({

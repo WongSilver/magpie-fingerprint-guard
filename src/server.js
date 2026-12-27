@@ -320,8 +320,16 @@ export async function startGuardServer({
         }
 
         if (pathname === "/api/config" && req.method === "PUT") {
+          const prevConn = configStore.get()?.connection || {};
           const body = await readJsonBody(req);
           const saved = configStore.save(body);
+          const nextConn = saved.connection || {};
+          const gatewayChanged =
+            prevConn.gatewayUrl !== nextConn.gatewayUrl || prevConn.gatewayApiKey !== nextConn.gatewayApiKey;
+          const bankSourceChanged = prevConn.bankSource !== nextConn.bankSource;
+          if (gatewayChanged || bankSourceChanged) {
+            fpClient.invalidateCaches?.({ clearDetector: bankSourceChanged });
+          }
           engine.rescheduleAll();
           sendJson(res, 200, { ok: true, config: sanitizeConfigForUI(saved), nextPatrolAt: engine.nextPatrolAt }, corsHeaders);
           return;

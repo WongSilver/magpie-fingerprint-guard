@@ -414,6 +414,10 @@ export class ConfigStore {
     fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
   }
 
+  existsOnDisk() {
+    return fs.existsSync(this.filePath);
+  }
+
   load() {
     try {
       if (fs.existsSync(this.filePath)) {

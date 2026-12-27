@@ -46,6 +46,7 @@ Open **Fingerprint Guard** from the Magpie sidebar to configure models, threshol
 ```sh
 bun test
 bun src/cli.js
+bun run update:sdk --check   # Check upstream lmfpd-sdk updates (omit --check to sync)
 ```
 
 ## Credits & License

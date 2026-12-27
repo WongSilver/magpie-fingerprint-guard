@@ -1,0 +1,99 @@
+name: Check Upstream lmfpd-sdk & Data Schema
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (10:00 Asia/Shanghai)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare vendored lmfpd-sdk and cloud data schema with upstream
+        id: check
+        shell: bash
+        run: |
+          CURRENT_SDK=$(node -p 'require("./vendor/lmfpd-sdk/package.json").version')
+          LATEST_SDK=$(curl -fsSL https://registry.npmjs.org/lmfpd-sdk/latest | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.version || "")')
+          BUNDLE=$(curl -fsSL https://lm.ikale.io/data/bundle.json)
+          DATA_SCHEMA=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.schema || "")')
+          DETECTOR_SCHEMA=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.detector_schema || "")')
+          BUILT_AT=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.built_at || "")')
+          MODEL_COUNT=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.models || []).length)')
+
+          echo "current_sdk=$CURRENT_SDK" >> "$GITHUB_OUTPUT"
+          echo "latest_sdk=$LATEST_SDK" >> "$GITHUB_OUTPUT"
+          echo "data_schema=$DATA_SCHEMA" >> "$GITHUB_OUTPUT"
+          echo "detector_schema=$DETECTOR_SCHEMA" >> "$GITHUB_OUTPUT"
+          echo "built_at=$BUILT_AT" >> "$GITHUB_OUTPUT"
+          echo "model_count=$MODEL_COUNT" >> "$GITHUB_OUTPUT"
+
+          SDK_OUTDATED=false
+          SCHEMA_CHANGED=false
+          if [ -n "$LATEST_SDK" ] && [ "$LATEST_SDK" != "$CURRENT_SDK" ]; then
+            SDK_OUTDATED=true
+          fi
+          if [ "$DATA_SCHEMA" != "lmfpd-data-v1" ] || [ "$DETECTOR_SCHEMA" != "shared-detector-v2" ]; then
+            SCHEMA_CHANGED=true
+          fi
+
+          echo "sdk_outdated=$SDK_OUTDATED" >> "$GITHUB_OUTPUT"
+          echo "schema_changed=$SCHEMA_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "Vendored SDK: $CURRENT_SDK | Upstream SDK: $LATEST_SDK | Cloud Bank: $MODEL_COUNT models ($BUILT_AT) | Schema: $DATA_SCHEMA / $DETECTOR_SCHEMA"
+
+      - name: Open or update GitHub Issue when upstream SDK or schema changes
+        if: steps.check.outputs.sdk_outdated == 'true' || steps.check.outputs.schema_changed == 'true'
+        uses: actions/github-script@v7
+        env:
+          CURRENT_SDK: ${{ steps.check.outputs.current_sdk }}
+          LATEST_SDK: ${{ steps.check.outputs.latest_sdk }}
+          DATA_SCHEMA: ${{ steps.check.outputs.data_schema }}
+          DETECTOR_SCHEMA: ${{ steps.check.outputs.detector_schema }}
+          BUILT_AT: ${{ steps.check.outputs.built_at }}
+          MODEL_COUNT: ${{ steps.check.outputs.model_count }}
+          SDK_OUTDATED: ${{ steps.check.outputs.sdk_outdated }}
+          SCHEMA_CHANGED: ${{ steps.check.outputs.schema_changed }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const title = process.env.SCHEMA_CHANGED === "true"
+              ? `[Upstream] lmfpd data schema changed (${process.env.DETECTOR_SCHEMA}) / SDK v${process.env.LATEST_SDK}`
+              : `[Upstream] lmfpd-sdk v${process.env.LATEST_SDK} available (vendored: v${process.env.CURRENT_SDK})`;
+
+            const existing = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              per_page: 50,
+            });
+            const duplicate = existing.data.find((i) => i.title === title);
+            if (duplicate) {
+              core.info(`Issue #${duplicate.number} already exists for this upstream update.`);
+              return;
+            }
+
+            const body = [
+              "Upstream [Ikaleio/dubias](https://github.com/Ikaleio/dubias) has a new release or schema change:",
+              "",
+              `- **Vendored \`lmfpd-sdk\`**: \`v${process.env.CURRENT_SDK}\``,
+              `- **Latest npm \`lmfpd-sdk\`**: \`v${process.env.LATEST_SDK}\``,
+              `- **Cloud Reference Bank**: \`${process.env.MODEL_COUNT}\` models (built \`${process.env.BUILT_AT}\`)`,
+              `- **Cloud Schema**: \`${process.env.DATA_SCHEMA}\` / \`${process.env.DETECTOR_SCHEMA}\``,
+              "",
+              "> Note: Regular new-model additions in \`lmfpd-data\` are downloaded automatically every 24h by every installed plugin without needing a plugin release. Updating \`lmfpd-sdk\` is only needed for algorithm improvements or breaking schema bumps.",
+              "",
+              "### One-Command Upgrade",
+              "```sh",
+              "bun run update:sdk",
+              "bun test",
+              "```",
+            ].join("\n");
+
+            await github.rest.issues.create({ owner, repo, title, body });

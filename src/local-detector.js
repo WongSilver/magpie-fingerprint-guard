@@ -15,6 +15,7 @@ import { getDataDir } from "./config.js";
 export const SDK_VERSION = "0.4.0";
 export const BANK_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MANIFEST_LIMIT = 1024 * 1024;
+const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const VALID_APIS = ["responses", "chat_completions", "messages"];
 
 function sleepAbortable(ms, signal) {
@@ -338,7 +339,17 @@ class ScopedGatewayProxy {
     }
 
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_PROXY_BODY_BYTES) {
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Sample request body too large" } }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    }
     const bodyBuf = Buffer.concat(chunks);
 
     const { url: gwUrl, apiKey: gwKey } = this.getGatewayInfo();
@@ -355,7 +366,7 @@ class ScopedGatewayProxy {
 
     const upstreamAbort = new AbortController();
     const onParentAbort = () => upstreamAbort.abort();
-    const onReqClose = () => {
+    const onResClose = () => {
       if (!res.writableEnded) upstreamAbort.abort();
     };
     if (entry.signal?.aborted) {
@@ -363,7 +374,7 @@ class ScopedGatewayProxy {
     } else {
       entry.signal?.addEventListener("abort", onParentAbort, { once: true });
     }
-    req.on("close", onReqClose);
+    res.on("close", onResClose);
 
     try {
       const upstreamRes = await this.fetch(`${gwUrl}${pathname}`, {
@@ -412,7 +423,7 @@ class ScopedGatewayProxy {
       if (!res.writableEnded) res.end();
     } finally {
       entry.signal?.removeEventListener("abort", onParentAbort);
-      req.off("close", onReqClose);
+      res.off("close", onResClose);
     }
   }
 
@@ -468,12 +479,36 @@ export class LocalFingerprintDetector {
       sdkVersion: SDK_VERSION,
     };
     this.bankUpdatePromise = null;
-    this.catalogCache = { at: 0, models: [], accounts: [] };
+    this.lastBankSourceKey = "";
+    this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
 
     this.proxy = new ScopedGatewayProxy({
       getGatewayInfo: () => this.getGatewayInfo(),
       fetchImpl: this.fetch,
     });
+  }
+
+  getBankSourceKey() {
+    const { localDir, urls } = this.getBankSources();
+    return localDir ? `local:${localDir}` : `remote:${urls.join(",")}`;
+  }
+
+  /**
+   * Clear in-memory catalog and/or detector caches when gateway or bankSource config changes.
+   */
+  invalidateCaches({ clearDetector = true } = {}) {
+    this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
+    if (clearDetector) {
+      this.detector = null;
+      this.bankMeta = null;
+      this.lastBankSourceKey = "";
+      this.bankStatus = {
+        ...this.bankStatus,
+        ready: false,
+        updateAvailable: false,
+        error: null,
+      };
+    }
   }
 
   getGatewayInfo() {
@@ -623,6 +658,9 @@ export class LocalFingerprintDetector {
         if (isSame && !forceDownload) {
           const now = new Date();
           await fsp.utimes(this.cachePath, now, now).catch(() => {});
+          if (this.bankMeta) {
+            this.bankMeta.checkedAtMs = now.getTime();
+          }
           this.bankStatus = {
             ...this.bankStatus,
             ready: true,
@@ -736,10 +774,16 @@ export class LocalFingerprintDetector {
     const cfg = this.getConfig?.();
     const autoCheck = cfg?.bank?.autoCheck !== false;
     const { localDir, urls } = this.getBankSources();
+    const sourceKey = this.getBankSourceKey();
+
+    if (this.lastBankSourceKey && this.lastBankSourceKey !== sourceKey) {
+      this.invalidateCaches({ clearDetector: true });
+    }
 
     if (localDir) {
       if (!this.detector) {
         this.detector = await this.loadDetector({ source: localDir });
+        this.lastBankSourceKey = sourceKey;
         this.bankStatus = {
           ...this.bankStatus,
           ready: true,
@@ -767,6 +811,7 @@ export class LocalFingerprintDetector {
           cache: this.cachePath,
           ttl: 365 * 86400,
         });
+        this.lastBankSourceKey = sourceKey;
         this.bankStatus = {
           ...this.bankStatus,
           ready: true,
@@ -785,6 +830,7 @@ export class LocalFingerprintDetector {
     }
 
     await this.checkBankUpdate({ apply: true, forceDownload: true });
+    this.lastBankSourceKey = sourceKey;
     if (!this.detector) {
       throw new Error("指纹参考库初始化失败，请检查网络连接后点击更新指纹库");
     }
@@ -853,11 +899,17 @@ export class LocalFingerprintDetector {
   }
 
   async getModelsAndAccounts({ force = false } = {}) {
-    if (!force && this.catalogCache.models.length > 0 && Date.now() - this.catalogCache.at < 30000) {
+    const { url, apiKey } = this.getGatewayInfo();
+    if (
+      !force &&
+      this.catalogCache.models.length > 0 &&
+      this.catalogCache.url === url &&
+      this.catalogCache.apiKey === apiKey &&
+      Date.now() - this.catalogCache.at < 30000
+    ) {
       return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
     }
 
-    const { url } = this.getGatewayInfo();
     const res = await this.fetch(`${url}/v1/models`, {
       method: "GET",
       headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
@@ -904,7 +956,7 @@ export class LocalFingerprintDetector {
       // optional
     }
 
-    this.catalogCache = { at: Date.now(), models, accounts };
+    this.catalogCache = { at: Date.now(), url, apiKey, models, accounts };
     return { models, accounts };
   }
 

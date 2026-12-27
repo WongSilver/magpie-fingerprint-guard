@@ -82,6 +82,7 @@ magpie plugin add ./magpie-fingerprint-guard
 ```sh
 bun test
 bun src/cli.js
+bun run update:sdk --check   # 检查上游 lmfpd-sdk 是否有新版（去掉 --check 一键同步）
 ```
 
 ## 致谢与开源协议

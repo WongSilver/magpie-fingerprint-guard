@@ -853,6 +853,76 @@ describe("LocalFingerprintDetector standalone engine", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("refreshes in-memory checkedAtMs when bank is up to date and invalidates caches when gateway or bankSource changes", async () => {
+    const dir = makeTmpDir();
+    const binPath = path.join(dir, "reference.bin");
+    const payload = Buffer.from("mock-payload-for-cache-test");
+    const crypto = await import("node:crypto");
+    const sha = crypto.createHash("sha256").update(payload).digest("hex");
+    const bundleObj = {
+      schema: "lmfpd-data-v1",
+      detector_schema: "shared-detector-v2",
+      built_at: "2026-12-22T07:32:45.044Z",
+      models: [{ id: "gpt-6.3-astra" }],
+      files: { "shared_detector.bin": { sha256: sha } },
+    };
+    const bundle = Buffer.from(JSON.stringify(bundleObj), "utf8");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(bundle.length, 0);
+    fs.writeFileSync(binPath, Buffer.concat([lenBuf, bundle, payload]));
+    // Set mtime to 48 hours ago
+    const oldTime = new Date(Date.now() - 48 * 3600 * 1000);
+    fs.utimesSync(binPath, oldTime, oldTime);
+
+    let gwUrl = "http://127.0.0.1:20801";
+    let probeCalls = 0;
+    let modelCalls = 0;
+    const det = new LocalFingerprintDetector({
+      getConfig: () => ({ connection: { gatewayUrl: gwUrl, gatewayApiKey: "", bankSource: "https://mock.bank/" }, bank: { autoCheck: true } }),
+      dataDir: dir,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/bundle.json")) {
+          probeCalls++;
+          return new Response(JSON.stringify(bundleObj), { status: 200 });
+        }
+        if (u.endsWith("/v1/models")) {
+          modelCalls++;
+          return new Response(JSON.stringify({ data: [{ id: "codex/gpt-6.3-astra" }] }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+    det.detector = { builtAt: bundleObj.built_at, analyze: () => ({ decision: "scored", results: [] }) };
+    det.lastBankSourceKey = det.getBankSourceKey();
+
+    try {
+      const r1 = await det.checkBankUpdate({ apply: true });
+      expect(r1.upToDate).toBe(true);
+      expect(probeCalls).toBe(1);
+      // checkedAtMs must be refreshed in memory so ensureDetector does NOT re-probe
+      expect(Date.now() - det.bankMeta.checkedAtMs).toBeLessThan(5000);
+      await det.ensureDetector();
+      expect(probeCalls).toBe(1);
+
+      // Catalog cache should reuse for same gatewayUrl, but bust when gatewayUrl changes
+      await det.getModelsAndAccounts();
+      await det.getModelsAndAccounts();
+      expect(modelCalls).toBe(1);
+      gwUrl = "http://127.0.0.1:20899";
+      await det.getModelsAndAccounts();
+      expect(modelCalls).toBe(2);
+
+      // invalidateCaches clears detector & catalog cleanly
+      det.invalidateCaches({ clearDetector: true });
+      expect(det.detector).toBeNull();
+      expect(det.catalogCache.models.length).toBe(0);
+    } finally {
+      await det.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Notifier signing & dispatch", () => {
@@ -942,9 +1012,13 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       notifications: { dingtalk: { enabled: true, webhook: "https://dt.example/real", secret: "SECreal" } },
     });
     const stateStore = new StateStore(dir);
+    let invalidated = 0;
     const fpClient = {
       checkHealth: async () => ({ ok: true, mode: "builtin", version: "0.4.0", sdkVersion: "0.4.0", bank: { ready: true, modelCount: 89, builtAt: "2026-12-22T07:32:45.044Z" } }),
       getModelsAndAccounts: async () => ({ models: [], accounts: [] }),
+      invalidateCaches: () => {
+        invalidated++;
+      },
       checkBankUpdate: async () => ({ ok: true, updated: true, modelCount: 90, builtAt: "2026-12-27T00:00:00.000Z", source: "https://lm.ikale.io/data/" }),
       getBankStatus: () => ({ ready: true, modelCount: 90, builtAt: "2026-12-27T00:00:00.000Z", sdkVersion: "0.4.0" }),
     };
@@ -999,6 +1073,15 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       const bankData = await bankRes.json();
       expect(bankData.updated).toBe(true);
       expect(bankData.modelCount).toBe(90);
+
+      // Updating gatewayUrl must invalidate detector caches
+      const gwPut = await fetch(`http://127.0.0.1:${srv.port}/api/config`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ connection: { gatewayUrl: "http://127.0.0.1:20899" } }),
+      });
+      expect(gwPut.status).toBe(200);
+      expect(invalidated).toBe(1);
     } finally {
       engine.stop();
       await srv.close();
