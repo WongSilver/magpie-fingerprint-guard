@@ -527,16 +527,34 @@ export class LocalFingerprintDetector {
     if (fs.existsSync(this.cachePath)) return false;
     const legacyPath = path.join(os.homedir(), ".config", "magpie", "fingerprint", "reference.bin");
     if (legacyPath === this.cachePath || !fs.existsSync(legacyPath)) return false;
+    const tmp = `${this.cachePath}.seed-${process.pid}.tmp`;
     try {
       const m = await readBankManifest(legacyPath);
       if (m.schema !== "lmfpd-data-v1" || m.detectorSchema !== "shared-detector-v2" || !m.version) return false;
       await fsp.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
-      const tmp = `${this.cachePath}.seed-${process.pid}.tmp`;
       await fsp.copyFile(legacyPath, tmp);
       await fsp.rename(tmp, this.cachePath);
       return true;
     } catch {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
       return false;
+    }
+  }
+
+  async cleanupStaleTempFiles(maxAgeMs = 10 * 60 * 1000) {
+    try {
+      const entries = await fsp.readdir(this.dataDir);
+      const cutoff = Date.now() - maxAgeMs;
+      for (const name of entries) {
+        if (!name.endsWith(".tmp") && !/^reference\.staging-[a-f0-9]+\.bin$/i.test(name)) continue;
+        const full = path.join(this.dataDir, name);
+        const st = await fsp.stat(full).catch(() => null);
+        if (st?.isFile() && st.mtimeMs < cutoff) {
+          await fsp.rm(full, { force: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -773,7 +791,8 @@ export class LocalFingerprintDetector {
 
   ensureBankFreshInBackground() {
     const autoCheck = this.getConfig?.()?.bank?.autoCheck !== false;
-    this.refreshLocalBankMeta()
+    this.cleanupStaleTempFiles()
+      .then(() => this.refreshLocalBankMeta())
       .then((meta) => {
         if (!meta) return this.checkBankUpdate({ apply: true, forceDownload: true });
         if (autoCheck && Date.now() - (meta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {

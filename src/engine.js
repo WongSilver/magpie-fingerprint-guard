@@ -609,7 +609,6 @@ export class GuardEngine extends EventEmitter {
 
   async executeCooldownCheck(item, fk, signal) {
     const cfg = this.configStore.get();
-    const nowIso = new Date().toISOString();
     const rec = this.stateStore.state.fusedAccounts[fk];
     if (!rec) return { status: "skipped" };
 
@@ -617,11 +616,12 @@ export class GuardEngine extends EventEmitter {
     try {
       evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
-      rec.lastCooldownCheckAt = nowIso;
+      rec.lastCooldownCheckAt = new Date().toISOString();
       this.stateStore.save();
       return { status: "error", error: err?.message || String(err) };
     }
 
+    const nowIso = new Date().toISOString();
     rec.lastCooldownCheckAt = nowIso;
     const key = stateKey(item.provider, item.account, item.model);
 
@@ -767,12 +767,15 @@ export class GuardEngine extends EventEmitter {
     let lowestQuota = null;
     for (const p of await this.magpieClient.getSubscriptionProviders().catch(() => [])) {
       for (const a of p.accounts || []) {
-        if (a.enabled) enabledTotal++;
-        else pausedTotal++;
-        for (const w of a.quotas || []) {
-          if (w.remaining !== null && (!lowestQuota || w.remaining < lowestQuota.remaining)) {
-            lowestQuota = { account: a.user, window: w.name, remaining: w.remaining };
+        if (a.enabled) {
+          enabledTotal++;
+          for (const w of a.quotas || []) {
+            if (w.remaining !== null && (!lowestQuota || w.remaining < lowestQuota.remaining)) {
+              lowestQuota = { account: a.user, window: w.name, remaining: w.remaining };
+            }
           }
+        } else {
+          pausedTotal++;
         }
       }
     }
@@ -1313,7 +1316,6 @@ export class GuardEngine extends EventEmitter {
   async executeCheck(item, { phase = "primary", trigger = "manual", firstCheck = null, allowFuse = true, signal } = {}) {
     const cfg = this.configStore.get();
     const key = stateKey(item.provider, item.account, item.model);
-    const nowIso = new Date().toISOString();
 
     let evaluation;
     try {
@@ -1322,6 +1324,7 @@ export class GuardEngine extends EventEmitter {
       evaluation = makeErrorEvaluation(item.model, err?.message || String(err));
     }
 
+    const nowIso = new Date().toISOString();
     const prevState = this.stateStore.state.accountStates[key] || {};
 
     if (evaluation.verdict === "ok") {

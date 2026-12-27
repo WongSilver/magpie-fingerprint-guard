@@ -439,7 +439,10 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
           id: "codex",
           name: "ChatGPT",
           agent: "codex",
-          accounts: [{ user: "a@example.com", enabled: true, quotas: [{ name: "7 days", used: 62, remaining: 38 }] }],
+          accounts: [
+            { user: "a@example.com", enabled: true, quotas: [{ name: "7 days", used: 62, remaining: 38 }] },
+            { user: "paused@example.com", enabled: false, quotas: [{ name: "7 days", used: 90, remaining: 10 }] },
+          ],
         }],
       },
       notifyFn: async (_cfg, ev) => {
@@ -761,6 +764,16 @@ describe("LocalFingerprintDetector standalone engine", () => {
 
       det.invalidateCaches({ clearDetector: true });
       expect(det.detector).toBeNull();
+
+      const oldTmp = path.join(dir, "reference.bin.seed-999.tmp");
+      const freshTmp = path.join(dir, "state.json.1.tmp");
+      fs.writeFileSync(oldTmp, "stale");
+      fs.writeFileSync(freshTmp, "fresh");
+      fs.utimesSync(oldTmp, oldTime, oldTime);
+      await det.cleanupStaleTempFiles();
+      expect(fs.existsSync(oldTmp)).toBe(false);
+      expect(fs.existsSync(freshTmp)).toBe(true);
+      expect(fs.existsSync(binPath)).toBe(true);
     } finally {
       await det.close();
       fs.rmSync(dir, { recursive: true, force: true });
