@@ -911,4 +911,73 @@ describe("Schedule window, HTTP server, and persistence", () => {
 
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test("stability: persists auth token across restarts, backs up corrupt state, and coalesces/retries MagpieClient", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. Corrupt state.json is backed up cleanly instead of crashing startup
+      fs.writeFileSync(path.join(dir, "state.json"), "{ broken-json", "utf8");
+      const ss = new StateStore(dir);
+      expect(Array.isArray(ss.state.events)).toBe(true);
+      expect(fs.readdirSync(dir).some((f) => f.startsWith("state.json.corrupt-"))).toBe(true);
+
+      // 2. Persistent .auth-token survives server restart so open UI tabs don't 401
+      const cs = new ConfigStore(dir);
+      const fpClient = { checkHealth: async () => ({ ok: true }), getModelsAndAccounts: async () => ({ models: [] }) };
+      const mcStub = { checkHealth: async () => ({ ok: true }), getSubscriptionProviders: async () => [] };
+      const eng = new GuardEngine({ configStore: cs, stateStore: ss, fpClient, magpieClient: mcStub });
+      const srv1 = await startGuardServer({ port: 0, configStore: cs, stateStore: ss, fpClient, magpieClient: mcStub, engine: eng });
+      const health1 = await (await fetch(`http://127.0.0.1:${srv1.port}/_guard/health`)).json();
+      expect(health1.pid).toBe(process.pid);
+      const token1 = srv1.token;
+      await srv1.close();
+
+      const srv2 = await startGuardServer({ port: 0, configStore: cs, stateStore: ss, fpClient, magpieClient: mcStub, engine: eng });
+      expect(srv2.token).toBe(token1);
+      await srv2.close();
+      eng.stop();
+
+      // 3. MagpieClient single-flight authenticate, transient GET retry, and stale quota fallback
+      let authCalls = 0;
+      let providerAttempts = 0;
+      const mockFetch = async (url) => {
+        if (String(url).includes("/?k=")) {
+          authCalls++;
+          await new Promise((r) => setTimeout(r, 20));
+          return new Response("", { status: 303, headers: { "set-cookie": "sid=abc; Path=/" } });
+        }
+        if (String(url).includes("/api/providers")) {
+          providerAttempts++;
+          if (providerAttempts === 1) throw new Error("transient ECONNRESET");
+          return new Response(JSON.stringify({ providers: [] }), { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      };
+      const mc = new MagpieClient({
+        getConfig: () => ({ connection: { magpieWebUrl: "http://127.0.0.1:20800", magpieWebKey: "secret" } }),
+        fetchImpl: mockFetch,
+        quotaCacheTtlMs: 1,
+      });
+      await Promise.all([mc.authenticate(), mc.authenticate(), mc.authenticate()]);
+      expect(authCalls).toBe(1);
+      const res = await mc.api("GET", "/api/providers");
+      expect(res.providers).toEqual([]);
+      expect(providerAttempts).toBe(2);
+
+      // Stale quota cache retained when refresh fails
+      let failQuota = false;
+      mc.api = async () => {
+        if (failQuota) throw new Error("timeout");
+        return [{ provider: "codex", user: "u@example.com", windows: [{ name: "7 days", used: 30 }] }];
+      };
+      const q1 = await mc.getQuotasMap({ force: true });
+      expect(q1.get("codex::u@example.com")?.[0]?.remaining).toBe(70);
+      failQuota = true;
+      await new Promise((r) => setTimeout(r, 5));
+      const q2 = await mc.getQuotasMap({ force: true });
+      expect(q2.get("codex::u@example.com")?.[0]?.remaining).toBe(70);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

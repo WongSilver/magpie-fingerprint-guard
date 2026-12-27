@@ -52,6 +52,7 @@ export class MagpieClient {
     this.fetch = fetchImpl;
     this.cookie = "";
     this.resolvedUrl = "";
+    this.authPromise = null;
     this.quotaCacheTtlMs = quotaCacheTtlMs;
     this.quotaCache = null;
   }
@@ -113,42 +114,55 @@ export class MagpieClient {
     if (!force && this.cookie && this.resolvedUrl) {
       return { url: this.resolvedUrl, cookie: this.cookie };
     }
-
-    const key = this.getWebKey();
-    let lastError = null;
-
-    for (const baseUrl of this.getCandidateUrls()) {
-      try {
-        const authUrl = key ? `${baseUrl}/?k=${encodeURIComponent(key)}` : `${baseUrl}/api/providers`;
-        const res = await this.fetch(authUrl, {
-          method: "GET",
-          redirect: "manual",
-          signal: AbortSignal.timeout(4000),
-        });
-
-        const cookie = this.extractCookie(res);
-        if (cookie) {
-          this.resolvedUrl = baseUrl;
-          this.cookie = cookie;
-          return { url: baseUrl, cookie };
-        }
-        if (res.status === 200 && !key) {
-          this.resolvedUrl = baseUrl;
-          this.cookie = "";
-          return { url: baseUrl, cookie: "" };
-        }
-        lastError = new Error(`${baseUrl} 认证失败 (HTTP ${res.status})`);
-      } catch (err) {
-        lastError = err;
-      }
+    if (!force && this.authPromise) {
+      return this.authPromise;
     }
 
-    throw new Error(
-      `无法连接本机 Magpie Web 管理接口${lastError ? `：${lastError.message}` : ""}。请在「高级连接设置」检查 Magpie Web 地址与密钥。`,
-    );
+    const task = (async () => {
+      const key = this.getWebKey();
+      let lastError = null;
+
+      for (const baseUrl of this.getCandidateUrls()) {
+        try {
+          const authUrl = key ? `${baseUrl}/?k=${encodeURIComponent(key)}` : `${baseUrl}/api/providers`;
+          const res = await this.fetch(authUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(4000),
+          });
+
+          const cookie = this.extractCookie(res);
+          await res.body?.cancel?.().catch(() => {});
+          if (cookie) {
+            this.resolvedUrl = baseUrl;
+            this.cookie = cookie;
+            return { url: baseUrl, cookie };
+          }
+          if (res.status === 200 && !key) {
+            this.resolvedUrl = baseUrl;
+            this.cookie = "";
+            return { url: baseUrl, cookie: "" };
+          }
+          lastError = new Error(`${baseUrl} 认证失败 (HTTP ${res.status})`);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      throw new Error(
+        `无法连接本机 Magpie Web 管理接口${lastError ? `：${lastError.message}` : ""}。请在「高级连接设置」检查 Magpie Web 地址与密钥。`,
+      );
+    })();
+
+    this.authPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.authPromise === task) this.authPromise = null;
+    }
   }
 
-  async api(method, pathname, { body, retryAuth = true, timeoutMs = 10000 } = {}) {
+  async api(method, pathname, { body, retryAuth = true, retryTransient = method === "GET", timeoutMs = 10000 } = {}) {
     const { url, cookie } = await this.authenticate(false);
     const headers = { Accept: "application/json" };
     if (cookie) headers.Cookie = cookie;
@@ -158,16 +172,34 @@ export class MagpieClient {
       payload = JSON.stringify(body);
     }
 
-    const res = await this.fetch(`${url}${pathname}`, {
-      method,
-      headers,
-      body: payload,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let res;
+    try {
+      res = await this.fetch(`${url}${pathname}`, {
+        method,
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (retryTransient) {
+        this.cookie = "";
+        this.resolvedUrl = "";
+        await new Promise((r) => setTimeout(r, 250));
+        return this.api(method, pathname, { body, retryAuth, retryTransient: false, timeoutMs });
+      }
+      throw err;
+    }
 
     if (res.status === 401 && retryAuth) {
+      await res.body?.cancel?.().catch(() => {});
       this.cookie = "";
-      return this.api(method, pathname, { body, retryAuth: false, timeoutMs });
+      return this.api(method, pathname, { body, retryAuth: false, retryTransient, timeoutMs });
+    }
+
+    if ((res.status === 502 || res.status === 503) && retryTransient) {
+      await res.body?.cancel?.().catch(() => {});
+      await new Promise((r) => setTimeout(r, 250));
+      return this.api(method, pathname, { body, retryAuth, retryTransient: false, timeoutMs });
     }
 
     const text = await res.text();
@@ -240,7 +272,10 @@ export class MagpieClient {
         return map;
       }
     } catch {
-      // fallback to local quotas.json
+      if (this.quotaCache?.map?.size > 0) {
+        return this.quotaCache.map;
+      }
+      // fallback to local quotas.json on cold start
     }
 
     try {
@@ -252,15 +287,14 @@ export class MagpieClient {
     } catch {
       // ignore
     }
+    if (map.size === 0 && this.quotaCache?.map?.size > 0) {
+      return this.quotaCache.map;
+    }
     this.quotaCache = { at: Date.now(), map };
     return map;
   }
 
-  async getSubscriptionProviders() {
-    const [data, quotasMap] = await Promise.all([
-      this.api("GET", "/api/providers", { timeoutMs: 10000 }),
-      this.getQuotasMap().catch(() => new Map()),
-    ]);
+  parseSubscriptionProviders(data, quotasMap) {
     const list = [];
     for (const p of data?.providers || []) {
       const logins = p?.account?.logins;
@@ -297,6 +331,42 @@ export class MagpieClient {
       });
     }
     return list;
+  }
+
+  async getSubscriptionProviders() {
+    const [data, quotasMap] = await Promise.all([
+      this.api("GET", "/api/providers", { timeoutMs: 10000 }),
+      this.getQuotasMap().catch(() => new Map()),
+    ]);
+    return this.parseSubscriptionProviders(data, quotasMap);
+  }
+
+  async getHealthAndProviders() {
+    try {
+      const [data, quotasMap] = await Promise.all([
+        this.api("GET", "/api/providers", { timeoutMs: 8000 }),
+        this.getQuotasMap().catch(() => new Map()),
+      ]);
+      return {
+        health: {
+          ok: true,
+          url: this.resolvedUrl,
+          providerCount: Array.isArray(data?.providers) ? data.providers.length : 0,
+          hasKey: Boolean(this.getWebKey()),
+        },
+        subscriptionProviders: this.parseSubscriptionProviders(data, quotasMap),
+      };
+    } catch (err) {
+      return {
+        health: {
+          ok: false,
+          url: this.resolvedUrl || this.getCandidateUrls()[0] || "",
+          error: err?.message || String(err),
+          hasKey: Boolean(this.getWebKey()),
+        },
+        subscriptionProviders: [],
+      };
+    }
   }
 
   async disableAccount({ agent, user, hours = 0 }) {

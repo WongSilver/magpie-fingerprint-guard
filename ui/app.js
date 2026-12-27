@@ -12,6 +12,12 @@
 
   let toastTimer = null;
   let sse = null;
+  let sseConnected = false;
+  let sseHadOpen = false;
+  let sseRetryAttempt = 0;
+  let sseRetryTimer = null;
+  let fallbackPollTimer = null;
+  let lastBootstrapAt = 0;
   const dirty = { policy: false, notify: false };
   let channelsInitialized = false;
   let eventFilter = "all";
@@ -88,41 +94,142 @@
     return `${(Number(prob) * 100).toFixed(1)}%`;
   }
 
-  async function api(pathname, { method = "GET", body } = {}) {
-    const headers = {
-      Authorization: `Bearer ${TOKEN}`,
-      Accept: "application/json",
-    };
-    const opts = { method, headers };
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
+  function shouldAutoReloadOn401() {
+    try {
+      const key = "fg_401_reloads";
+      const now = Date.now();
+      const prev = JSON.parse(sessionStorage.getItem(key) || "[]").filter((t) => now - t < 15000);
+      if (prev.length >= 2) return false;
+      prev.push(now);
+      sessionStorage.setItem(key, JSON.stringify(prev));
+      return true;
+    } catch {
+      return false;
     }
-    const res = await fetch(`./api/${pathname}`, opts);
-    if (res.status === 401) {
-      const u = new URL(location.href);
-      if (u.searchParams.get("_reloaded") !== "1") {
-        u.searchParams.set("_reloaded", "1");
-        location.replace(u.toString());
+  }
+
+  async function api(pathname, { method = "GET", body, timeoutMs = 20000, retries } = {}) {
+    const maxRetries = retries ?? (method === "GET" ? 1 : 0);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const headers = {
+        Authorization: `Bearer ${TOKEN}`,
+        Accept: "application/json",
+      };
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      const opts = { method, headers, signal: ctrl?.signal };
+      if (body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
       }
-      throw new Error("认证已失效，请刷新页面");
+
+      let res;
+      try {
+        res = await fetch(`./api/${pathname}`, opts);
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        throw new Error(err?.name === "AbortError" ? "请求超时，请检查与服务的连接" : "无法连接指纹哨兵服务，请稍候自动重连");
+      }
+      if (timer) clearTimeout(timer);
+
+      if (res.status === 401) {
+        if (shouldAutoReloadOn401()) {
+          location.reload();
+        }
+        throw new Error("认证已更新，正在重新加载页面");
+      }
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+      }
+      return data;
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+  }
+
+  function updateConnBanner(disconnected) {
+    const el = $("#conn-banner");
+    if (!el) return;
+    if (!disconnected) {
+      el.classList.add("hidden");
+      return;
     }
-    return data;
+    el.innerHTML =
+      `<span>⚠️ 与指纹哨兵服务的实时连接已中断，正在后台自动重连（期间自动切换为定时刷新）…</span>` +
+      `<button class="btn small" type="button" data-reconnect-sse="1">立即重连</button>`;
+    el.classList.remove("hidden");
+  }
+
+  function stopFallbackPoll() {
+    if (fallbackPollTimer) {
+      clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
+    }
+  }
+
+  function startFallbackPoll() {
+    if (fallbackPollTimer) return;
+    fallbackPollTimer = setInterval(() => {
+      if (document.hidden) return;
+      api("status", { timeoutMs: 6000, retries: 0 })
+        .then((res) => {
+          if (res?.runtime) {
+            const prevRunning = Boolean(state.runtime?.running);
+            state.runtime = res.runtime;
+            renderRuntimeViews();
+            if (prevRunning && !res.runtime.running) {
+              loadBootstrap(true).catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
+    }, 8000);
+  }
+
+  function scheduleSSEReconnect() {
+    if (sseRetryTimer) return;
+    const delays = [1000, 2000, 4000, 8000, 15000];
+    const delay = delays[Math.min(sseRetryAttempt, delays.length - 1)];
+    sseRetryAttempt++;
+    sseRetryTimer = setTimeout(() => {
+      sseRetryTimer = null;
+      if (!document.hidden) connectSSE();
+    }, delay);
   }
 
   function connectSSE() {
+    if (sseRetryTimer) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
     if (sse) {
       try {
         sse.close();
       } catch {}
+      sse = null;
     }
     try {
-      sse = new EventSource(`./api/events?token=${encodeURIComponent(TOKEN)}`);
-      sse.onmessage = (ev) => {
+      const es = new EventSource(`./api/events?token=${encodeURIComponent(TOKEN)}`);
+      sse = es;
+      es.onopen = () => {
+        const reconnected = sseHadOpen && !sseConnected;
+        sseConnected = true;
+        sseHadOpen = true;
+        sseRetryAttempt = 0;
+        updateConnBanner(false);
+        stopFallbackPoll();
+        if (reconnected) {
+          loadBootstrap(true).catch(() => {});
+        }
+      };
+      es.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.runtime) {
@@ -138,14 +245,25 @@
           // ignore
         }
       };
+      es.onerror = () => {
+        try {
+          es.close();
+        } catch {}
+        if (sse === es) sse = null;
+        sseConnected = false;
+        if (sseHadOpen || sseRetryAttempt >= 1) updateConnBanner(true);
+        startFallbackPoll();
+        scheduleSSEReconnect();
+      };
     } catch {
-      // fallback to manual refresh
+      startFallbackPoll();
     }
   }
 
   async function loadBootstrap(silent = false) {
     try {
-      const data = await api("bootstrap");
+      const data = await api("bootstrap", { timeoutMs: 18000 });
+      lastBootstrapAt = Date.now();
       state = {
         version: data.version || state.version,
         config: data.config,
@@ -260,8 +378,12 @@
       cooldown_recheck: "熔断冷却复测中",
       recheck: "二次确认复测中",
     };
+    const sp = run.sampleProgress;
+    const sampleText = sp
+      ? ` · 样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试中）" : sp.completedSamples > 0 ? `（已完成 ${sp.completedSamples}/${sp.totalSamples}）` : ""}`
+      : "";
     const cur = run.current
-      ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>`
+      ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}`
       : "准备中…";
     banner.innerHTML = `⏳ <strong>${labelMap[run.type] || "检测中"}</strong>（${run.progress}/${run.total}）— ${cur}`;
     banner.classList.remove("hidden");
@@ -786,7 +908,11 @@
     if (clearBtn) clearBtn.classList.toggle("hidden", !probe || isProbing);
 
     if (isProbing && !probe) {
-      box.innerHTML = `<div class="empty">正在对 <span class="mono">${esc(running.current?.model || "")}</span> 执行 3 轮数字指纹采样，请稍候…</div>`;
+      const sp = running?.sampleProgress;
+      const stepHint = sp
+        ? `当前正在采集样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? `，已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`
+        : "正在初始化 3 轮数字指纹采样";
+      box.innerHTML = `<div class="empty">正在对 <span class="mono">${esc(running.current?.model || "")}</span> 执行只读指纹探测：${esc(stepHint)}…</div>`;
       return;
     }
 
@@ -1273,6 +1399,14 @@
 
     $("#btn-check-bank")?.addEventListener("click", () => triggerBankCheck($("#btn-check-bank")));
 
+    $("#conn-banner")?.addEventListener("click", (e) => {
+      if (e.target.dataset?.reconnectSse) {
+        sseRetryAttempt = 0;
+        connectSSE();
+        loadBootstrap(true).catch(() => {});
+      }
+    });
+
     $("#missing-fp-banner").addEventListener("click", (e) => {
       if (e.target.dataset?.retryBank) {
         triggerBankCheck(e.target);
@@ -1328,14 +1462,22 @@
   }
 
   bindEvents();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (!sseConnected) {
+      sseRetryAttempt = 0;
+      connectSSE();
+    }
+    if (Date.now() - lastBootstrapAt > 30000) {
+      loadBootstrap(true).catch(() => {});
+    }
+  });
   setInterval(() => {
     if (state.config && state.runtime) {
       renderKpis();
       renderRecheckQueue();
     }
   }, 15000);
-  window.guardBridge?.ready?.finally(() => {
-    loadBootstrap(false);
-    connectSSE();
-  });
+  loadBootstrap(false);
+  connectSSE();
 })();

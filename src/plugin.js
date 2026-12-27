@@ -100,24 +100,35 @@ export async function startGuardService(options = {}) {
     return booting;
   };
 
+  let recoveryTimer = null;
+  const scheduleRecovery = () => {
+    if (closed) return;
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+    const delayMs = srv ? 10000 : 1000;
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null;
+      triggerEnsure()
+        .then(() => {
+          lastErrMsg = "";
+        })
+        .catch((err) => {
+          const msg = err?.message || String(err);
+          if (msg !== lastErrMsg) {
+            console.warn(`[fingerprint-guard] Service recovery: ${msg}`);
+            lastErrMsg = msg;
+          }
+        })
+        .finally(() => {
+          scheduleRecovery();
+        });
+    }, delayMs);
+    if (typeof recoveryTimer.unref === "function") recoveryTimer.unref();
+  };
+
   await triggerEnsure();
+  scheduleRecovery();
 
-  const recoveryTimer = setInterval(() => {
-    triggerEnsure()
-      .then(() => {
-        lastErrMsg = "";
-      })
-      .catch((err) => {
-        const msg = err?.message || String(err);
-        if (msg !== lastErrMsg) {
-          console.warn(`[fingerprint-guard] Service recovery: ${msg}`);
-          lastErrMsg = msg;
-        }
-      });
-  }, 5000);
-  if (typeof recoveryTimer.unref === "function") recoveryTimer.unref();
-
-  return {
+  const handle = {
     get port() {
       return srv?.port ?? port;
     },
@@ -127,7 +138,12 @@ export async function startGuardService(options = {}) {
     async close() {
       if (closed) return;
       closed = true;
-      clearInterval(recoveryTimer);
+      if (recoveryTimer) {
+        clearTimeout(recoveryTimer);
+        recoveryTimer = null;
+      }
+      process.off("SIGTERM", onSignal);
+      process.off("SIGINT", onSignal);
       await booting;
       engine?.stop();
       await detector?.close();
@@ -137,6 +153,14 @@ export async function startGuardService(options = {}) {
       srv = null;
     },
   };
+
+  const onSignal = () => {
+    handle.close().catch(() => {});
+  };
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+
+  return handle;
 }
 
 let singletonPromise;

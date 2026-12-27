@@ -244,6 +244,18 @@ class ScopedGatewayProxy {
       });
     });
 
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 70000;
+    server.on("close", () => {
+      if (this.server === server) {
+        this.server = null;
+        this.port = 0;
+      }
+    });
+    server.on("error", (err) => {
+      console.warn(`[fingerprint-guard] Scoped proxy error: ${err?.message || err}`);
+    });
+
     await new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -366,13 +378,33 @@ class ScopedGatewayProxy {
 
       if (upstreamRes.body) {
         const reader = upstreamRes.body.getReader();
+        const streamIdleMs = 45000;
+        let idleTimer = null;
+        const armIdle = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            upstreamAbort.abort(new Error("上游流式响应空闲超时 (45s)"));
+          }, streamIdleMs);
+          if (typeof idleTimer.unref === "function") idleTimer.unref();
+        };
+        let endedNormally = false;
         try {
+          armIdle();
           while (true) {
             const { done, value } = await reader.read();
-            if (done) break;
-            if (!res.destroyed) res.write(value);
+            if (done) {
+              endedNormally = true;
+              break;
+            }
+            armIdle();
+            if (res.destroyed || res.writableEnded) break;
+            res.write(value);
           }
         } finally {
+          if (idleTimer) clearTimeout(idleTimer);
+          if (!endedNormally) {
+            await reader.cancel().catch(() => {});
+          }
           reader.releaseLock();
         }
       }
@@ -867,7 +899,7 @@ export class LocalFingerprintDetector {
       deadlineSeconds = 300,
       retryOnError = 1,
     },
-    { signal, sampleRetryDelayMs = 5000 } = {},
+    { signal, sampleRetryDelayMs = 5000, onProgress } = {},
   ) {
     const detector = await this.ensureDetector();
     const proxyPort = await this.proxy.ensureStarted();
@@ -907,6 +939,22 @@ export class LocalFingerprintDetector {
     if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
 
     const combinedSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
+    let completedSamples = 0;
+
+    const emitProgress = (sampleIndex, attempt, state) => {
+      try {
+        onProgress?.({
+          sampleIndex,
+          totalSamples: challenges.length,
+          completedSamples,
+          attempt,
+          maxAttempts: perSampleMaxRetries + 1,
+          state,
+        });
+      } catch {
+        // ignore progress callback errors
+      }
+    };
 
     const runOneSample = async (idx) => {
       const ch = challenges[idx];
@@ -923,6 +971,7 @@ export class LocalFingerprintDetector {
           return;
         }
         if (attempt > 0) {
+          emitProgress(idx + 1, attempt + 1, "retrying");
           try {
             await sleepAbortable(sampleRetryDelayMs, combinedSignal);
           } catch {
@@ -931,9 +980,10 @@ export class LocalFingerprintDetector {
           }
         }
 
+        emitProgress(idx + 1, attempt + 1, "sampling");
         const session = `fp-guard-${crypto.randomUUID()}`;
         const routeEntry = this.proxy.registerRoute({ model, account, session, api: resolvedApi, signal: combinedSignal });
-        const remainSec = Math.max(10, Math.min(180, Math.floor((deadlineMs - Date.now()) / 1000)));
+        const remainSec = Math.max(10, Math.min(120, Math.floor((deadlineMs - Date.now()) / 1000)));
         try {
           const sample = await this.requestSample(
             {
@@ -975,6 +1025,8 @@ export class LocalFingerprintDetector {
 
       samples[idx] = lastSample || samples[idx];
       provenanceList[idx] = lastProv;
+      completedSamples++;
+      emitProgress(idx + 1, perSampleMaxRetries + 1, samples[idx].state || "done");
     };
 
     try {

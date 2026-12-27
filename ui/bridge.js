@@ -16,13 +16,26 @@
     }
   }
 
-  function callParent(method, params) {
+  function callParent(method, params, timeoutMs = 400) {
     const id = ++seq;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) reject(new Error("parent bridge timeout"));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       try {
         window.parent.postMessage({ magpie: 1, id, method, params }, "*");
       } catch (err) {
+        clearTimeout(timer);
         pending.delete(id);
         reject(err);
       }

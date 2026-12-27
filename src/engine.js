@@ -541,6 +541,13 @@ export class GuardEngine extends EventEmitter {
     const outerRetries = this.fpClient?.handlesSampleRetries ? 0 : configuredRetries;
     let lastEval = null;
 
+    const onProgress = (progress) => {
+      if (this.runningTask) {
+        this.runningTask.sampleProgress = progress;
+        this.emitUpdate("sample_progress");
+      }
+    };
+
     for (let attempt = 0; attempt <= outerRetries; attempt++) {
       if (signal?.aborted) throw new Error("Aborted");
       if (attempt > 0 && retryDelayMs > 0) await sleepAbortable(retryDelayMs, signal);
@@ -558,7 +565,7 @@ export class GuardEngine extends EventEmitter {
             deadlineSeconds: cfg.detection.deadlineSeconds,
             retryOnError: configuredRetries,
           },
-          { signal },
+          { signal, onProgress },
         );
         const evaluation = evaluateFingerprintJob(job, item.model, {
           confidenceThreshold: cfg.detection.confidenceThreshold,
@@ -1001,6 +1008,13 @@ export class GuardEngine extends EventEmitter {
       };
       this.emitUpdate("probe_start");
 
+      const onProgress = (progress) => {
+        if (this.runningTask) {
+          this.runningTask.sampleProgress = progress;
+          this.emitUpdate("sample_progress");
+        }
+      };
+
       try {
         const job = await this.fpClient.runSingleDetection(
           {
@@ -1014,7 +1028,7 @@ export class GuardEngine extends EventEmitter {
             deadlineSeconds: cfg.detection.deadlineSeconds,
             retryOnError: cfg.detection.retryOnError ?? 1,
           },
-          { signal: abortController.signal },
+          { signal: abortController.signal, onProgress },
         );
 
         const evaluation = evaluateFingerprintJob(job, model, {
@@ -1114,6 +1128,13 @@ export class GuardEngine extends EventEmitter {
         };
         this.emitUpdate("recheck_start");
         try {
+          let accountEnabled = true;
+          if (entry.account && typeof this.magpieClient?.getSubscriptionProviders === "function") {
+            const subs = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+            const pInfo = subs.find((p) => p.id === entry.provider);
+            const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(entry.account));
+            if (accInfo) accountEnabled = Boolean(accInfo.enabled);
+          }
           await this.executeCheck(
             {
               rule: entry.rule || { provider: entry.provider, model: entry.model, allowedPredictions: [] },
@@ -1121,7 +1142,7 @@ export class GuardEngine extends EventEmitter {
               providerName: entry.providerName || entry.provider,
               agent: entry.agent || entry.provider,
               account: entry.account,
-              accountEnabled: true,
+              accountEnabled,
               model: entry.model,
             },
             {
@@ -1599,6 +1620,7 @@ export class GuardEngine extends EventEmitter {
             total: this.runningTask.total,
             progress: this.runningTask.progress,
             current: this.runningTask.current,
+            sampleProgress: this.runningTask.sampleProgress || null,
           }
         : null,
       nextPatrolAt: this.nextPatrolAt,

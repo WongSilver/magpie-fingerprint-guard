@@ -119,6 +119,37 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(JSON.stringify(data));
 }
 
+function loadOrCreateAuthToken(dataDir) {
+  const tokenPath = dataDir ? path.join(dataDir, ".auth-token") : "";
+  if (tokenPath) {
+    try {
+      if (fs.existsSync(tokenPath)) {
+        const existing = fs.readFileSync(tokenPath, "utf8").trim();
+        if (/^[a-f0-9]{64}$/i.test(existing)) return existing;
+      }
+    } catch {
+      // fall through to regenerate
+    }
+  }
+  const fresh = crypto.randomBytes(32).toString("hex");
+  if (tokenPath) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const tmp = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
+      fs.renameSync(tmp, tokenPath);
+      try {
+        fs.chmodSync(tokenPath, 0o600);
+      } catch {
+        // chmod no-op on Windows
+      }
+    } catch {
+      // non-fatal; use in-memory token
+    }
+  }
+  return fresh;
+}
+
 export async function startGuardServer({
   port = DEFAULT_PORT,
   configStore,
@@ -128,7 +159,7 @@ export async function startGuardServer({
   engine,
 }) {
   const version = getPkgVersion();
-  const token = crypto.randomBytes(32).toString("hex");
+  const token = loadOrCreateAuthToken(configStore?.dataDir || stateStore?.dataDir || "");
   const sseClients = new Set();
   const knownUiOrigins = new Set();
 
@@ -167,7 +198,7 @@ export async function startGuardServer({
       }
 
       if (pathname === "/_guard/health" && req.method === "GET") {
-        sendJson(res, 200, { ok: true, app: "magpie-fingerprint-guard", protocol: 1, version, port }, corsHeaders);
+        sendJson(res, 200, { ok: true, app: "magpie-fingerprint-guard", protocol: 1, version, port, pid: process.pid }, corsHeaders);
         return;
       }
 
@@ -244,25 +275,35 @@ export async function startGuardServer({
           sseClients.add(res);
           const ping = setInterval(() => {
             try {
+              if (res.destroyed || res.writableEnded) {
+                cleanup();
+                return;
+              }
               res.write(": ping\n\n");
             } catch {
-              clearInterval(ping);
-              sseClients.delete(res);
+              cleanup();
             }
-          }, 25000);
-          if (typeof ping.unref === "function") ping.unref();
-          req.on("close", () => {
+          }, 15000);
+          const cleanup = () => {
             clearInterval(ping);
             sseClients.delete(res);
-          });
+          };
+          if (typeof ping.unref === "function") ping.unref();
+          req.on("close", cleanup);
+          res.on("close", cleanup);
+          res.on("error", cleanup);
           return;
         }
 
         if (pathname === "/api/bootstrap" && req.method === "GET") {
-          const [detectorHealth, magpieHealth, subProviders, catalog] = await Promise.all([
+          const [magpieBundle, detectorHealth, catalog] = await Promise.all([
+            typeof magpieClient.getHealthAndProviders === "function"
+              ? magpieClient.getHealthAndProviders()
+              : Promise.all([
+                  magpieClient.checkHealth(),
+                  magpieClient.getSubscriptionProviders().catch(() => []),
+                ]).then(([health, subscriptionProviders]) => ({ health, subscriptionProviders })),
             fpClient.checkHealth(),
-            magpieClient.checkHealth(),
-            magpieClient.getSubscriptionProviders().catch(() => []),
             fpClient.getModelsAndAccounts().catch(() => ({ models: [] })),
           ]);
           sendJson(
@@ -272,9 +313,9 @@ export async function startGuardServer({
               version,
               config: sanitizeConfigForUI(configStore.get()),
               runtime: engine.getRuntimeSnapshot(),
-              health: { detector: detectorHealth, magpie: magpieHealth },
+              health: { detector: detectorHealth, magpie: magpieBundle.health },
               catalog: {
-                subscriptionProviders: subProviders,
+                subscriptionProviders: magpieBundle.subscriptionProviders,
                 models: Array.isArray(catalog?.models) ? catalog.models : [],
               },
             },
@@ -503,6 +544,10 @@ export async function startGuardServer({
       sendJson(res, Number(err?.status) || 500, { error: err?.message || String(err) });
     }
   });
+
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 70000;
+  server.requestTimeout = 300000;
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

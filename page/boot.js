@@ -44,6 +44,47 @@
   let text = messages['zh-Hans'];
   const status = document.getElementById('status');
 
+  function withTimeout(promise, ms, fallbackValue = null) {
+    if (!promise || typeof promise.then !== 'function') return Promise.resolve(fallbackValue);
+    let timer;
+    return Promise.race([
+      promise.catch(() => fallbackValue),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallbackValue), ms);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  async function waitForRemoteHealth(targetUrl) {
+    const healthUrl = new URL('_guard/health', targetUrl).href;
+    const delays = [300, 600, 1000, 1500, 2000, 2500, 3000];
+    for (let i = 0; i <= delays.length; i++) {
+      try {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const t = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+        const res = await fetch(healthUrl, {
+          cache: 'no-store',
+          signal: ctrl?.signal,
+        }).finally(() => {
+          if (t) clearTimeout(t);
+        });
+        if (res.ok) return true;
+        if (res.status < 500) return true;
+      } catch (err) {
+        // If blocked by opaque origin / CSP / network policy on first try, navigate directly instead of hanging
+        if (i === 0 && err && err.name !== 'AbortError') {
+          await new Promise((r) => setTimeout(r, 250));
+          return true;
+        }
+      }
+      if (i < delays.length) {
+        status.textContent = `${text.connecting} (${i + 1}/${delays.length})`;
+        await new Promise((r) => setTimeout(r, delays[i]));
+      }
+    }
+    return false;
+  }
+
   function followLanguage(theme) {
     const language = String(theme?.lang || 'zh-CN').toLowerCase().replaceAll('_', '-');
     const parts = language.split('-');
@@ -61,11 +102,14 @@
   }
 
   return (async () => {
-    const theme = await window.magpie?.ready;
+    const [theme, config] = await Promise.all([
+      withTimeout(window.magpie?.ready, 1000, null),
+      withTimeout(window.magpie?.options?.get?.(), 1000, {}),
+    ]);
     followLanguage(theme);
     window.magpie?.onTheme?.(followLanguage);
 
-    const config = (await window.magpie?.options?.get?.()) || {};
+    const safeConfig = config || {};
     const link = document.getElementById('static-service-link');
     document.getElementById('static-fallback').hidden = true;
 
@@ -83,7 +127,7 @@
         status.textContent = text.remote;
         return;
       }
-      const port = Number(config.port ?? (link ? link.port : 3489));
+      const port = Number(safeConfig.port ?? (link ? link.port : 3489));
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error(text.invalidPort);
       }
@@ -120,17 +164,18 @@
         };
         document.getElementById('fallback').hidden = false;
       };
-      const retryDelays = [1000, 2000, 4000];
+      const retryDelays = [800, 1500, 3000];
       const connect = (attempt) => {
         location.replace(url.href);
         if (attempt < retryDelays.length) {
           setTimeout(() => connect(attempt + 1), retryDelays[attempt]);
         } else {
-          setTimeout(showFallback, 4000);
+          setTimeout(showFallback, 3500);
         }
       };
       connect(0);
     } else {
+      await waitForRemoteHealth(url);
       location.replace(url.href);
     }
   })().catch((err) => {
