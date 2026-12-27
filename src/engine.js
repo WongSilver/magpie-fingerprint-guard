@@ -210,8 +210,6 @@ export class GuardEngine extends EventEmitter {
     this.lastProbeResult = null;
     this.lastCompletion = null;
     this.cooldownScanInFlight = false;
-    this.speedScanInFlight = false;
-    this.digestInFlight = false;
     this.pendingRechecks = new Map();
     this.runningTask = null;
     this.queue = Promise.resolve();
@@ -226,16 +224,6 @@ export class GuardEngine extends EventEmitter {
       level,
       message,
     };
-  }
-
-  armTaskWatchdog(abortController, timeoutMs) {
-    const timer = setTimeout(() => {
-      if (!abortController.signal.aborted) {
-        abortController.abort(new Error("任务超过安全时限自动中止"));
-      }
-    }, Math.max(30000, timeoutMs));
-    if (typeof timer.unref === "function") timer.unref();
-    return () => clearTimeout(timer);
   }
 
   emitUpdate(reason = "state") {
@@ -430,83 +418,77 @@ export class GuardEngine extends EventEmitter {
   async runSpeedWatchScan({ manual = false } = {}) {
     const cfg = this.configStore.get();
     if (!manual && !cfg.speedWatch?.enabled) return { scanned: false, logFound: false, metricsCount: 0, triggered: [] };
-    if (this.speedScanInFlight) return { scanned: false, busy: true, triggered: [] };
-    this.speedScanInFlight = true;
-    try {
-      const scanRes = this.scanSpeedFn({
-        spikePercent: cfg.speedWatch?.spikePercent ?? 25,
-        minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
-      });
-      const metrics = scanRes?.metrics || {};
-      const anomalies = scanRes?.anomalies || [];
-      const logFound = scanRes?.logFound !== false;
-      const metricsCount = Object.keys(metrics).length;
+    const scanRes = this.scanSpeedFn({
+      spikePercent: cfg.speedWatch?.spikePercent ?? 25,
+      minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
+    });
+    const metrics = scanRes?.metrics || {};
+    const anomalies = scanRes?.anomalies || [];
+    const logFound = scanRes?.logFound !== false;
+    const metricsCount = Object.keys(metrics).length;
 
-      this.latestSpeedMetrics = metrics;
-      this.stateStore.state.lastSpeedScanAt = new Date().toISOString();
-      this.stateStore.save();
+    this.latestSpeedMetrics = metrics;
+    this.stateStore.state.lastSpeedScanAt = new Date().toISOString();
+    this.stateStore.save();
 
-      if (!anomalies.length) {
-        this.emitUpdate("speed_scan");
-        return { scanned: true, logFound, metricsCount, triggered: [] };
-      }
-
-      const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
-      if (!enabledRules.length) return { scanned: true, logFound, metricsCount, triggered: [] };
-
-      const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
-      const enabledAccountSet = new Set();
-      for (const p of subProviders) {
-        for (const a of p.accounts || []) {
-          if (a.enabled) enabledAccountSet.add(`${p.id}::${norm(a.user)}`);
-        }
-      }
-
-      const cooldownMs = (cfg.speedWatch?.cooldownMinutes || 60) * 60 * 1000;
-      const triggered = [];
-
-      for (const anom of anomalies) {
-        const rule = enabledRules.find(
-          (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
-        );
-        if (!rule) continue;
-        if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) continue;
-        if (rule.accountScope === "selected" && rule.accounts.length > 0 && !rule.accounts.some((x) => norm(x) === norm(anom.account))) {
-          continue;
-        }
-
-        const key = stateKey(anom.provider, anom.account, rule.model);
-        if (this.pendingRechecks.has(key)) continue;
-
-        const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
-        if (Date.now() - lastTrig < cooldownMs) continue;
-
-        this.stateStore.state.speedTriggerCooldowns[key] = new Date().toISOString();
-        this.stateStore.addEvent({
-          type: "speed_anomaly_triggered",
-          level: "warning",
-          provider: anom.provider,
-          account: anom.account,
-          model: rule.model,
-          title: `速度/模型异常，提前触发指纹精测：${anom.account}`,
-          detail: anom.reason,
-        });
-        triggered.push({ provider: anom.provider, account: anom.account, model: rule.model, reason: anom.reason });
-
-        this.runSingleCheckNow({
-          provider: anom.provider,
-          account: anom.account,
-          model: rule.model,
-          allowFuse: true,
-          trigger: "speed_watch",
-        }).catch(() => {});
-      }
-
+    if (!anomalies.length) {
       this.emitUpdate("speed_scan");
-      return { scanned: true, logFound, metricsCount, triggered };
-    } finally {
-      this.speedScanInFlight = false;
+      return { scanned: true, logFound, metricsCount, triggered: [] };
     }
+
+    const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
+    if (!enabledRules.length) return { scanned: true, logFound, metricsCount, triggered: [] };
+
+    const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+    const enabledAccountSet = new Set();
+    for (const p of subProviders) {
+      for (const a of p.accounts || []) {
+        if (a.enabled) enabledAccountSet.add(`${p.id}::${norm(a.user)}`);
+      }
+    }
+
+    const cooldownMs = (cfg.speedWatch?.cooldownMinutes || 60) * 60 * 1000;
+    const triggered = [];
+
+    for (const anom of anomalies) {
+      const rule = enabledRules.find(
+        (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
+      );
+      if (!rule) continue;
+      if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) continue;
+      if (rule.accountScope === "selected" && rule.accounts.length > 0 && !rule.accounts.some((x) => norm(x) === norm(anom.account))) {
+        continue;
+      }
+
+      const key = stateKey(anom.provider, anom.account, rule.model);
+      if (this.pendingRechecks.has(key)) continue;
+
+      const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
+      if (Date.now() - lastTrig < cooldownMs) continue;
+
+      this.stateStore.state.speedTriggerCooldowns[key] = new Date().toISOString();
+      this.stateStore.addEvent({
+        type: "speed_anomaly_triggered",
+        level: "warning",
+        provider: anom.provider,
+        account: anom.account,
+        model: rule.model,
+        title: `速度/模型异常，提前触发指纹精测：${anom.account}`,
+        detail: anom.reason,
+      });
+      triggered.push({ provider: anom.provider, account: anom.account, model: rule.model, reason: anom.reason });
+
+      this.runSingleCheckNow({
+        provider: anom.provider,
+        account: anom.account,
+        model: rule.model,
+        allowFuse: true,
+        trigger: "speed_watch",
+      }).catch(() => {});
+    }
+
+    this.emitUpdate("speed_scan");
+    return { scanned: true, logFound, metricsCount, triggered };
   }
 
   async runDueCooldownRechecks({ force = false } = {}) {
@@ -540,7 +522,6 @@ export class GuardEngine extends EventEmitter {
 
         const outcome = await this.enqueue(async () => {
           const abortController = new AbortController();
-          const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
           this.runningTask = {
             type: "cooldown_recheck",
             startedAt: new Date().toISOString(),
@@ -570,7 +551,6 @@ export class GuardEngine extends EventEmitter {
               abortController.signal,
             );
           } finally {
-            clearWatchdog();
             this.runningTask = null;
             this.emitUpdate("cooldown_done");
           }
@@ -831,16 +811,11 @@ export class GuardEngine extends EventEmitter {
 
   async maybeSendDailyDigest(now = new Date()) {
     const cfg = this.configStore.get();
-    if (!cfg.digest?.enabled || this.digestInFlight) return false;
+    if (!cfg.digest?.enabled) return false;
     if (this.stateStore.state.lastDigestDate === fmtBeijingTime(now.toISOString(), { dateOnly: true })) return false;
     if (getBeijingHour(now) < Number(cfg.digest.hour ?? 9)) return false;
-    this.digestInFlight = true;
-    try {
-      await this.sendDailyDigest({ trigger: "schedule", now });
-      return true;
-    } finally {
-      this.digestInFlight = false;
-    }
+    await this.sendDailyDigest({ trigger: "schedule", now });
+    return true;
   }
 
   async runScheduledPatrol() {
@@ -947,10 +922,6 @@ export class GuardEngine extends EventEmitter {
       }
 
       const abortController = new AbortController();
-      const clearWatchdog = this.armTaskWatchdog(
-        abortController,
-        ((Number(cfg.detection?.deadlineSeconds) || 300) * items.length + 120) * 1000,
-      );
       this.runningTask = {
         type: trigger === "schedule" ? "scheduled_patrol" : "manual_patrol",
         startedAt: new Date(startedAt).toISOString(),
@@ -990,7 +961,6 @@ export class GuardEngine extends EventEmitter {
           }
         }
       } finally {
-        clearWatchdog();
         const wasCancelled = abortController.signal.aborted;
         this.runningTask = null;
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
@@ -1030,7 +1000,6 @@ export class GuardEngine extends EventEmitter {
       };
 
       const abortController = new AbortController();
-      const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
       this.runningTask = {
         type: trigger === "speed_watch" ? "speed_triggered_check" : "single_check",
         startedAt: new Date().toISOString(),
@@ -1058,7 +1027,6 @@ export class GuardEngine extends EventEmitter {
         );
         return outcome;
       } finally {
-        clearWatchdog();
         const wasCancelled = abortController.signal.aborted;
         this.runningTask = null;
         const targetLabel = account || model;
@@ -1093,7 +1061,6 @@ export class GuardEngine extends EventEmitter {
       const provider = model.includes("/") ? model.split("/")[0] : "";
       const startedAt = Date.now();
       const abortController = new AbortController();
-      const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
 
       this.runningTask = {
         type: "probe_only",
@@ -1188,7 +1155,6 @@ export class GuardEngine extends EventEmitter {
         finalProbe = probe;
         return probe;
       } finally {
-        clearWatchdog();
         this.runningTask = null;
         if (finalProbe) {
           const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
@@ -1233,9 +1199,7 @@ export class GuardEngine extends EventEmitter {
       }
       if (this.stopped) return;
       this.enqueue(async () => {
-        const cfg = this.configStore.get();
         const abortController = new AbortController();
-        const clearWatchdog = this.armTaskWatchdog(abortController, ((Number(cfg.detection?.deadlineSeconds) || 300) + 90) * 1000);
         this.runningTask = {
           type: "recheck",
           startedAt: new Date().toISOString(),
@@ -1273,7 +1237,6 @@ export class GuardEngine extends EventEmitter {
             },
           );
         } finally {
-          clearWatchdog();
           this.runningTask = null;
           if (outcome) {
             const label = entry.account || entry.model;

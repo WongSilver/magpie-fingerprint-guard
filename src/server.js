@@ -37,17 +37,10 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    let settled = false;
-    const finish = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      fn(val);
-    };
     req.on("data", (c) => {
-      if (settled) return;
       total += c.length;
       if (total > maxBytes) {
-        finish(reject, Object.assign(new Error("Request body too large"), { status: 413 }));
+        reject(Object.assign(new Error("Request body too large"), { status: 413 }));
         req.destroy();
         return;
       }
@@ -55,14 +48,14 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
     });
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) return finish(resolve, {});
+      if (!raw) return resolve({});
       try {
-        finish(resolve, JSON.parse(raw));
+        resolve(JSON.parse(raw));
       } catch {
-        finish(reject, Object.assign(new Error("Invalid JSON body"), { status: 400 }));
+        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
       }
     });
-    req.on("error", (err) => finish(reject, err));
+    req.on("error", reject);
   });
 }
 
@@ -183,8 +176,6 @@ export async function startGuardServer({
   engine.on("update", onEngineUpdate);
 
   const server = http.createServer(async (req, res) => {
-    req.on("error", () => {});
-    res.on("error", () => {});
     try {
       const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
       const pathname = url.pathname;
@@ -567,14 +558,8 @@ export async function startGuardServer({
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not found");
     } catch (err) {
-      if (!res.headersSent && !res.writableEnded) {
+      if (!res.headersSent) {
         sendJson(res, Number(err?.status) || 500, { error: err?.message || String(err) });
-      } else if (!res.writableEnded) {
-        try {
-          res.end();
-        } catch {
-          // ignore
-        }
       }
     }
   });
@@ -582,13 +567,6 @@ export async function startGuardServer({
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
   server.requestTimeout = 300000;
-  server.on("clientError", (_err, socket) => {
-    try {
-      if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
-    } catch {
-      // ignore
-    }
-  });
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

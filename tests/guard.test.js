@@ -922,14 +922,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test("stability: persists auth token across restarts, backs up corrupt state, and coalesces/retries MagpieClient", async () => {
+  test("stability: persists auth token across restarts, handles corrupt state, and coalesces/retries MagpieClient", async () => {
     const dir = makeTmpDir();
     try {
-      // 1. Corrupt state.json is backed up cleanly instead of crashing startup
+      // 1. Corrupt state.json falls back cleanly to initial state without crashing
       fs.writeFileSync(path.join(dir, "state.json"), "{ broken-json", "utf8");
       const ss = new StateStore(dir);
       expect(Array.isArray(ss.state.events)).toBe(true);
-      expect(fs.readdirSync(dir).some((f) => f.startsWith("state.json.corrupt-"))).toBe(true);
 
       // 2. Persistent .auth-token survives server restart so open UI tabs don't 401
       const cs = new ConfigStore(dir);

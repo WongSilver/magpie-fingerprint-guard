@@ -110,8 +110,7 @@
   }
 
   async function withButtonLoading(btn, loadingText, fn) {
-    if (!btn) return fn();
-    if (btn.dataset.busy === "1") return;
+    if (!btn || btn.dataset.busy === "1") return;
     const prevText = btn.textContent;
     btn.dataset.busy = "1";
     btn.disabled = true;
@@ -122,34 +121,11 @@
       delete btn.dataset.busy;
       btn.textContent = prevText;
       btn.disabled = false;
-      if (state.runtime && (btn.id === "btn-run-patrol" || btn.id === "btn-cancel-patrol" || btn.id === "btn-run-probe")) {
+      if (state.runtime) {
         renderRunningBanner();
         renderProbe();
       }
     }
-  }
-
-  function armInlineConfirm(btn, confirmLabel, onConfirm) {
-    if (btn.dataset.confirmArmed === "1") {
-      clearTimeout(Number(btn.dataset.confirmTimer || 0));
-      delete btn.dataset.confirmArmed;
-      delete btn.dataset.confirmTimer;
-      btn.textContent = btn.dataset.confirmOrig || btn.textContent;
-      delete btn.dataset.confirmOrig;
-      return onConfirm();
-    }
-    btn.dataset.confirmOrig = btn.textContent;
-    btn.dataset.confirmArmed = "1";
-    btn.textContent = confirmLabel;
-    const tid = setTimeout(() => {
-      if (btn.dataset.confirmArmed === "1") {
-        btn.textContent = btn.dataset.confirmOrig || btn.textContent;
-        delete btn.dataset.confirmArmed;
-        delete btn.dataset.confirmOrig;
-        delete btn.dataset.confirmTimer;
-      }
-    }, 3500);
-    btn.dataset.confirmTimer = String(tid);
   }
 
   function maybeToastCompletion(runtime, suppress = false) {
@@ -179,64 +155,42 @@
     }
   }
 
-  function shouldAutoReloadOn401() {
+  let authReloaded = false;
+
+  async function api(pathname, { method = "GET", body, timeoutMs = 20000 } = {}) {
+    const headers = {
+      Authorization: `Bearer ${TOKEN}`,
+      Accept: "application/json",
+    };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const opts = { method, headers, signal: ctrl.signal };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+
+    let res;
     try {
-      const key = "fg_401_reloads";
-      const now = Date.now();
-      const prev = JSON.parse(sessionStorage.getItem(key) || "[]").filter((t) => now - t < 15000);
-      if (prev.length >= 2) return false;
-      prev.push(now);
-      sessionStorage.setItem(key, JSON.stringify(prev));
-      return true;
-    } catch {
-      return false;
+      res = await fetch(`./api/${pathname}`, opts);
+    } catch (err) {
+      throw new Error(err?.name === "AbortError" ? "请求超时，请检查与服务的连接" : "无法连接指纹哨兵服务，正在自动重连");
+    } finally {
+      clearTimeout(timer);
     }
-  }
 
-  async function api(pathname, { method = "GET", body, timeoutMs = 20000, retries } = {}) {
-    const maxRetries = retries ?? (method === "GET" ? 1 : 0);
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const headers = {
-        Authorization: `Bearer ${TOKEN}`,
-        Accept: "application/json",
-      };
-      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
-      const opts = { method, headers, signal: ctrl?.signal };
-      if (body !== undefined) {
-        headers["Content-Type"] = "application/json";
-        opts.body = JSON.stringify(body);
+    if (res.status === 401) {
+      if (!authReloaded) {
+        authReloaded = true;
+        location.reload();
       }
-
-      let res;
-      try {
-        res = await fetch(`./api/${pathname}`, opts);
-      } catch (err) {
-        if (timer) clearTimeout(timer);
-        if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 500));
-          continue;
-        }
-        throw new Error(err?.name === "AbortError" ? "请求超时，请检查与服务的连接" : "无法连接指纹哨兵服务，请稍候自动重连");
-      }
-      if (timer) clearTimeout(timer);
-
-      if (res.status === 401) {
-        if (shouldAutoReloadOn401()) {
-          location.reload();
-        }
-        throw new Error("认证已更新，正在重新加载页面");
-      }
-      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 600));
-        continue;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
-      }
-      return data;
+      throw new Error("认证已更新，正在重新加载页面");
     }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+    }
+    return data;
   }
 
   function updateConnBanner(disconnected) {
@@ -263,7 +217,7 @@
     if (fallbackPollTimer) return;
     fallbackPollTimer = setInterval(() => {
       if (document.hidden) return;
-      api("status", { timeoutMs: 6000, retries: 0 })
+      api("status", { timeoutMs: 6000 })
         .then((res) => {
           if (res?.runtime) {
             const prevRunning = Boolean(state.runtime?.running);
@@ -1367,13 +1321,10 @@
     });
 
     $("#rules-list").addEventListener("click", (e) => {
-      const btn = e.target.closest?.("[data-rule-del]");
-      const delId = btn?.dataset?.ruleDel;
+      const delId = e.target.closest?.("[data-rule-del]")?.dataset?.ruleDel;
       if (!delId) return;
-      armInlineConfirm(btn, "确认删除？", () => {
-        const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
-        mutateRule(nextTargets, "规则已删除");
-      });
+      const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
+      mutateRule(nextTargets, "规则已删除");
     });
 
     $("#accounts-list").addEventListener("click", (e) => {
@@ -1436,26 +1387,9 @@
     });
 
     $("#btn-save-policy").addEventListener("click", () => {
-      const intervalMinutes = Number($("#cfg-interval").value);
-      const confidenceThreshold = Number($("#cfg-confidence").value);
-      const delayMinutes = Number($("#cfg-recheck-delay").value);
-      const deadlineSeconds = Number($("#cfg-deadline").value);
       const onlyWorkHours = $("#cfg-work-hours").checked;
       const workStartHour = Number($("#cfg-work-start").value);
       const workEndHour = Number($("#cfg-work-end").value);
-
-      if (!Number.isFinite(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 10080) {
-        return showToast("巡检周期需在 5 ~ 10080 分钟之间", "warn");
-      }
-      if (!Number.isFinite(confidenceThreshold) || confidenceThreshold < 1 || confidenceThreshold > 100) {
-        return showToast("置信度判定阈值需在 1 ~ 100% 之间", "warn");
-      }
-      if (!Number.isFinite(delayMinutes) || delayMinutes < 0.5 || delayMinutes > 60) {
-        return showToast("二次确认间隔需在 0.5 ~ 60 分钟之间", "warn");
-      }
-      if (!Number.isFinite(deadlineSeconds) || deadlineSeconds < 30 || deadlineSeconds > 900) {
-        return showToast("单次检测超时上限需在 30 ~ 900 秒之间", "warn");
-      }
       if (onlyWorkHours && workStartHour === workEndHour) {
         return showToast("指定巡检时段的开始小时与结束小时不能相同", "warn");
       }
@@ -1463,7 +1397,7 @@
       const body = {
         schedule: {
           enabled: $("#cfg-schedule-enabled").checked,
-          intervalMinutes,
+          intervalMinutes: Number($("#cfg-interval").value),
           delayBetweenTargetsSec: Number($("#cfg-delay-targets").value),
           workDaysOnly: $("#cfg-work-days").checked,
           onlyWorkHours,
@@ -1471,15 +1405,15 @@
           workEndHour,
         },
         detection: {
-          confidenceThreshold,
-          deadlineSeconds,
+          confidenceThreshold: Number($("#cfg-confidence").value),
+          deadlineSeconds: Number($("#cfg-deadline").value),
           sampleParallel: Number($("#cfg-sample-parallel").value),
           retryOnError: Number($("#cfg-retry-on-error").value),
           api: $("#cfg-api").value,
         },
         recheck: {
           enabled: $("#cfg-recheck-enabled").checked,
-          delayMinutes,
+          delayMinutes: Number($("#cfg-recheck-delay").value),
         },
         fuse: {
           enabled: $("#cfg-fuse-enabled").checked,
@@ -1603,16 +1537,13 @@
     });
 
     $("#btn-clear-events").addEventListener("click", () => {
-      const btn = $("#btn-clear-events");
-      armInlineConfirm(btn, "确认清空？", () => {
-        withButtonLoading(btn, "清空中…", async () => {
-          try {
-            await api("events/clear", { method: "POST" });
-            showToast("日志已清空");
-          } catch (err) {
-            showToast(err.message, "err");
-          }
-        });
+      withButtonLoading($("#btn-clear-events"), "清空中…", async () => {
+        try {
+          await api("events/clear", { method: "POST" });
+          showToast("日志已清空");
+        } catch (err) {
+          showToast(err.message, "err");
+        }
       });
     });
 
@@ -1620,10 +1551,6 @@
       withButtonLoading($("#btn-scan-speed"), "扫描中…", async () => {
         try {
           const res = await api("speed-watch/scan", { method: "POST" });
-          if (res.busy) {
-            showToast("速度扫描正在进行中，请稍候");
-            return;
-          }
           const n = (res.triggered || []).length;
           if (n > 0) {
             showToast(`发现 ${n} 个速度/模型异常，已提前触发指纹精测`, "warn");
@@ -1675,14 +1602,6 @@
       } catch {}
     });
   }
-
-  window.addEventListener("error", (ev) => {
-    if (ev?.message) showToast(`页面运行异常：${ev.message}`, "err");
-  });
-  window.addEventListener("unhandledrejection", (ev) => {
-    const msg = ev?.reason?.message || (typeof ev?.reason === "string" ? ev.reason : "");
-    if (msg) showToast(`操作异常：${msg}`, "err");
-  });
 
   bindEvents();
   document.addEventListener("visibilitychange", () => {

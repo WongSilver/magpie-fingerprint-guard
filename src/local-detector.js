@@ -290,8 +290,6 @@ class ScopedGatewayProxy {
   }
 
   async handleRequest(req, res) {
-    req.on("error", () => {});
-    res.on("error", () => {});
     if (req.method !== "POST") {
       res.writeHead(405, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: "Method not allowed" } }));
@@ -498,10 +496,7 @@ export class LocalFingerprintDetector {
         ? { localDir: "", urls: [custom.replace(/\/+$/, "") + "/"] }
         : { localDir: custom, urls: [] };
     }
-    return {
-      localDir: "",
-      urls: [...new Set([...DEFAULT_DATA_URLS, "https://cdn.jsdelivr.net/npm/lmfpd-data@latest/"])],
-    };
+    return { localDir: "", urls: [...DEFAULT_DATA_URLS] };
   }
 
   getBankSourceKey() {
@@ -987,18 +982,14 @@ export class LocalFingerprintDetector {
     let completedSamples = 0;
 
     const emitProgress = (sampleIndex, attempt, state) => {
-      try {
-        onProgress?.({
-          sampleIndex,
-          totalSamples: challenges.length,
-          completedSamples,
-          attempt,
-          maxAttempts: perSampleMaxRetries + 1,
-          state,
-        });
-      } catch {
-        // ignore progress callback errors
-      }
+      onProgress?.({
+        sampleIndex,
+        totalSamples: challenges.length,
+        completedSamples,
+        attempt,
+        maxAttempts: perSampleMaxRetries + 1,
+        state,
+      });
     };
 
     const runOneSample = async (idx) => {

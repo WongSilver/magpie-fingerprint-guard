@@ -379,13 +379,6 @@ export class ConfigStore {
       }
     } catch (err) {
       console.warn(`[fingerprint-guard] Failed to load config: ${err?.message || err}`);
-      try {
-        if (fs.existsSync(this.filePath)) {
-          fs.copyFileSync(this.filePath, `${this.filePath}.corrupt-${Date.now()}`);
-        }
-      } catch {
-        // ignore backup errors
-      }
     }
     return createDefaultConfig();
   }
@@ -397,18 +390,9 @@ export class ConfigStore {
   save(patch) {
     this.config = normalizeConfig(patch, this.config);
     this.ensureDir();
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2) + "\n", { mode: 0o600 });
-      fs.renameSync(tmp, this.filePath);
-    } catch (err) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore
-      }
-      throw err;
-    }
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, this.filePath);
     try {
       fs.chmodSync(this.filePath, 0o600);
     } catch {
