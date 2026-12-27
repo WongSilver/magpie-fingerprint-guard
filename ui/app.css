@@ -151,6 +151,17 @@ body {
   border-bottom-color: var(--accent);
 }
 
+.tab.has-dirty::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
 .panel {
   display: none;
 }

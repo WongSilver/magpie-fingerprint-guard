@@ -986,6 +986,37 @@ describe("Schedule window, HTTP server, and persistence", () => {
       await new Promise((r) => setTimeout(r, 5));
       const q2 = await mc.getQuotasMap({ force: true });
       expect(q2.get("codex::u@example.com")?.[0]?.remaining).toBe(70);
+
+      // 4. Notifier retries transient 503 and validates bad URLs
+      let notifyTries = 0;
+      const retryFetch = async () => {
+        notifyTries++;
+        if (notifyTries === 1) return new Response("busy", { status: 503 });
+        return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+      };
+      const nRes = await dispatchNotifications(
+        {
+          dingtalk: { enabled: true, webhook: "https://dt.example/send" },
+          wecom: { enabled: true, webhook: "not-a-url" },
+        },
+        { type: "test", at: new Date().toISOString() },
+        retryFetch,
+      );
+      expect(notifyTries).toBe(2);
+      expect(nRes.find((r) => r.channel === "dingtalk")?.ok).toBe(true);
+      expect(nRes.find((r) => r.channel === "wecom")?.ok).toBe(false);
+      expect(nRes.find((r) => r.channel === "wecom")?.error).toContain("格式无效");
+
+      // 5. Timezone-aware schedule window evaluates Asia/Shanghai regardless of host UTC TZ
+      // 2026-12-23T01:30:00Z == 2026-12-23 09:30 Asia/Shanghai (Wednesday work hour)
+      expect(isWithinScheduleWindow({ workDaysOnly: true, onlyWorkHours: true, workStartHour: 8, workEndHour: 22 }, new Date("2026-12-23T01:30:00Z"))).toBe(true);
+      // 2026-12-23T15:30:00Z == 2026-12-23 23:30 Asia/Shanghai (outside work hours)
+      expect(isWithinScheduleWindow({ workDaysOnly: true, onlyWorkHours: true, workStartHour: 8, workEndHour: 22 }, new Date("2026-12-23T15:30:00Z"))).toBe(false);
+
+      // 6. MagpieClient.invalidateAuth resets cached auth
+      mc.invalidateAuth();
+      expect(mc.cookie).toBe("");
+      expect(mc.resolvedUrl).toBe("");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

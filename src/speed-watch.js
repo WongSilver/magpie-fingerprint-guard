@@ -57,6 +57,7 @@ export function analyzeUsageTail(
   const peerRecent = new Map();
 
   for (const line of lines || []) {
+    if (!line || !line.includes("200")) continue;
     let rec;
     try {
       rec = JSON.parse(line);
@@ -170,7 +171,35 @@ export function analyzeUsageTail(
   return { metrics, anomalies };
 }
 
+const tailCache = { path: "", mtimeMs: 0, size: 0, maxBytes: 0, lines: [] };
+
 export function scanUsageSpeed(options = {}) {
   const filePath = options.usageLogPath || defaultUsageLogPath();
-  return analyzeUsageTail(readTailLines(filePath, options.maxBytes), options);
+  const maxBytes = options.maxBytes || 4 * 1024 * 1024;
+  let logFound = false;
+  let lines = [];
+  try {
+    if (fs.existsSync(filePath)) {
+      logFound = true;
+      const stat = fs.statSync(filePath);
+      if (
+        tailCache.path === filePath &&
+        tailCache.mtimeMs === stat.mtimeMs &&
+        tailCache.size === stat.size &&
+        tailCache.maxBytes === maxBytes
+      ) {
+        lines = tailCache.lines;
+      } else {
+        lines = readTailLines(filePath, maxBytes);
+        tailCache.path = filePath;
+        tailCache.mtimeMs = stat.mtimeMs;
+        tailCache.size = stat.size;
+        tailCache.maxBytes = maxBytes;
+        tailCache.lines = lines;
+      }
+    }
+  } catch {
+    lines = [];
+  }
+  return { logFound, ...analyzeUsageTail(lines, options) };
 }

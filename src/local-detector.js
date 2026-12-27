@@ -472,6 +472,7 @@ export class LocalFingerprintDetector {
       sdkVersion: SDK_VERSION,
     };
     this.bankUpdatePromise = null;
+    this.ensureDetectorPromise = null;
     this.lastBankSourceKey = "";
     this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
 
@@ -497,7 +498,10 @@ export class LocalFingerprintDetector {
         ? { localDir: "", urls: [custom.replace(/\/+$/, "") + "/"] }
         : { localDir: custom, urls: [] };
     }
-    return { localDir: "", urls: [...DEFAULT_DATA_URLS] };
+    return {
+      localDir: "",
+      urls: [...new Set([...DEFAULT_DATA_URLS, "https://cdn.jsdelivr.net/npm/lmfpd-data@latest/"])],
+    };
   }
 
   getBankSourceKey() {
@@ -719,48 +723,57 @@ export class LocalFingerprintDetector {
       this.invalidateCaches({ clearDetector: true });
     }
 
-    if (localDir) {
-      if (!this.detector) {
-        this.detector = await this.loadDetector({ source: localDir });
-        this.lastBankSourceKey = sourceKey;
-        this.bankStatus = { ...this.bankStatus, ready: true, builtAt: this.detector.builtAt || null, source: localDir, error: null };
-      }
-      return this.detector;
-    }
-
-    if (this.detector && this.bankMeta) {
-      if (autoCheck && Date.now() - (this.bankMeta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {
+    if (this.detector && (localDir || this.bankMeta)) {
+      if (!localDir && autoCheck && Date.now() - (this.bankMeta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {
         this.checkBankUpdate({ apply: true }).catch(() => {});
       }
       return this.detector;
     }
 
-    const meta = await this.refreshLocalBankMeta();
-    if (meta && fs.existsSync(this.cachePath)) {
-      try {
-        this.detector = await this.loadDetector({ source: urls, cache: this.cachePath, ttl: 365 * 86400 });
-        this.lastBankSourceKey = sourceKey;
-        this.bankStatus = {
-          ...this.bankStatus,
-          ready: true,
-          builtAt: meta.builtAt || this.detector.builtAt,
-          version: meta.version,
-          modelCount: meta.modelCount,
-          error: null,
-        };
-        if (autoCheck && Date.now() - (meta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {
-          this.checkBankUpdate({ apply: true }).catch(() => {});
-        }
-        return this.detector;
-      } catch {
-        // cache corrupted -> fall through to re-download
-      }
-    }
+    if (this.ensureDetectorPromise) return this.ensureDetectorPromise;
 
-    await this.checkBankUpdate({ apply: true, forceDownload: true });
-    this.lastBankSourceKey = sourceKey;
-    if (!this.detector) throw new Error("指纹参考库初始化失败，请检查网络连接后点击检查并更新");
-    return this.detector;
+    const loadTask = (async () => {
+      if (localDir) {
+        this.detector = await this.loadDetector({ source: localDir });
+        this.lastBankSourceKey = sourceKey;
+        this.bankStatus = { ...this.bankStatus, ready: true, builtAt: this.detector.builtAt || null, source: localDir, error: null };
+        return this.detector;
+      }
+
+      const meta = await this.refreshLocalBankMeta();
+      if (meta && fs.existsSync(this.cachePath)) {
+        try {
+          this.detector = await this.loadDetector({ source: urls, cache: this.cachePath, ttl: 365 * 86400 });
+          this.lastBankSourceKey = sourceKey;
+          this.bankStatus = {
+            ...this.bankStatus,
+            ready: true,
+            builtAt: meta.builtAt || this.detector.builtAt,
+            version: meta.version,
+            modelCount: meta.modelCount,
+            error: null,
+          };
+          if (autoCheck && Date.now() - (meta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {
+            this.checkBankUpdate({ apply: true }).catch(() => {});
+          }
+          return this.detector;
+        } catch {
+          // cache corrupted -> fall through to re-download
+        }
+      }
+
+      await this.checkBankUpdate({ apply: true, forceDownload: true });
+      this.lastBankSourceKey = sourceKey;
+      if (!this.detector) throw new Error("指纹参考库初始化失败，请检查网络连接后点击检查并更新");
+      return this.detector;
+    })();
+
+    this.ensureDetectorPromise = loadTask;
+    try {
+      return await loadTask;
+    } finally {
+      if (this.ensureDetectorPromise === loadTask) this.ensureDetectorPromise = null;
+    }
   }
 
   ensureBankFreshInBackground() {
@@ -786,18 +799,22 @@ export class LocalFingerprintDetector {
 
     let gatewayReachable = false;
     let gatewayError = null;
-    try {
-      const res = await this.fetch(`${url}/v1/models`, {
-        method: "GET",
-        headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
-        signal: AbortSignal.timeout(4000),
-        redirect: "error",
-      });
-      gatewayReachable = res.ok;
-      if (!res.ok) gatewayError = `HTTP ${res.status}`;
-      await res.body?.cancel?.().catch(() => {});
-    } catch (err) {
-      gatewayError = err?.message || String(err);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 200));
+      try {
+        const res = await this.fetch(`${url}/v1/models`, {
+          method: "GET",
+          headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
+          signal: AbortSignal.timeout(4000),
+          redirect: "error",
+        });
+        gatewayReachable = res.ok;
+        gatewayError = res.ok ? null : `HTTP ${res.status}`;
+        await res.body?.cancel?.().catch(() => {});
+        if (gatewayReachable) break;
+      } catch (err) {
+        gatewayError = err?.message || String(err);
+      }
     }
 
     return {
@@ -825,15 +842,32 @@ export class LocalFingerprintDetector {
       return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
     }
 
-    const res = await this.fetch(`${url}/v1/models`, {
-      method: "GET",
-      headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
-      signal: AbortSignal.timeout(6000),
-      redirect: "error",
-    });
-    if (!res.ok) {
-      await res.body?.cancel?.().catch(() => {});
-      throw new Error(`Magpie 网关模型目录返回 HTTP ${res.status}`);
+    let res;
+    let fetchErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+      try {
+        res = await this.fetch(`${url}/v1/models`, {
+          method: "GET",
+          headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
+          signal: AbortSignal.timeout(6000),
+          redirect: "error",
+        });
+        if (res.ok) {
+          fetchErr = null;
+          break;
+        }
+        fetchErr = new Error(`Magpie 网关模型目录返回 HTTP ${res.status}`);
+        await res.body?.cancel?.().catch(() => {});
+      } catch (err) {
+        fetchErr = err;
+      }
+    }
+    if (fetchErr || !res?.ok) {
+      if (this.catalogCache.models.length > 0 && this.catalogCache.url === url) {
+        return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
+      }
+      throw fetchErr || new Error("无法获取 Magpie 网关模型目录");
     }
     const models = filterCatalogModels((await res.json())?.data);
 

@@ -57,6 +57,13 @@ export class MagpieClient {
     this.quotaCache = null;
   }
 
+  invalidateAuth() {
+    this.cookie = "";
+    this.resolvedUrl = "";
+    this.authPromise = null;
+    this.quotaCache = null;
+  }
+
   getWebKey() {
     const cfg = this.getConfig?.();
     return (

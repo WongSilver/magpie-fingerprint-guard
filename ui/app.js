@@ -33,9 +33,11 @@
     const hint = $(`#${which}-dirty-hint`);
     const saved = $(`#${which}-saved-hint`);
     const footer = $(`#${which}-footer`);
+    const tabBtn = $(`.tab[data-tab="${which}"]`);
     if (hint) hint.classList.toggle("hidden", !dirty[which]);
     if (saved) saved.classList.toggle("hidden", dirty[which]);
     if (footer) footer.classList.toggle("is-dirty", dirty[which]);
+    if (tabBtn) tabBtn.classList.toggle("has-dirty", dirty[which]);
   }
 
   const $ = (sel) => document.querySelector(sel);
@@ -1618,8 +1620,20 @@
       withButtonLoading($("#btn-scan-speed"), "扫描中…", async () => {
         try {
           const res = await api("speed-watch/scan", { method: "POST" });
+          if (res.busy) {
+            showToast("速度扫描正在进行中，请稍候");
+            return;
+          }
           const n = (res.triggered || []).length;
-          showToast(n > 0 ? `发现 ${n} 个速度/模型异常，已提前触发指纹精测` : "扫描完成，近期吐字速度正常", "ok");
+          if (n > 0) {
+            showToast(`发现 ${n} 个速度/模型异常，已提前触发指纹精测`, "warn");
+          } else if (res.logFound === false) {
+            showToast("未找到 Magpie 用量日志文件（usage.jsonl），暂无可扫描数据", "warn");
+          } else if (!res.metricsCount) {
+            showToast("扫描完成：近 24h 暂无足够的 200 成功请求样本", "ok");
+          } else {
+            showToast(`扫描完成：已检查 ${res.metricsCount} 个账号/模型维度，近期吐字速度正常`, "ok");
+          }
           await loadBootstrap(true);
         } catch (err) {
           showToast(err.message, "err");
@@ -1631,8 +1645,21 @@
       withButtonLoading($("#btn-send-digest"), "发送中…", async () => {
         try {
           const res = await api("digest/send", { method: "POST" });
-          const sent = (res.notifyResults || []).filter((r) => r.ok).length;
-          showToast(sent > 0 ? `每日简报已发送至 ${sent} 个渠道` : "已生成简报（当前暂无启用的推送渠道）", "ok");
+          const results = Array.isArray(res.notifyResults) ? res.notifyResults : [];
+          const okList = results.filter((r) => r.ok);
+          const failList = results.filter((r) => !r.ok);
+          if (results.length === 0) {
+            showToast("已生成简报，但未启用任何推送渠道（请先在「异常推送」启用至少 1 个渠道）", "warn");
+          } else if (failList.length === 0) {
+            showToast(`每日简报已成功发送至 ${okList.length} 个渠道`, "ok");
+          } else if (okList.length > 0) {
+            showToast(
+              `简报部分成功（${okList.length}/${results.length}），失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`,
+              "warn",
+            );
+          } else {
+            showToast(`简报发送失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`, "err");
+          }
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1648,6 +1675,14 @@
       } catch {}
     });
   }
+
+  window.addEventListener("error", (ev) => {
+    if (ev?.message) showToast(`页面运行异常：${ev.message}`, "err");
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const msg = ev?.reason?.message || (typeof ev?.reason === "string" ? ev.reason : "");
+    if (msg) showToast(`操作异常：${msg}`, "err");
+  });
 
   bindEvents();
   document.addEventListener("visibilitychange", () => {

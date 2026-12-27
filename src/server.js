@@ -349,8 +349,12 @@ export async function startGuardServer({
           const nextConn = saved.connection || {};
           const gatewayChanged = prevConn.gatewayUrl !== nextConn.gatewayUrl || prevConn.gatewayApiKey !== nextConn.gatewayApiKey;
           const bankSourceChanged = prevConn.bankSource !== nextConn.bankSource;
+          const magpieWebChanged = prevConn.magpieWebUrl !== nextConn.magpieWebUrl || prevConn.magpieWebKey !== nextConn.magpieWebKey;
           if (gatewayChanged || bankSourceChanged) {
             fpClient.invalidateCaches?.({ clearDetector: bankSourceChanged });
+          }
+          if (magpieWebChanged) {
+            magpieClient.invalidateAuth?.();
           }
           engine.rescheduleAll();
           sendJson(res, 200, { ok: true, config: sanitizeConfigForUI(saved), nextPatrolAt: engine.nextPatrolAt }, corsHeaders);
@@ -363,7 +367,7 @@ export async function startGuardServer({
         }
 
         if (pathname === "/api/speed-watch/scan" && req.method === "POST") {
-          sendJson(res, 200, { ok: true, ...(await engine.runSpeedWatchScan()) }, corsHeaders);
+          sendJson(res, 200, { ok: true, ...(await engine.runSpeedWatchScan({ manual: true })) }, corsHeaders);
           return;
         }
 

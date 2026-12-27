@@ -56,22 +56,55 @@ function stripMdBold(line) {
   return String(line || "").replaceAll("**", "");
 }
 
-async function postJson(url, payload, { headers = {}, fetchImpl = globalThis.fetch } = {}) {
-  const rawBody = typeof payload === "string" ? payload : JSON.stringify(payload);
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json; charset=utf-8", ...headers },
-    body: rawBody,
-    signal: AbortSignal.timeout(12000),
-  });
-  const text = await res.text().catch(() => "");
-  let data = {};
+function assertHttpUrl(raw, label) {
+  const s = String(raw || "").trim();
+  if (!s) throw new Error(`${label}未配置`);
+  let u;
   try {
-    data = text ? JSON.parse(text) : {};
+    u = new URL(s);
   } catch {
-    data = {};
+    throw new Error(`${label}格式无效（请填写完整的 http:// 或 https:// 地址）`);
   }
-  return { res, data, text };
+  if (!["http:", "https:"].includes(u.protocol)) {
+    throw new Error(`${label}必须以 http:// 或 https:// 开头`);
+  }
+  return s;
+}
+
+async function postJson(url, payload, { headers = {}, fetchImpl = globalThis.fetch, retries = 2 } = {}) {
+  const rawBody = typeof payload === "string" ? payload : JSON.stringify(payload);
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, attempt === 1 ? 500 : 1500));
+    }
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8", ...headers },
+        body: rawBody,
+        signal: AbortSignal.timeout(12000),
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) continue;
+      throw new Error(`网络请求失败（已重试 ${retries} 次）：${err?.message || err}`);
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      await res.body?.cancel?.().catch(() => {});
+      continue;
+    }
+    const text = await res.text().catch(() => "");
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+    return { res, data, text };
+  }
+  throw lastErr || new Error("网络请求失败");
 }
 
 export function buildNotificationContent(event) {
@@ -133,8 +166,7 @@ export function buildNotificationContent(event) {
 }
 
 export async function sendDingTalk(cfg, event, fetchImpl = globalThis.fetch) {
-  if (!cfg?.webhook) throw new Error("钉钉 Webhook URL 未配置");
-  let url = cfg.webhook.trim();
+  let url = assertHttpUrl(cfg?.webhook, "钉钉 Webhook URL");
   if (cfg.secret) {
     const { timestamp, sign } = signDingTalk(cfg.secret.trim());
     url = `${url}${url.includes("?") ? "&" : "?"}timestamp=${timestamp}&sign=${sign}`;
@@ -160,12 +192,12 @@ export async function sendDingTalk(cfg, event, fetchImpl = globalThis.fetch) {
 }
 
 export async function sendWeCom(cfg, event, fetchImpl = globalThis.fetch) {
-  if (!cfg?.webhook) throw new Error("企业微信 Webhook URL 未配置");
+  const url = assertHttpUrl(cfg?.webhook, "企业微信 Webhook URL");
   const content = buildNotificationContent(event);
   const colorTag = content.level === "critical" ? "warning" : content.level === "success" ? "info" : "comment";
   const text = `<font color="${colorTag}">**${content.title}**</font>\n${content.lines.map((l) => `> ${l}`).join("\n")}`;
 
-  const { res, data } = await postJson(cfg.webhook.trim(), { msgtype: "markdown", markdown: { content: text } }, { fetchImpl });
+  const { res, data } = await postJson(url, { msgtype: "markdown", markdown: { content: text } }, { fetchImpl });
   if (!res.ok || (data.errcode !== undefined && data.errcode !== 0)) {
     throw new Error(`企业微信推送失败：${data.errmsg || `HTTP ${res.status}`}`);
   }
@@ -173,7 +205,7 @@ export async function sendWeCom(cfg, event, fetchImpl = globalThis.fetch) {
 }
 
 export async function sendFeishu(cfg, event, fetchImpl = globalThis.fetch) {
-  if (!cfg?.webhook) throw new Error("飞书 Webhook URL 未配置");
+  const url = assertHttpUrl(cfg?.webhook, "飞书 Webhook URL");
   const content = buildNotificationContent(event);
   const template =
     content.level === "critical" ? "red" : content.level === "warning" ? "orange" : content.level === "success" ? "green" : "blue";
@@ -189,7 +221,7 @@ export async function sendFeishu(cfg, event, fetchImpl = globalThis.fetch) {
     Object.assign(payload, signFeishu(cfg.secret.trim()));
   }
 
-  const { res, data } = await postJson(cfg.webhook.trim(), payload, { fetchImpl });
+  const { res, data } = await postJson(url, payload, { fetchImpl });
   const code = data.code ?? data.StatusCode ?? 0;
   if (!res.ok || code !== 0) {
     throw new Error(`飞书推送失败：${data.msg || data.StatusMessage || `HTTP ${res.status}`}`);
@@ -199,7 +231,7 @@ export async function sendFeishu(cfg, event, fetchImpl = globalThis.fetch) {
 
 export async function sendTelegram(cfg, event, fetchImpl = globalThis.fetch) {
   if (!cfg?.botToken || !cfg?.chatId) throw new Error("Telegram Bot Token 或 Chat ID 未配置");
-  const apiBase = (cfg.apiBase || "https://api.telegram.org").replace(/\/+$/, "");
+  const apiBase = assertHttpUrl(cfg.apiBase || "https://api.telegram.org", "Telegram API 地址").replace(/\/+$/, "");
   const url = `${apiBase}/bot${encodeURIComponent(cfg.botToken.trim())}/sendMessage`;
   const content = buildNotificationContent(event);
   const htmlLines = content.lines.map((l) => "• " + escapeHtml(l).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"));
@@ -221,12 +253,12 @@ export async function sendTelegram(cfg, event, fetchImpl = globalThis.fetch) {
 }
 
 export async function sendDiscord(cfg, event, fetchImpl = globalThis.fetch) {
-  if (!cfg?.webhook) throw new Error("Discord Webhook URL 未配置");
+  const url = assertHttpUrl(cfg?.webhook, "Discord Webhook URL");
   const content = buildNotificationContent(event);
   const colorMap = { critical: 0xdc2626, warning: 0xd97706, success: 0x16a34a, info: 0x16877d };
 
   const { res, text } = await postJson(
-    cfg.webhook.trim(),
+    url,
     {
       username: "Fingerprint Guard",
       embeds: [{
@@ -246,7 +278,7 @@ export async function sendDiscord(cfg, event, fetchImpl = globalThis.fetch) {
 
 export async function sendBark(cfg, event, fetchImpl = globalThis.fetch) {
   if (!cfg?.deviceKey) throw new Error("Bark Device Key 未配置");
-  const server = (cfg.server || "https://api.day.app").replace(/\/+$/, "");
+  const server = assertHttpUrl(cfg.server || "https://api.day.app", "Bark 服务器地址").replace(/\/+$/, "");
   const content = buildNotificationContent(event);
 
   const { res, data } = await postJson(
@@ -267,7 +299,7 @@ export async function sendBark(cfg, event, fetchImpl = globalThis.fetch) {
 }
 
 export async function sendGenericWebhook(cfg, event, fetchImpl = globalThis.fetch) {
-  if (!cfg?.url) throw new Error("通用 Webhook URL 未配置");
+  const url = assertHttpUrl(cfg?.url, "通用 Webhook URL");
   const content = buildNotificationContent(event);
   const rawBody = JSON.stringify({
     source: "magpie-fingerprint-guard",
@@ -296,7 +328,7 @@ export async function sendGenericWebhook(cfg, event, fetchImpl = globalThis.fetc
     headers["X-Guard-Signature-256"] = signWebhookBody(cfg.secret.trim(), rawBody);
   }
 
-  const { res, text } = await postJson(cfg.url.trim(), rawBody, { headers, fetchImpl });
+  const { res, text } = await postJson(url, rawBody, { headers, fetchImpl });
   if (!res.ok) {
     throw new Error(`通用 Webhook 推送失败：HTTP ${res.status}${text ? ` (${text.slice(0, 120)})` : ""}`);
   }
@@ -314,19 +346,19 @@ const CHANNEL_SENDERS = {
 };
 
 export async function dispatchNotifications(notificationsCfg, event, fetchImpl = globalThis.fetch) {
-  const results = [];
+  const jobs = [];
   for (const channel of NOTIFICATION_CHANNELS) {
     const chCfg = notificationsCfg?.[channel];
     const handler = CHANNEL_SENDERS[channel];
     if (!chCfg?.enabled || !handler.ready(chCfg)) continue;
-    try {
-      await handler.send(chCfg, event, fetchImpl);
-      results.push({ channel, ok: true });
-    } catch (err) {
-      results.push({ channel, ok: false, error: err?.message || String(err) });
-    }
+    jobs.push(
+      handler
+        .send(chCfg, event, fetchImpl)
+        .then(() => ({ channel, ok: true }))
+        .catch((err) => ({ channel, ok: false, error: err?.message || String(err) })),
+    );
   }
-  return results;
+  return Promise.all(jobs);
 }
 
 export async function testNotificationChannel(notificationsCfg, channel, fetchImpl = globalThis.fetch) {
