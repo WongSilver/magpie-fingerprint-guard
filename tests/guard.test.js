@@ -501,12 +501,16 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(Object.keys(stateStore.state.fusedAccounts).length).toBe(0);
     expect(stateStore.state.events.length).toBe(0);
     expect(engine.getRuntimeSnapshot().lastProbe.id).toBe("probe-job-1");
+    expect(engine.getRuntimeSnapshot().probeHistory.length).toBe(1);
+    expect(new StateStore(dir).state.probeHistory[0].id).toBe("probe-job-1");
     expect(engine.getRuntimeSnapshot().lastCompletion.type).toBe("probe_only");
     expect(engine.getRuntimeSnapshot().lastCompletion.level).toBe("warning");
     expect(engine.getRuntimeSnapshot().lastCompletion.message).toContain("gpt-5.6-luna");
 
     engine.clearLastProbe();
     expect(engine.getRuntimeSnapshot().lastProbe).toBeNull();
+    expect(engine.getRuntimeSnapshot().probeHistory.length).toBe(0);
+    expect(new StateStore(dir).state.probeHistory.length).toBe(0);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

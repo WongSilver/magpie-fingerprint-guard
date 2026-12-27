@@ -207,7 +207,7 @@ export class GuardEngine extends EventEmitter {
     this.bankTimer = null;
 
     this.latestSpeedMetrics = {};
-    this.lastProbeResult = null;
+    this.lastProbeResult = stateStore?.state?.probeHistory?.[0] || null;
     this.lastCompletion = null;
     this.cooldownScanInFlight = false;
     this.pendingRechecks = new Map();
@@ -1103,7 +1103,7 @@ export class GuardEngine extends EventEmitter {
         });
         const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
         const probe = {
-          id: job?.id || "",
+          id: job?.id || `probe-${Date.now().toString(36)}`,
           at: new Date().toISOString(),
           durationMs: Date.now() - startedAt,
           provider,
@@ -1128,13 +1128,13 @@ export class GuardEngine extends EventEmitter {
             error: s.error || null,
           })),
         };
-        this.lastProbeResult = probe;
+        this.saveProbeResult(probe);
         finalProbe = probe;
         return probe;
       } catch (err) {
         const wasCancelled = abortController.signal.aborted;
         const probe = {
-          id: "",
+          id: `probe-${Date.now().toString(36)}`,
           at: new Date().toISOString(),
           durationMs: Date.now() - startedAt,
           provider,
@@ -1151,7 +1151,7 @@ export class GuardEngine extends EventEmitter {
           topCandidates: [],
           samples: [],
         };
-        this.lastProbeResult = probe;
+        this.saveProbeResult(probe);
         finalProbe = probe;
         return probe;
       } finally {
@@ -1172,8 +1172,19 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
+  saveProbeResult(probe) {
+    this.lastProbeResult = probe;
+    if (probe.verdict !== "cancelled") {
+      const hist = Array.isArray(this.stateStore.state.probeHistory) ? this.stateStore.state.probeHistory : [];
+      this.stateStore.state.probeHistory = [probe, ...hist].slice(0, 10);
+      this.stateStore.save();
+    }
+  }
+
   clearLastProbe() {
     this.lastProbeResult = null;
+    this.stateStore.state.probeHistory = [];
+    this.stateStore.save();
     this.emitUpdate("probe_cleared");
   }
 
@@ -1737,6 +1748,7 @@ export class GuardEngine extends EventEmitter {
       lastDigestDate: this.stateStore.state.lastDigestDate,
       bankStatus: this.fpClient?.getBankStatus?.() || null,
       lastProbe: this.lastProbeResult,
+      probeHistory: Array.isArray(this.stateStore.state.probeHistory) ? this.stateStore.state.probeHistory : [],
       speedMetrics: this.latestSpeedMetrics,
       proxyRiskAlerts: activeProxyRisks,
       accountStates: this.stateStore.state.accountStates,

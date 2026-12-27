@@ -1041,6 +1041,52 @@ select:focus {
   gap: 12px;
 }
 
+.probe-history {
+  margin-top: var(--sp-1);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.probe-hist-row {
+  width: 100%;
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.probe-hist-row:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.probe-hist-row.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--card));
+}
+
+.compact-select {
+  height: 30px;
+  padding: 0 26px 0 10px;
+  font-size: 12.5px;
+  border-radius: 7px;
+  width: auto;
+  max-width: 210px;
+}
+
 .checkbox-row {
   display: flex;
   flex-wrap: wrap;

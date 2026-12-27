@@ -3,6 +3,7 @@ import path from "node:path";
 import { getDataDir } from "./config.js";
 
 const MAX_EVENTS = 500;
+const MAX_PROBES = 10;
 
 export function createInitialState() {
   return {
@@ -16,6 +17,7 @@ export function createInitialState() {
     proxyRiskAlerts: {},
     speedTriggerCooldowns: {},
     pendingRechecks: {},
+    probeHistory: [],
     events: [],
   };
 }
@@ -43,6 +45,7 @@ export class StateStore {
           proxyRiskAlerts: parsed.proxyRiskAlerts || {},
           speedTriggerCooldowns: parsed.speedTriggerCooldowns || {},
           pendingRechecks: parsed.pendingRechecks || {},
+          probeHistory: Array.isArray(parsed.probeHistory) ? parsed.probeHistory.slice(0, MAX_PROBES) : [],
           events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : [],
         };
       }
@@ -56,6 +59,9 @@ export class StateStore {
     this.ensureDir();
     if (this.state.events.length > MAX_EVENTS) {
       this.state.events = this.state.events.slice(0, MAX_EVENTS);
+    }
+    if (Array.isArray(this.state.probeHistory) && this.state.probeHistory.length > MAX_PROBES) {
+      this.state.probeHistory = this.state.probeHistory.slice(0, MAX_PROBES);
     }
 
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;

@@ -59,11 +59,11 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h2>订阅账号监控状态</h2>
-              <p class="muted small">各账号健康态、剩余额度与实时吐字速度；已停用账号复测不刷群告警。</p>
+              <h2>账号与模型监控状态</h2>
+              <p class="muted small">各账号及 API 通道的当前健康态、剩余额度与实时吐字速度；已停用账号复测不刷群告警。</p>
             </div>
           </div>
-          <div id="accounts-list" class="list"><div class="empty">正在加载订阅账号状态…</div></div>
+          <div id="accounts-list" class="list"><div class="empty">正在加载监控状态…</div></div>
         </div>
 
         <div class="card">
@@ -723,6 +723,9 @@
               <p class="muted small">最近的巡检、复测、熔断与推送记录。</p>
             </div>
             <div class="row-gap">
+              <select id="events-account-filter" class="compact-select" aria-label="按账号筛选">
+                <option value="">全部账号</option>
+              </select>
               <div class="segmented" role="group" aria-label="筛选日志">
                 <button type="button" class="seg-btn active" data-event-filter="all">全部</button>
                 <button type="button" class="seg-btn" data-event-filter="alerts">仅异常 / 熔断</button>

@@ -24,6 +24,32 @@
   const dirty = { policy: false, notify: false };
   let channelsInitialized = false;
   let eventFilter = "all";
+  let eventAccountFilter = "";
+  let selectedProbeId = "";
+  let probePrefsLoaded = false;
+
+  function loadProbePrefs() {
+    try {
+      return JSON.parse(localStorage.getItem("fg_probe_prefs") || "{}") || {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveProbePrefs() {
+    try {
+      localStorage.setItem(
+        "fg_probe_prefs",
+        JSON.stringify({
+          model: $("#probe-model")?.value || "",
+          account: $("#probe-account")?.value || "",
+          api: $("#probe-api")?.value || "auto",
+        }),
+      );
+    } catch {
+      // ignore storage restrictions
+    }
+  }
 
   const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
   const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
@@ -575,12 +601,8 @@
     const rules = state.config?.targets || [];
     const el = $("#accounts-list");
 
-    if (providers.length === 0) {
-      el.innerHTML = `<div class="empty">暂未读取到 Magpie 订阅账号列表（请检查 Magpie 控制接口状态）。</div>`;
-      return;
-    }
-
     const rows = [];
+    const subProviderIds = new Set(providers.map((p) => p.id));
     for (const p of providers) {
       const pRules = rules.filter((r) => r.provider === p.id && r.enabled);
       const defaultModel =
@@ -684,7 +706,57 @@
       }
     }
 
-    el.innerHTML = rows.length ? rows.join("") : `<div class="empty">暂无订阅账号。</div>`;
+    // Non-subscription API / relay rules (no subscription login pool)
+    const fpReady = state.health?.detector?.ok !== false;
+    for (const r of rules) {
+      if (subProviderIds.has(r.provider)) continue;
+      const latest =
+        statesMap[`${r.provider}::_default::${r.model}`] ||
+        Object.values(statesMap)
+          .filter((s) => s.provider === r.provider && s.model === r.model)
+          .sort((a, b) => String(b.lastCheckedAt || "").localeCompare(String(a.lastCheckedAt || "")))[0] ||
+        null;
+
+      let badge;
+      if (!r.enabled) {
+        badge = `<span class="badge muted">规则已停用</span>`;
+      } else if (!latest) {
+        badge = `<span class="badge ok">监控中 · 待巡检</span>`;
+      } else if (latest.status === "healthy") {
+        badge = `<span class="badge ok">正常 · ${esc(latest.lastPrediction || "真模型")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+      } else if (latest.status === "suspect") {
+        badge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+      } else if (latest.status === "degraded") {
+        badge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+      } else {
+        badge = `<span class="badge warn">${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
+      }
+
+      const metrics = [`<span class="mono">${esc(r.provider || "api")}</span>`];
+      if (latest?.lastCheckedAt) metrics.push(`<span>${esc(fmtAgo(latest.lastCheckedAt))}巡检</span>`);
+      const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
+
+      rows.push(`
+        <div class="item-row${r.enabled ? "" : " is-paused"}">
+          <div class="item-main">
+            <div class="item-title">
+              <span class="mono">${esc(r.model)}</span>
+              <span class="acc-plan">API 通道</span>
+              ${badge}
+            </div>
+            <div class="item-metrics">${metrics.join('<span class="sep">·</span>')}</div>
+            ${showNote ? `<div class="item-note">${esc(latest.lastReason)}</div>` : ""}
+          </div>
+          <div class="item-actions">
+            <button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "Magpie 本地网关未连接"}">立即检测</button>
+          </div>
+        </div>
+      `);
+    }
+
+    el.innerHTML = rows.length
+      ? rows.join("")
+      : `<div class="empty">暂无订阅账号或监控模型，可在下方「监控目标规则」添加任意 API 模型。</div>`;
   }
 
   function fillPolicyForm() {
@@ -852,14 +924,40 @@
   }
 
   function renderEvents() {
+    const allEvents = state.runtime?.events || [];
+
+    const accSel = $("#events-account-filter");
+    if (accSel) {
+      const accounts = new Set();
+      for (const p of state.catalog?.subscriptionProviders || []) {
+        for (const a of p.accounts || []) if (a.user) accounts.add(a.user);
+      }
+      for (const e of allEvents) if (e.account) accounts.add(e.account);
+      const sorted = [...accounts].sort();
+      const opts = [`<option value="">全部账号</option>`].concat(
+        sorted.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`),
+      );
+      const nextHtml = opts.join("");
+      if (accSel.innerHTML !== nextHtml) accSel.innerHTML = nextHtml;
+      if (eventAccountFilter && sorted.includes(eventAccountFilter)) {
+        accSel.value = eventAccountFilter;
+      } else {
+        eventAccountFilter = "";
+        accSel.value = "";
+      }
+    }
+
     const onlyAlerts = eventFilter === "alerts";
-    let events = state.runtime?.events || [];
+    let events = allEvents;
     if (onlyAlerts) {
       events = events.filter((e) => e.level === "critical" || e.level === "warning");
     }
+    if (eventAccountFilter) {
+      events = events.filter((e) => e.account === eventAccountFilter);
+    }
     const el = $("#events-list");
     if (events.length === 0) {
-      el.innerHTML = `<div class="empty">暂无记录。</div>`;
+      el.innerHTML = `<div class="empty">暂无匹配记录。</div>`;
       return;
     }
     el.innerHTML = events
@@ -936,11 +1034,16 @@
   function populateProbeDropdown() {
     const select = $("#probe-model");
     if (!select) return;
-    const prevVal = select.value;
+    const prefs = !probePrefsLoaded ? loadProbePrefs() : null;
+    if (!probePrefsLoaded) {
+      probePrefsLoaded = true;
+      if (prefs?.api && $("#probe-api")) $("#probe-api").value = prefs.api;
+    }
+    const prevVal = select.value || prefs?.model || "";
     const models = state.catalog?.models || [];
     if (models.length === 0) {
       select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
-      renderProbeAccountsDropdown();
+      renderProbeAccountsDropdown(prefs?.account || "");
       return;
     }
     const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
@@ -956,13 +1059,13 @@
     if (prevVal && sorted.some((m) => m.id === prevVal)) {
       select.value = prevVal;
     }
-    renderProbeAccountsDropdown();
+    renderProbeAccountsDropdown(prefs?.account || "");
   }
 
-  function renderProbeAccountsDropdown() {
+  function renderProbeAccountsDropdown(preferredAcc = "") {
     const select = $("#probe-account");
     if (!select) return;
-    const prevVal = select.value;
+    const prevVal = select.value || preferredAcc || "";
     const modelId = $("#probe-model")?.value || "";
     const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
     const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
@@ -990,11 +1093,14 @@
       btn.title = !detReady ? "Magpie 本地网关未连接" : !hasModels ? "暂无可校验的模型" : running ? "当前已有检测任务在运行" : "";
     }
 
-    const probe = state.runtime?.lastProbe;
+    const history = Array.isArray(state.runtime?.probeHistory) ? state.runtime.probeHistory : [];
+    const latestProbe = state.runtime?.lastProbe || history[0] || null;
+    const allProbes = latestProbe && !history.some((p) => p.id === latestProbe.id) ? [latestProbe, ...history] : history;
+    const probe = (selectedProbeId && allProbes.find((p) => p.id === selectedProbeId)) || latestProbe;
     const box = $("#probe-result");
     if (!box) return;
 
-    if (clearBtn) clearBtn.classList.toggle("hidden", !probe || isProbing);
+    if (clearBtn) clearBtn.classList.toggle("hidden", allProbes.length === 0 || isProbing);
 
     const sp = running?.sampleProgress;
     const elapsed = isProbing ? fmtElapsed(running?.startedAt) : "";
@@ -1093,9 +1199,34 @@
       ${samplesHtml}
     `;
 
+    const historyHtml =
+      allProbes.length > 1
+        ? `<div class="probe-history">
+            <div class="muted small">最近校验记录（点击切换对比，保留最近 10 条）</div>
+            ${allProbes
+              .map((h) => {
+                const hv = verdictMap[h.verdict] || verdictMap.error;
+                const active = probe && h.id === probe.id;
+                const pct = Number.isFinite(h.probability) ? ` · ${fmtPct(h.probability)}` : "";
+                const who = h.account ? ` · ${h.account}` : "";
+                return `
+                  <button type="button" class="probe-hist-row${active ? " active" : ""}" data-probe-select="${esc(h.id)}">
+                    <span class="row-gap">
+                      <span class="badge ${hv.cls}">${esc(hv.text)}</span>
+                      <span class="mono">${esc(h.model)}</span>
+                      <span class="muted">${esc(who)}${esc(h.prediction ? ` → ${h.prediction}${pct}` : "")}</span>
+                    </span>
+                    <span class="muted small">${esc(fmtAgo(h.at))}</span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>`
+        : "";
+
     box.innerHTML = isProbing
-      ? `${liveHtml}<div class="probe-stale"><div class="small muted">上一次校验结果（新校验完成后自动替换）：</div>${resultInner}</div>`
-      : resultInner;
+      ? `${liveHtml}<div class="probe-stale"><div class="small muted">上一次校验结果（新校验完成后自动替换）：</div>${resultInner}</div>${historyHtml}`
+      : `${resultInner}${historyHtml}`;
   }
 
   function renderRuntimeViews() {
@@ -1239,8 +1370,16 @@
     $("#btn-cancel-patrol").addEventListener("click", () => requestCancelCurrent($("#btn-cancel-patrol")));
 
     $("#probe-result")?.addEventListener("click", (e) => {
-      const btn = e.target.closest?.("[data-cancel-probe]");
-      if (btn) requestCancelCurrent(btn);
+      const cancelBtn = e.target.closest?.("[data-cancel-probe]");
+      if (cancelBtn) {
+        requestCancelCurrent(cancelBtn);
+        return;
+      }
+      const histBtn = e.target.closest?.("[data-probe-select]");
+      if (histBtn) {
+        selectedProbeId = histBtn.dataset.probeSelect || "";
+        renderProbe();
+      }
     });
 
     $("#btn-add-rule-toggle").addEventListener("click", () => {
@@ -1252,12 +1391,19 @@
     $("#new-rule-model").addEventListener("change", renderAccountCheckboxesForSelectedModel);
     $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
 
-    $("#probe-model")?.addEventListener("change", renderProbeAccountsDropdown);
+    $("#probe-model")?.addEventListener("change", () => {
+      renderProbeAccountsDropdown();
+      saveProbePrefs();
+    });
+    $("#probe-account")?.addEventListener("change", saveProbePrefs);
+    $("#probe-api")?.addEventListener("change", saveProbePrefs);
     $("#btn-run-probe")?.addEventListener("click", () => {
       const model = $("#probe-model")?.value;
       if (!model) return showToast("请先选择要校验的模型", "err");
       const account = $("#probe-account")?.value || "";
       const apiProto = $("#probe-api")?.value || "auto";
+      saveProbePrefs();
+      selectedProbeId = "";
       withButtonLoading($("#btn-run-probe"), "启动中…", async () => {
         try {
           await api("probe", { method: "POST", body: { model, account, api: apiProto } });
@@ -1268,6 +1414,7 @@
       });
     });
     $("#btn-clear-probe")?.addEventListener("click", () => {
+      selectedProbeId = "";
       withButtonLoading($("#btn-clear-probe"), "清除中…", async () => {
         try {
           await api("probe/clear", { method: "POST" });
@@ -1532,6 +1679,11 @@
         $$(".seg-btn[data-event-filter]").forEach((b) => b.classList.toggle("active", b === btn));
         renderEvents();
       });
+    });
+
+    $("#events-account-filter")?.addEventListener("change", (e) => {
+      eventAccountFilter = e.target.value || "";
+      renderEvents();
     });
 
     const triggerBankCheck = (btn) =>
