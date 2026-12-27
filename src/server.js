@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI } from "./config.js";
+import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI, writeFileAtomic } from "./config.js";
 import { NOTIFICATION_CHANNELS, testNotificationChannel } from "./notifier.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -139,15 +139,7 @@ function loadOrCreateAuthToken(dataDir) {
   const fresh = crypto.randomBytes(32).toString("hex");
   if (tokenPath) {
     try {
-      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-      const tmp = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
-      fs.renameSync(tmp, tokenPath);
-      try {
-        fs.chmodSync(tokenPath, 0o600);
-      } catch {
-        // chmod no-op on Windows
-      }
+      writeFileAtomic(tokenPath, `${fresh}\n`);
     } catch {
       // non-fatal; use in-memory token
     }
@@ -179,6 +171,29 @@ export async function startGuardServer({
     }
   };
   engine.on("update", onEngineUpdate);
+
+  let launchPending = false;
+  const ensureCanStartTask = async (res, corsHeaders) => {
+    if (engine.runningTask || launchPending) {
+      sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
+      return false;
+    }
+    launchPending = true;
+    try {
+      const fpHealth = await fpClient.checkHealth();
+      if (!fpHealth?.ok) {
+        sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
+        return false;
+      }
+      if (engine.runningTask) {
+        sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
+        return false;
+      }
+      return true;
+    } finally {
+      launchPending = false;
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -398,29 +413,21 @@ export async function startGuardServer({
         }
 
         if (pathname === "/api/patrol/run" && req.method === "POST") {
-          if (engine.runningTask) {
-            sendJson(res, 409, { error: "当前已有巡检或复测任务正在执行中，请稍候" }, corsHeaders);
-            return;
-          }
           const cfg = configStore.get();
           const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
           if (enabledRules.length === 0) {
-            sendJson(res, 400, { error: "请先在下方「监控目标规则」中添加并启用至少 1 条监控模型" }, corsHeaders);
+            sendJson(res, 400, { error: "请先在「监控规则」中添加并启用至少 1 条监控模型" }, corsHeaders);
             return;
           }
-          const fpHealth = await fpClient.checkHealth();
-          if (!fpHealth?.ok) {
-            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
-            return;
-          }
+          if (!(await ensureCanStartTask(res, corsHeaders))) return;
           if (typeof engine.resolvePatrolItems === "function") {
             const items = await engine.resolvePatrolItems(cfg);
             if (items.length === 0) {
-              sendJson(res, 400, { error: "当前监控规则下暂无「启用中」的在线账号可巡检（已熔断账号由下方冷却复测跟踪）" }, corsHeaders);
+              sendJson(res, 400, { error: "当前监控规则下暂无「启用中」的在线账号可巡检（已熔断账号由冷却复测跟踪）" }, corsHeaders);
               return;
             }
           }
-          engine.runPatrol({ trigger: "manual" }).catch((e) => console.warn(`[fingerprint-guard] Manual patrol error: ${e?.message || e}`));
+          engine.runPatrol({ trigger: "manual", skipHealthCheck: true }).catch((e) => console.warn(`[fingerprint-guard] Manual patrol error: ${e?.message || e}`));
           sendJson(res, 202, { ok: true, started: true }, corsHeaders);
           return;
         }
@@ -436,20 +443,13 @@ export async function startGuardServer({
             sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
             return;
           }
-          if (engine.runningTask) {
-            sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
-            return;
-          }
-          const fpHealth = await fpClient.checkHealth();
-          if (!fpHealth?.ok) {
-            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
-            return;
-          }
+          if (!(await ensureCanStartTask(res, corsHeaders))) return;
           engine
             .runProbeOnly({
               model: body.model.trim(),
               account: body.account ? String(body.account).trim() : "",
               api: body.api ? String(body.api).trim() : "auto",
+              skipHealthCheck: true,
             })
             .catch((e) => console.warn(`[fingerprint-guard] Quick probe error: ${e?.message || e}`));
           sendJson(res, 202, { ok: true, started: true }, corsHeaders);
@@ -468,18 +468,16 @@ export async function startGuardServer({
             sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
             return;
           }
-          if (engine.runningTask) {
-            sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
-            return;
-          }
-          const fpHealth = await fpClient.checkHealth();
-          if (!fpHealth?.ok) {
-            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
-            return;
-          }
+          if (!(await ensureCanStartTask(res, corsHeaders))) return;
           const provider = body.provider || (String(body.model).includes("/") ? String(body.model).split("/")[0] : "");
           engine
-            .runSingleCheckNow({ provider, account: body.account || "", model: String(body.model), allowFuse: body.allowFuse !== false })
+            .runSingleCheckNow({
+              provider,
+              account: body.account || "",
+              model: String(body.model),
+              allowFuse: body.allowFuse !== false,
+              skipHealthCheck: true,
+            })
             .catch((e) => console.warn(`[fingerprint-guard] Single check error: ${e?.message || e}`));
           sendJson(res, 202, { ok: true, started: true }, corsHeaders);
           return;

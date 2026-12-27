@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getDataDir } from "./config.js";
+import { getDataDir, writeFileAtomic } from "./config.js";
 
 const MAX_EVENTS = 500;
 const MAX_PROBES = 10;
@@ -29,10 +29,6 @@ export class StateStore {
     this.state = this.load();
   }
 
-  ensureDir() {
-    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
-  }
-
   load() {
     try {
       if (fs.existsSync(this.filePath)) {
@@ -56,22 +52,13 @@ export class StateStore {
   }
 
   save() {
-    this.ensureDir();
     if (this.state.events.length > MAX_EVENTS) {
       this.state.events = this.state.events.slice(0, MAX_EVENTS);
     }
     if (Array.isArray(this.state.probeHistory) && this.state.probeHistory.length > MAX_PROBES) {
       this.state.probeHistory = this.state.probeHistory.slice(0, MAX_PROBES);
     }
-
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
-    try {
-      fs.chmodSync(this.filePath, 0o600);
-    } catch {
-      // chmod is a no-op on Windows
-    }
+    writeFileAtomic(this.filePath, JSON.stringify(this.state, null, 2) + "\n");
   }
 
   addEvent(event) {

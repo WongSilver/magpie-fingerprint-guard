@@ -1,17 +1,13 @@
 import { EventEmitter } from "node:events";
-import fs from "node:fs";
+import { stripProviderPrefix } from "./config.js";
 import { sleepAbortable } from "./local-detector.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { scanUsageSpeed } from "./speed-watch.js";
 
+export { stripProviderPrefix };
+
 function norm(s) {
   return String(s || "").trim().toLowerCase();
-}
-
-export function stripProviderPrefix(modelId) {
-  const s = String(modelId || "").trim();
-  const idx = s.indexOf("/");
-  return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
 export function isModelMatch(expectedModel, prediction, predictionName = "", allowedPredictions = []) {
@@ -243,7 +239,7 @@ export class GuardEngine extends EventEmitter {
   }
 
   async ensureInitialRuleIfFirstRun() {
-    if (this.configStore.get().targets.length > 0 || fs.existsSync(this.configStore.filePath)) return;
+    if (this.configStore.get().targets.length > 0 || this.configStore.existsOnDisk()) return;
     try {
       const providers = await this.magpieClient.getSubscriptionProviders();
       const fpData = await this.fpClient.getModelsAndAccounts().catch(() => null);
@@ -887,12 +883,12 @@ export class GuardEngine extends EventEmitter {
     return items;
   }
 
-  async runPatrol({ trigger = "manual" } = {}) {
+  async runPatrol({ trigger = "manual", skipHealthCheck = false } = {}) {
     return this.enqueue(async () => {
       const cfg = this.configStore.get();
       const startedAt = Date.now();
 
-      if (typeof this.fpClient?.checkHealth === "function") {
+      if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) {
           const summary = { trigger, skipped: "gateway_unavailable", total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
@@ -983,9 +979,9 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  async runSingleCheckNow({ provider, account, model, allowFuse = true, trigger = "manual_single" }) {
+  async runSingleCheckNow({ provider, account, model, allowFuse = true, trigger = "manual_single", skipHealthCheck = false }) {
     return this.enqueue(async () => {
-      if (typeof this.fpClient?.checkHealth === "function") {
+      if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
       }
@@ -1050,9 +1046,9 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  async runProbeOnly({ model, account = "", api = "auto" }) {
+  async runProbeOnly({ model, account = "", api = "auto", skipHealthCheck = false }) {
     return this.enqueue(async () => {
-      if (typeof this.fpClient?.checkHealth === "function") {
+      if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
       }
@@ -1653,11 +1649,31 @@ export class GuardEngine extends EventEmitter {
     }
   }
 
+  cancelPendingRechecksForAccount(provider, account) {
+    const targetAcc = norm(account);
+    let changed = false;
+    for (const [key, item] of this.pendingRechecks.entries()) {
+      if (item.provider === provider && norm(item.account) === targetAcc) {
+        clearTimeout(item.timer);
+        this.pendingRechecks.delete(key);
+        changed = true;
+      }
+    }
+    for (const [key, entry] of Object.entries(this.stateStore.state.pendingRechecks || {})) {
+      if (entry?.provider === provider && norm(entry?.account) === targetAcc) {
+        delete this.stateStore.state.pendingRechecks[key];
+        changed = true;
+      }
+    }
+    if (changed) this.stateStore.save();
+  }
+
   async restoreAccount({ provider, agent, account }) {
     const subs = await this.magpieClient.getSubscriptionProviders();
     const pInfo = subs.find((p) => p.id === provider);
     await this.magpieClient.enableAccount({ agent: agent || pInfo?.agent || provider, user: account });
 
+    this.cancelPendingRechecksForAccount(provider, account);
     const fk = fuseKey(provider, account);
     if (this.stateStore.state.fusedAccounts[fk]) {
       this.stateStore.state.fusedAccounts[fk].restoredAt = new Date().toISOString();
@@ -1666,6 +1682,7 @@ export class GuardEngine extends EventEmitter {
     for (const [k, st] of Object.entries(this.stateStore.state.accountStates)) {
       if (st.provider === provider && norm(st.account) === norm(account)) {
         st.status = "restored";
+        st.recheckDueAt = null;
         st.consecutiveDegraded = 0;
         st.lastAlertAt = null;
         this.stateStore.state.accountStates[k] = st;
@@ -1688,6 +1705,7 @@ export class GuardEngine extends EventEmitter {
     const subs = await this.magpieClient.getSubscriptionProviders();
     const pInfo = subs.find((p) => p.id === provider);
     await this.magpieClient.disableAccount({ agent: agent || pInfo?.agent || provider, user: account, hours });
+    this.cancelPendingRechecksForAccount(provider, account);
     this.stateStore.addEvent({
       type: "account_paused_manual",
       level: "info",

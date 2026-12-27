@@ -226,22 +226,18 @@ export class MagpieClient {
     return json;
   }
 
+  makeHealth(data, err = null) {
+    const hasKey = Boolean(this.getWebKey());
+    return err
+      ? { ok: false, url: this.resolvedUrl || this.getCandidateUrls()[0] || "", error: err?.message || String(err), hasKey }
+      : { ok: true, url: this.resolvedUrl, providerCount: Array.isArray(data?.providers) ? data.providers.length : 0, hasKey };
+  }
+
   async checkHealth() {
     try {
-      const data = await this.api("GET", "/api/providers", { timeoutMs: 5000 });
-      return {
-        ok: true,
-        url: this.resolvedUrl,
-        providerCount: Array.isArray(data?.providers) ? data.providers.length : 0,
-        hasKey: Boolean(this.getWebKey()),
-      };
+      return this.makeHealth(await this.api("GET", "/api/providers", { timeoutMs: 5000 }));
     } catch (err) {
-      return {
-        ok: false,
-        url: this.resolvedUrl || this.getCandidateUrls()[0] || "",
-        error: err?.message || String(err),
-        hasKey: Boolean(this.getWebKey()),
-      };
+      return this.makeHealth(null, err);
     }
   }
 
@@ -355,22 +351,12 @@ export class MagpieClient {
         this.getQuotasMap().catch(() => new Map()),
       ]);
       return {
-        health: {
-          ok: true,
-          url: this.resolvedUrl,
-          providerCount: Array.isArray(data?.providers) ? data.providers.length : 0,
-          hasKey: Boolean(this.getWebKey()),
-        },
+        health: this.makeHealth(data),
         subscriptionProviders: this.parseSubscriptionProviders(data, quotasMap),
       };
     } catch (err) {
       return {
-        health: {
-          ok: false,
-          url: this.resolvedUrl || this.getCandidateUrls()[0] || "",
-          error: err?.message || String(err),
-          hasKey: Boolean(this.getWebKey()),
-        },
+        health: this.makeHealth(null, err),
         subscriptionProviders: [],
       };
     }

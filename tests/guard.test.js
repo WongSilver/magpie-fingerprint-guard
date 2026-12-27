@@ -907,10 +907,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
     eng1.stop();
 
     const stateStore2 = new StateStore(dir);
-    const eng2 = new GuardEngine({ configStore, stateStore: stateStore2, fpClient: {}, magpieClient: {} });
+    const eng2 = new GuardEngine({ configStore, stateStore: stateStore2, fpClient: {}, magpieClient: { getSubscriptionProviders: async () => [], enableAccount: async () => {} } });
     eng2.restorePendingRechecks();
     expect(eng2.pendingRechecks.size).toBe(1);
     expect(stateStore2.state.pendingRechecks["codex::stale@example.com::codex/gpt-6.3-astra"]).toBeUndefined();
+    await eng2.restoreAccount({ provider: "codex", account: "recheck@example.com" });
+    expect(eng2.pendingRechecks.size).toBe(0);
+    expect(Object.keys(stateStore2.state.pendingRechecks).length).toBe(0);
     eng2.stop();
 
     let quotaCalls = 0;
@@ -1025,6 +1028,30 @@ describe("Schedule window, HTTP server, and persistence", () => {
       mc.invalidateAuth();
       expect(mc.cookie).toBe("");
       expect(mc.resolvedUrl).toBe("");
+
+      // 7. Detector deadline timeout reports "failed" (not user "cancelled")
+      const timeoutDet = new LocalFingerprintDetector({
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        dataDir: dir,
+        generateChallengesImpl: () => [{ id: "c1", expected_count: 300, prompt: "p1" }],
+        requestSampleImpl: async () => {
+          await new Promise((r) => setTimeout(r, 1200));
+          return { state: "complete", text: "1", count: 1, expected_count: 300 };
+        },
+      });
+      timeoutDet.detector = { builtAt: "2026-12-22T00:00:00Z", analyze: () => ({ decision: "scored", results: [] }) };
+      timeoutDet.bankMeta = { builtAt: "2026-12-22T00:00:00Z", checkedAtMs: Date.now(), modelCount: 89, version: "a".repeat(64) };
+      timeoutDet.catalogCache = { at: Date.now(), url: "http://127.0.0.1:20801", apiKey: "", models: [{ id: "codex/gpt-6.3-astra", nativeEndpoints: ["/v1/responses"] }], accounts: [] };
+      const origSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, ms, ...rest) => origSetTimeout(fn, ms >= 1000 ? 40 : ms, ...rest);
+      try {
+        const timedJob = await timeoutDet.runSingleDetection({ model: "codex/gpt-6.3-astra", retryOnError: 0, deadlineSeconds: 30 });
+        expect(timedJob.state).toBe("failed");
+        expect(timedJob.results[0].error).toContain("时限");
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+        await timeoutDet.close();
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

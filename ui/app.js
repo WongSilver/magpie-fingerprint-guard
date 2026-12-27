@@ -377,33 +377,22 @@
     if (det?.ok) {
       if (bank?.updating) {
         pills.push(
-          `<span class="badge info" title="${esc(tr("正在从云端同步最新模型指纹库", "Syncing cloud model reference bank"))}"><span class="dot"></span>${esc(tr("指纹库同步中…", "Syncing bank…"))}</span>`,
+          `<span class="status-item info" title="${esc(tr("正在同步云端模型指纹库", "Syncing cloud reference bank"))}"><span class="dot"></span>${esc(tr("指纹库同步中…", "Syncing…"))}</span>`,
         );
       } else if (bank?.ready) {
-        const dTag = bank.builtAt ? ` (${fmtShortDate(bank.builtAt)})` : "";
-        const mTag = bank.modelCount ? tr(` ${bank.modelCount} 模型`, ` ${bank.modelCount} models`) : "";
+        const dTag = bank.builtAt ? ` · ${fmtShortDate(bank.builtAt)}` : "";
         pills.push(
-          `<span class="badge ok" title="${esc(tr(`内置 lmfpd-sdk v${det.sdkVersion || det.version} · 直连网关 ${det.url} · 构建于 ${bank.builtAt || "-"}`, `Built-in lmfpd-sdk v${det.sdkVersion || det.version} · Gateway ${det.url} · Built ${bank.builtAt || "-"}`))}"><span class="dot"></span>${esc(tr("指纹库", "Bank"))}${esc(mTag)}${esc(dTag)}</span>`,
+          `<span class="status-item ok" title="${esc(tr(`lmfpd-sdk v${det.sdkVersion || det.version} · 网关 ${det.url}${dTag}`, `lmfpd-sdk v${det.sdkVersion || det.version} · Gateway ${det.url}${dTag}`))}"><span class="dot"></span>${esc(tr(`${bank.modelCount || 0} 模型`, `${bank.modelCount || 0} models`))}</span>`,
         );
       } else {
-        pills.push(
-          `<span class="badge warn" title="${esc(tr("首次巡检或点击检查更新时将自动下载云端指纹库", "Downloads automatically on first run or Check Updates"))}"><span class="dot"></span>${esc(tr("指纹库待下载", "Bank pending"))}</span>`,
-        );
+        pills.push(`<span class="badge warn">${esc(tr("指纹库待下载", "Bank pending"))}</span>`);
       }
     } else {
-      pills.push(
-        `<span class="badge bad" title="${esc(det?.error || tr("未连接", "Disconnected"))}"><span class="dot"></span>${esc(tr("网关未连接", "Gateway offline"))}</span>`,
-      );
+      pills.push(`<span class="badge bad" title="${esc(det?.error || "")}">${esc(tr("网关离线", "Gateway offline"))}</span>`);
     }
 
-    if (mp?.ok) {
-      pills.push(
-        `<span class="badge ok" title="${esc(tr(`本机控制接口 ${mp.url}`, `Local Magpie control ${mp.url}`))}"><span class="dot"></span>${esc(tr("熔断控制就绪", "Fuse control ready"))}</span>`,
-      );
-    } else {
-      pills.push(
-        `<span class="badge warn" title="${esc(mp?.error || tr("未连接", "Disconnected"))}"><span class="dot"></span>${esc(tr("熔断控制未连", "Fuse control offline"))}</span>`,
-      );
+    if (!mp?.ok) {
+      pills.push(`<span class="badge warn" title="${esc(mp?.error || "")}">${esc(tr("熔断未连接", "Fuse offline"))}</span>`);
     }
     $("#health-pills").innerHTML = pills.join("");
 
@@ -590,7 +579,7 @@
                 <input type="checkbox" data-rule-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} />
                 <span>${esc(r.enabled ? tr("启用", "On") : tr("停用", "Off"))}</span>
               </label>
-              <button class="btn small danger" type="button" data-rule-del="${esc(r.id)}">${esc(tr("删除", "Delete"))}</button>
+              <button class="btn ghost danger small" type="button" data-rule-del="${esc(r.id)}">${esc(tr("删除", "Delete"))}</button>
             </div>
           </div>
         `;
@@ -700,12 +689,12 @@
 
         const fpReady = state.health?.detector?.ok !== false;
         const checkBtn = checkModel
-          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("立即检测", "Check"))}</button>`
+          ? `<button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("检测", "Check"))}</button>`
           : "";
 
         const toggleAccBtn = acc.enabled
-          ? `<button class="btn small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
-          : `<button class="btn small primary" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
+          ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
+          : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
         rows.push(`
           <div class="item-row">
@@ -715,7 +704,7 @@
                 <span class="acc-plan">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
                 ${primaryBadge}
               </div>
-              <div class="item-metrics">
+              <div class="item-meta">
                 ${metrics.join('<span class="sep">·</span>')}
               </div>
               ${showNote ? `<div class="item-note">${esc(tx(latest.lastReason))}</div>` : ""}
@@ -767,11 +756,11 @@
               <span class="acc-plan">${esc(tr("API 通道", "API"))}</span>
               ${badge}
             </div>
-            <div class="item-metrics">${metrics.join('<span class="sep">·</span>')}</div>
+            <div class="item-meta">${metrics.join('<span class="sep">·</span>')}</div>
             ${showNote ? `<div class="item-note">${esc(tx(latest.lastReason))}</div>` : ""}
           </div>
           <div class="item-actions">
-            <button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("立即检测", "Check"))}</button>
+            <button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("检测", "Check"))}</button>
           </div>
         </div>
       `);
@@ -870,6 +859,28 @@
     }
   }
 
+  const NOTIFY_CHANNEL_IDS = ["dingtalk", "wecom", "feishu", "telegram", "discord", "bark", "webhook"];
+
+  function renderNotifyBadges() {
+    const n = state.config?.notifications;
+    if (!n) return;
+    for (const id of NOTIFY_CHANNEL_IDS) {
+      const b = $(`#status-${id}`);
+      if (!b) continue;
+      const ch = n[id];
+      if (ch?.enabled && ch?._configured) {
+        b.className = "badge ok";
+        b.textContent = tr("已启用", "Active");
+      } else if (ch?._configured) {
+        b.className = "badge info";
+        b.textContent = tr("已配未启用", "Saved (off)");
+      } else {
+        b.className = "badge muted";
+        b.textContent = tr("未配置", "Not set");
+      }
+    }
+  }
+
   function fillNotifyForm() {
     const n = state.config?.notifications;
     if (!n) return;
@@ -877,73 +888,45 @@
     $("#cfg-notify-fp").checked = n.notifyOnFalsePositive;
     $("#cfg-notify-error").checked = n.notifyOnError;
 
-    const setBadge = (id, enabled, configured) => {
-      const b = $(id);
-      if (enabled && configured) {
-        b.className = "badge ok";
-        b.textContent = tr("已启用", "Active");
-      } else if (configured) {
-        b.className = "badge info";
-        b.textContent = tr("已配未启用", "Saved (off)");
-      } else {
-        b.className = "badge muted";
-        b.textContent = tr("未配置", "Not set");
-      }
-    };
-
     $("#ntf-dt-enabled").checked = n.dingtalk.enabled;
     $("#ntf-dt-webhook").value = n.dingtalk.webhook || "";
     $("#ntf-dt-secret").value = n.dingtalk.secret || "";
     $("#ntf-dt-mobiles").value = n.dingtalk.atMobiles || "";
     $("#ntf-dt-atall").checked = n.dingtalk.atAll;
-    setBadge("#status-dingtalk", n.dingtalk.enabled, n.dingtalk._configured);
 
     $("#ntf-wc-enabled").checked = n.wecom.enabled;
     $("#ntf-wc-webhook").value = n.wecom.webhook || "";
-    setBadge("#status-wecom", n.wecom.enabled, n.wecom._configured);
 
     $("#ntf-fs-enabled").checked = n.feishu.enabled;
     $("#ntf-fs-webhook").value = n.feishu.webhook || "";
     $("#ntf-fs-secret").value = n.feishu.secret || "";
-    setBadge("#status-feishu", n.feishu.enabled, n.feishu._configured);
 
     $("#ntf-tg-enabled").checked = Boolean(n.telegram?.enabled);
     $("#ntf-tg-token").value = n.telegram?.botToken || "";
     $("#ntf-tg-chatid").value = n.telegram?.chatId || "";
     $("#ntf-tg-apibase").value = n.telegram?.apiBase || "";
-    setBadge("#status-telegram", Boolean(n.telegram?.enabled), Boolean(n.telegram?._configured));
 
     $("#ntf-dc-enabled").checked = Boolean(n.discord?.enabled);
     $("#ntf-dc-webhook").value = n.discord?.webhook || "";
-    setBadge("#status-discord", Boolean(n.discord?.enabled), Boolean(n.discord?._configured));
 
     $("#ntf-bk-enabled").checked = Boolean(n.bark?.enabled);
     $("#ntf-bk-server").value = n.bark?.server || "https://api.day.app";
     $("#ntf-bk-key").value = n.bark?.deviceKey || "";
     $("#ntf-bk-group").value = n.bark?.group || "FingerprintGuard";
-    setBadge("#status-bark", Boolean(n.bark?.enabled), Boolean(n.bark?._configured));
 
     $("#ntf-wh-enabled").checked = n.webhook.enabled;
     $("#ntf-wh-url").value = n.webhook.url || "";
     $("#ntf-wh-secret").value = n.webhook.secret || "";
     $("#ntf-wh-headers").value = n.webhook.headersJson || "";
-    setBadge("#status-webhook", n.webhook.enabled, n.webhook._configured);
+
+    renderNotifyBadges();
 
     if (!channelsInitialized) {
       channelsInitialized = true;
-      const entries = [
-        ["dingtalk", n.dingtalk?.enabled || n.dingtalk?._configured],
-        ["wecom", n.wecom?.enabled || n.wecom?._configured],
-        ["feishu", n.feishu?.enabled || n.feishu?._configured],
-        ["telegram", n.telegram?.enabled || n.telegram?._configured],
-        ["discord", n.discord?.enabled || n.discord?._configured],
-        ["bark", n.bark?.enabled || n.bark?._configured],
-        ["webhook", n.webhook?.enabled || n.webhook?._configured],
-      ];
-      const anyConfigured = entries.some(([, active]) => active);
-      for (const [id, active] of entries) {
+      const anyConfigured = NOTIFY_CHANNEL_IDS.some((id) => n[id]?.enabled || n[id]?._configured);
+      for (const id of NOTIFY_CHANNEL_IDS) {
         const card = $(`#card-${id}`);
-        if (card) card.open = Boolean(active || (!anyConfigured && id === "dingtalk"));
+        if (card) card.open = Boolean(n[id]?.enabled || n[id]?._configured || (!anyConfigured && id === "dingtalk"));
       }
     }
   }
@@ -1009,24 +992,28 @@
       .join("");
   }
 
-  function populateAddRuleDropdown() {
-    const select = $("#new-rule-model");
+  function renderModelOptions(select) {
     const models = state.catalog?.models || [];
     if (models.length === 0) {
-      select.innerHTML = `<option value="">${esc(tr("未获取到模型（请检查 Magpie 网关连接）", "No models found (check Magpie gateway)"))}</option>`;
-      return;
+      select.innerHTML = `<option value="">${esc(tr("未获取到模型（请检查网关连接）", "No models found (check gateway)"))}</option>`;
+      return [];
     }
     const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
     const sorted = [...models].sort((a, b) => {
       const sa = subIds.has(a.provider) ? 0 : 1;
       const sb = subIds.has(b.provider) ? 0 : 1;
-      if (sa !== sb) return sa - sb;
-      return String(a.id).localeCompare(String(b.id));
+      return sa !== sb ? sa - sb : String(a.id).localeCompare(String(b.id));
     });
     select.innerHTML = sorted
       .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.name ? ` (${esc(m.name)})` : ""}</option>`)
       .join("");
-    renderAccountCheckboxesForSelectedModel();
+    return sorted;
+  }
+
+  function populateAddRuleDropdown() {
+    if (renderModelOptions($("#new-rule-model")).length > 0) {
+      renderAccountCheckboxesForSelectedModel();
+    }
   }
 
   function renderAccountCheckboxesForSelectedModel() {
@@ -1065,22 +1052,11 @@
       if (prefs?.api && $("#probe-api")) $("#probe-api").value = prefs.api;
     }
     const prevVal = select.value || prefs?.model || "";
-    const models = state.catalog?.models || [];
-    if (models.length === 0) {
-      select.innerHTML = `<option value="">${esc(tr("未获取到模型（请检查 Magpie 网关连接）", "No models found (check Magpie gateway)"))}</option>`;
+    const sorted = renderModelOptions(select);
+    if (sorted.length === 0) {
       renderProbeAccountsDropdown(prefs?.account || "");
       return;
     }
-    const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
-    const sorted = [...models].sort((a, b) => {
-      const sa = subIds.has(a.provider) ? 0 : 1;
-      const sb = subIds.has(b.provider) ? 0 : 1;
-      if (sa !== sb) return sa - sb;
-      return String(a.id).localeCompare(String(b.id));
-    });
-    select.innerHTML = sorted
-      .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.name ? ` (${esc(m.name)})` : ""}</option>`)
-      .join("");
     if (pendingActionProvider) {
       const match = sorted.find((m) => m.provider === pendingActionProvider);
       if (match) select.value = match.id;
@@ -1123,7 +1099,7 @@
         ? running?.cancelling
           ? tr("正在取消…", "Cancelling…")
           : tr("校验中…", "Probing…")
-        : tr("开始单次校验", "Run Probe");
+        : tr("开始校验", "Run Probe");
       btn.title = !detReady
         ? tr("Magpie 本地网关未连接", "Local gateway offline")
         : !hasModels
@@ -1169,7 +1145,7 @@
     }
 
     if (!probe) {
-      box.innerHTML = `<div class="empty">${esc(tr("选择模型后点击「开始单次校验」。", "Choose a model and click Run Probe."))}</div>`;
+      box.innerHTML = `<div class="empty">${esc(tr("选择模型后点击「开始校验」。", "Choose a model and click Run Probe."))}</div>`;
       return;
     }
 
@@ -1359,6 +1335,7 @@
       if (state.config) {
         renderAll(false);
         syncPolicyVisualStates();
+        renderNotifyBadges();
       }
     });
 
@@ -1887,6 +1864,8 @@
   window.guardBridge?.onLang?.((lang) => {
     if (window.guardI18n?.setLang(lang, { manual: false }) && state.config) {
       renderAll(false);
+      syncPolicyVisualStates();
+      renderNotifyBadges();
     }
   });
   window.guardBridge?.onAction?.((action) => {

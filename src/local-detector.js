@@ -10,7 +10,7 @@ import {
   loadDetector,
   requestSample,
 } from "../vendor/lmfpd-sdk/index.js";
-import { getDataDir } from "./config.js";
+import { getDataDir, stripProviderPrefix } from "./config.js";
 
 export const SDK_VERSION = "0.4.0";
 export const BANK_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -370,7 +370,7 @@ class ScopedGatewayProxy {
       if (respModel) {
         entry.provenance.model = respModel;
         const expectedProv = entry.model.includes("/") ? entry.model.split("/")[0] : "";
-        const expectedBare = entry.model.includes("/") ? entry.model.slice(entry.model.indexOf("/") + 1) : entry.model;
+        const expectedBare = stripProviderPrefix(entry.model);
         const fullFromHeaders = respProvider && !respModel.includes("/") ? `${respProvider}/${respModel}` : respModel;
         if (
           respModel !== entry.model &&
@@ -915,9 +915,7 @@ export class LocalFingerprintDetector {
       const route = routeData?.route ?? routeData;
       if (typeof route?.model === "string" && route.model) {
         provenance.model ??= route.model;
-        const reqBare = provenance.requestedModel.includes("/")
-          ? provenance.requestedModel.slice(provenance.requestedModel.indexOf("/") + 1)
-          : provenance.requestedModel;
+        const reqBare = stripProviderPrefix(provenance.requestedModel);
         if (route.model !== provenance.requestedModel && route.model !== reqBare) {
           provenance.mismatch = true;
         }
@@ -999,10 +997,11 @@ export class LocalFingerprintDetector {
 
       for (let attempt = 0; attempt <= perSampleMaxRetries; attempt++) {
         if (combinedSignal.aborted || Date.now() >= deadlineMs) {
+          const isUserCancel = Boolean(signal?.aborted);
           samples[idx] = {
             ...samples[idx],
-            state: "cancelled",
-            error: deadlineController.signal.aborted || Date.now() >= deadlineMs ? "检测超过设定时限" : "已取消",
+            state: isUserCancel ? "cancelled" : "failed",
+            error: isUserCancel ? "已取消" : "检测超过设定时限",
           };
           return;
         }
@@ -1011,7 +1010,12 @@ export class LocalFingerprintDetector {
           try {
             await sleepAbortable(sampleRetryDelayMs, combinedSignal);
           } catch {
-            samples[idx] = { ...samples[idx], state: "cancelled", error: "已取消" };
+            const isUserCancel = Boolean(signal?.aborted);
+            samples[idx] = {
+              ...samples[idx],
+              state: isUserCancel ? "cancelled" : "failed",
+              error: isUserCancel ? "已取消" : "检测超过设定时限",
+            };
             return;
           }
         }
@@ -1042,8 +1046,10 @@ export class LocalFingerprintDetector {
           lastProv = { ...routeEntry.provenance };
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
         } catch (err) {
+          const isUserCancel = Boolean(signal?.aborted);
+          const isTimeout = !isUserCancel && (deadlineController.signal.aborted || Date.now() >= deadlineMs);
           lastSample = {
-            state: combinedSignal.aborted ? "cancelled" : "failed",
+            state: isUserCancel ? "cancelled" : "failed",
             text: "",
             raw_text: "",
             count: 0,
@@ -1051,7 +1057,7 @@ export class LocalFingerprintDetector {
             first_byte_ms: null,
             response_model: null,
             response_id: null,
-            error: err?.message || String(err),
+            error: isUserCancel ? "已取消" : isTimeout ? "检测超过设定时限" : err?.message || String(err),
           };
           lastProv = { ...routeEntry.provenance };
         } finally {
@@ -1079,8 +1085,8 @@ export class LocalFingerprintDetector {
       clearTimeout(deadlineTimer);
     }
 
-    const cancelled = signal?.aborted || samples.some((s) => s.state === "cancelled");
-    const timedOut = deadlineController.signal.aborted && !signal?.aborted;
+    const cancelled = Boolean(signal?.aborted);
+    const timedOut = !cancelled && deadlineController.signal.aborted;
     const mismatch = provenanceList.some((p) => p?.mismatch);
     const scoreable = samples.filter((s) => s.state === "complete" || (!strict && s.state === "truncated"));
     const strictInvalid = Boolean(strict) && (samples.length !== 3 || samples.some((s) => s.state !== "complete"));

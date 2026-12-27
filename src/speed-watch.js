@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stripProviderPrefix } from "./config.js";
 
 export function defaultUsageLogPath() {
   return process.env.MAGPIE_USAGE_LOG || path.join(os.homedir(), ".config", "magpie", "usage.jsonl");
@@ -35,12 +36,6 @@ export function readTailLines(filePath, maxBytes = 4 * 1024 * 1024) {
   }
 }
 
-function stripModelPrefix(s) {
-  const clean = String(s || "").trim();
-  const idx = clean.indexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
-}
-
 export function analyzeUsageTail(
   lines,
   {
@@ -70,7 +65,7 @@ export function analyzeUsageTail(
 
     const provider = String(rec.provider || "").trim();
     const account = String(rec.providerAccount || "").trim();
-    const modelBase = stripModelPrefix(rec.req || rec.model || "");
+    const modelBase = stripProviderPrefix(rec.req || rec.model || "");
     if (!provider || !account || !modelBase) continue;
 
     const accLower = account.toLowerCase();
@@ -92,7 +87,7 @@ export function analyzeUsageTail(
     if (tMs > b.lastAtMs) b.lastAtMs = tMs;
 
     const isRecent = tMs >= recentCutoff;
-    const served = stripModelPrefix(rec.served || "");
+    const served = stripProviderPrefix(rec.served || "");
     if (isRecent && served && served.toLowerCase() !== modelLower) {
       b.recentMoved++;
       b.movedTo = served;

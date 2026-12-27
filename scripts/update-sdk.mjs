@@ -133,7 +133,7 @@ async function main() {
     // Update fallback placeholder text in ui/index.html
     if (fs.existsSync(UI_INDEX_PATH)) {
       const html = fs.readFileSync(UI_INDEX_PATH, "utf8");
-      const nextHtml = html.replace(/内置 lmfpd-sdk v[0-9.a-z-]+/g, `内置 lmfpd-sdk v${target}`);
+      const nextHtml = html.replace(/lmfpd-sdk v[0-9.a-z-]+/g, `lmfpd-sdk v${target}`);
       fs.writeFileSync(UI_INDEX_PATH, nextHtml);
     }
 

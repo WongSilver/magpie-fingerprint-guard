@@ -14,6 +14,24 @@ export function getDataDir(customDir) {
   return path.join(os.homedir(), ".config", "magpie", "fingerprint-guard");
 }
 
+export function stripProviderPrefix(modelId) {
+  const s = String(modelId || "").trim();
+  const idx = s.indexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export function writeFileAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // chmod is a no-op on Windows
+  }
+}
+
 export function createDefaultConfig() {
   return {
     schedule: {
@@ -324,9 +342,7 @@ export function sanitizeConfigForUI(cfg) {
   const mask = (v) => (v ? MASKED_PLACEHOLDER : "");
 
   clone.connection.gatewayApiKey = mask(clone.connection.gatewayApiKey);
-  clone.connection._hasGatewayApiKey = Boolean(cfg.connection.gatewayApiKey);
   clone.connection.magpieWebKey = mask(clone.connection.magpieWebKey);
-  clone.connection._hasMagpieWebKey = Boolean(cfg.connection.magpieWebKey);
 
   const n = clone.notifications;
   const rn = cfg.notifications;
@@ -364,10 +380,6 @@ export class ConfigStore {
     this.config = this.load();
   }
 
-  ensureDir() {
-    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
-  }
-
   existsOnDisk() {
     return fs.existsSync(this.filePath);
   }
@@ -389,15 +401,7 @@ export class ConfigStore {
 
   save(patch) {
     this.config = normalizeConfig(patch, this.config);
-    this.ensureDir();
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
-    try {
-      fs.chmodSync(this.filePath, 0o600);
-    } catch {
-      // chmod is a no-op on Windows
-    }
+    writeFileAtomic(this.filePath, JSON.stringify(this.config, null, 2) + "\n");
     return this.config;
   }
 }

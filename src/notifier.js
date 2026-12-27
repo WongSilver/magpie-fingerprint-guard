@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { stripProviderPrefix } from "./config.js";
 
 export const NOTIFICATION_CHANNELS = ["dingtalk", "wecom", "feishu", "telegram", "discord", "bark", "webhook"];
 
@@ -40,12 +41,6 @@ export function fmtBeijingTime(iso, { dateOnly = false } = {}) {
   } catch {
     return String(iso || "");
   }
-}
-
-function stripPrefix(model) {
-  const s = String(model || "");
-  const i = s.indexOf("/");
-  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 function escapeHtml(s) {
@@ -134,7 +129,7 @@ export function buildNotificationContent(event) {
     : event.providerName || event.provider || "";
   if (who) lines.push(`**账号**：${who}`);
 
-  const expected = stripPrefix(event.model);
+  const expected = stripProviderPrefix(event.model);
   if (event.prediction) {
     const confText =
       event.firstCheck && event.secondCheck
