@@ -2,6 +2,9 @@
   const pending = new Map();
   let seq = 0;
 
+  const langListeners = [];
+  const actionListeners = [];
+
   function applyTheme(t) {
     if (!t || typeof t !== "object") return;
     const root = document.documentElement;
@@ -9,7 +12,10 @@
       root.dataset.theme = t.dark ? "dark" : "light";
       root.style.colorScheme = t.dark ? "dark" : "light only";
     }
-    if (t.lang) root.lang = t.lang;
+    if (t.lang) {
+      root.lang = t.lang;
+      for (const fn of langListeners) fn(String(t.lang));
+    }
     root.toggleAttribute("data-magpie-wall", Boolean(t.wall));
     for (const [k, v] of Object.entries(t.tokens || {})) {
       root.style.setProperty("--magpie-" + k, v);
@@ -50,6 +56,10 @@
       applyTheme(msg.data);
       return;
     }
+    if (msg.event === "action" && msg.data) {
+      for (const fn of actionListeners) fn(msg.data);
+      return;
+    }
     if (msg.id && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
@@ -75,5 +85,9 @@
       .catch(() => null);
   }
 
-  window.guardBridge = { ready };
+  window.guardBridge = {
+    ready,
+    onLang: (fn) => langListeners.push(fn),
+    onAction: (fn) => actionListeners.push(fn),
+  };
 })();

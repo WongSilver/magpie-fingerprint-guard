@@ -871,9 +871,14 @@ describe("Schedule window, HTTP server, and persistence", () => {
       });
       expect((await bankRes.json()).modelCount).toBe(90);
 
-      const html = await (await fetch(`http://127.0.0.1:${srv.port}/?theme=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E`)).text();
+      const html = await (await fetch(`http://127.0.0.1:${srv.port}/?theme=%3C/script%3E%3Cscript%3Ealert(1)%3C/script%3E&lang=en&provider=codex`)).text();
       expect(html).not.toContain("alert(1)");
       expect(html).not.toContain("__GUARD_VERSION__");
+      expect(html).toContain('"lang":"en"');
+      expect(html).toContain('"provider":"codex"');
+      const badProvHtml = await (await fetch(`http://127.0.0.1:${srv.port}/?provider=../bad`)).text();
+      expect(badProvHtml).toContain('"provider":""');
+      expect((await fetch(`http://127.0.0.1:${srv.port}/i18n.js`)).status).toBe(200);
     } finally {
       engine.stop();
       await srv.close();

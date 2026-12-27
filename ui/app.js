@@ -1,6 +1,9 @@
 (() => {
   const boot = window.__GUARD_BOOT__ || {};
   const TOKEN = boot.token || "";
+  const tr = (zh, en) => (window.guardI18n?.isEn() ? en : zh);
+  const tx = (s) => (window.guardI18n ? window.guardI18n.tx(s) : String(s ?? ""));
+  let pendingActionProvider = boot.provider || "";
 
   let state = {
     version: boot.version || "0.1.0",
@@ -80,7 +83,7 @@
 
   function showToast(msg, kind = "") {
     const el = $("#toast");
-    el.textContent = msg;
+    el.textContent = tx(msg);
     el.className = "toast" + (kind ? " " + kind : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
@@ -89,7 +92,7 @@
   function fmtTime(iso) {
     if (!iso) return "-";
     try {
-      return new Date(iso).toLocaleString("zh-CN", { hour12: false });
+      return new Date(iso).toLocaleString(tr("zh-CN", "en-US"), { hour12: false });
     } catch {
       return String(iso);
     }
@@ -100,11 +103,11 @@
     const t = Date.parse(iso);
     if (!Number.isFinite(t)) return "-";
     const elapsedSec = Math.round((Date.now() - t) / 1000);
-    if (elapsedSec < 60) return "刚刚";
+    if (elapsedSec < 60) return tr("刚刚", "just now");
     const min = Math.round(elapsedSec / 60);
-    if (min < 60) return `${min} 分钟前`;
+    if (min < 60) return tr(`${min} 分钟前`, `${min}m ago`);
     const hr = (min / 60).toFixed(1);
-    return `${hr} 小时前`;
+    return tr(`${hr} 小时前`, `${hr}h ago`);
   }
 
   function fmtCountdown(iso) {
@@ -112,12 +115,12 @@
     const t = Date.parse(iso);
     if (!Number.isFinite(t)) return "-";
     const remainSec = Math.round((t - Date.now()) / 1000);
-    if (remainSec <= 5) return "即将执行";
-    if (remainSec < 60) return `${remainSec} 秒后`;
+    if (remainSec <= 5) return tr("即将执行", "soon");
+    if (remainSec < 60) return tr(`${remainSec} 秒后`, `in ${remainSec}s`);
     const min = Math.round(remainSec / 60);
-    if (min < 60) return `${min} 分钟后`;
+    if (min < 60) return tr(`${min} 分钟后`, `in ${min}m`);
     const hr = (min / 60).toFixed(1);
-    return `${hr} 小时后`;
+    return tr(`${hr} 小时后`, `in ${hr}h`);
   }
 
   function fmtPct(prob) {
@@ -200,7 +203,11 @@
     try {
       res = await fetch(`./api/${pathname}`, opts);
     } catch (err) {
-      throw new Error(err?.name === "AbortError" ? "请求超时，请检查与服务的连接" : "无法连接指纹哨兵服务，正在自动重连");
+      throw new Error(
+        err?.name === "AbortError"
+          ? tr("请求超时，请检查与服务的连接", "Request timed out; check service connection")
+          : tr("无法连接指纹哨兵服务，正在自动重连", "Cannot reach Fingerprint Guard service; reconnecting…"),
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -210,11 +217,11 @@
         authReloaded = true;
         location.reload();
       }
-      throw new Error("认证已更新，正在重新加载页面");
+      throw new Error(tr("认证已更新，正在重新加载页面", "Session updated; reloading…"));
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+      throw new Error(data.error || tr(`请求失败 (HTTP ${res.status})`, `Request failed (HTTP ${res.status})`));
     }
     return data;
   }
@@ -227,8 +234,8 @@
       return;
     }
     el.innerHTML =
-      `<span>⚠️ 与指纹哨兵服务的实时连接已中断，正在后台自动重连（期间自动切换为定时刷新）…</span>` +
-      `<button class="btn small" type="button" data-reconnect-sse="1">立即重连</button>`;
+      `<span>${esc(tr("⚠️ 与指纹哨兵服务的实时连接已中断，正在后台自动重连（期间自动切换为定时刷新）…", "⚠️ Live connection interrupted; reconnecting in background (polling fallback active)…"))}</span>` +
+      `<button class="btn small" type="button" data-reconnect-sse="1">${esc(tr("立即重连", "Reconnect"))}</button>`;
     el.classList.remove("hidden");
   }
 
@@ -345,9 +352,9 @@
       return true;
     } catch (err) {
       if (!bootstrapLoadedOnce) {
-        const errHtml = `<div class="empty">加载失败：${esc(err.message)} <button class="btn small" type="button" data-retry-boot="1" style="margin-left:8px;">重试加载</button></div>`;
+        const errHtml = `<div class="empty">${esc(tr("加载失败：", "Load failed: "))}${esc(tx(err.message))} <button class="btn small" type="button" data-retry-boot="1" style="margin-left:8px;">${esc(tr("重试加载", "Retry"))}</button></div>`;
         if ($("#accounts-list")) $("#accounts-list").innerHTML = errHtml;
-        if ($("#rules-list")) $("#rules-list").innerHTML = `<div class="empty">等待连接恢复…</div>`;
+        if ($("#rules-list")) $("#rules-list").innerHTML = `<div class="empty">${esc(tr("等待连接恢复…", "Waiting for connection…"))}</div>`;
       }
       if (!silent) showToast(err.message, "err");
       return false;
@@ -370,32 +377,32 @@
     if (det?.ok) {
       if (bank?.updating) {
         pills.push(
-          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>指纹库同步中…</span>`,
+          `<span class="badge info" title="${esc(tr("正在从云端同步最新模型指纹库", "Syncing cloud model reference bank"))}"><span class="dot"></span>${esc(tr("指纹库同步中…", "Syncing bank…"))}</span>`,
         );
       } else if (bank?.ready) {
         const dTag = bank.builtAt ? ` (${fmtShortDate(bank.builtAt)})` : "";
-        const mTag = bank.modelCount ? ` ${bank.modelCount} 模型` : "";
+        const mTag = bank.modelCount ? tr(` ${bank.modelCount} 模型`, ` ${bank.modelCount} models`) : "";
         pills.push(
-          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(det.sdkVersion || det.version)} · 直连网关 ${esc(det.url)} · 构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>指纹库${esc(mTag)}${esc(dTag)}</span>`,
+          `<span class="badge ok" title="${esc(tr(`内置 lmfpd-sdk v${det.sdkVersion || det.version} · 直连网关 ${det.url} · 构建于 ${bank.builtAt || "-"}`, `Built-in lmfpd-sdk v${det.sdkVersion || det.version} · Gateway ${det.url} · Built ${bank.builtAt || "-"}`))}"><span class="dot"></span>${esc(tr("指纹库", "Bank"))}${esc(mTag)}${esc(dTag)}</span>`,
         );
       } else {
         pills.push(
-          `<span class="badge warn" title="首次巡检或点击检查更新时将自动下载云端指纹库"><span class="dot"></span>指纹库待下载</span>`,
+          `<span class="badge warn" title="${esc(tr("首次巡检或点击检查更新时将自动下载云端指纹库", "Downloads automatically on first run or Check Updates"))}"><span class="dot"></span>${esc(tr("指纹库待下载", "Bank pending"))}</span>`,
         );
       }
     } else {
       pills.push(
-        `<span class="badge bad" title="${esc(det?.error || "未连接")}"><span class="dot"></span>网关未连接</span>`,
+        `<span class="badge bad" title="${esc(det?.error || tr("未连接", "Disconnected"))}"><span class="dot"></span>${esc(tr("网关未连接", "Gateway offline"))}</span>`,
       );
     }
 
     if (mp?.ok) {
       pills.push(
-        `<span class="badge ok" title="本机控制接口 ${esc(mp.url)}"><span class="dot"></span>熔断控制就绪</span>`,
+        `<span class="badge ok" title="${esc(tr(`本机控制接口 ${mp.url}`, `Local Magpie control ${mp.url}`))}"><span class="dot"></span>${esc(tr("熔断控制就绪", "Fuse control ready"))}</span>`,
       );
     } else {
       pills.push(
-        `<span class="badge warn" title="${esc(mp?.error || "未连接")}"><span class="dot"></span>熔断控制未连</span>`,
+        `<span class="badge warn" title="${esc(mp?.error || tr("未连接", "Disconnected"))}"><span class="dot"></span>${esc(tr("熔断控制未连", "Fuse control offline"))}</span>`,
       );
     }
     $("#health-pills").innerHTML = pills.join("");
@@ -403,26 +410,30 @@
     const bankLine = $("#bank-info-line");
     if (bankLine) {
       if (bank?.updating) {
-        bankLine.textContent = `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在同步云端指纹库…`;
+        bankLine.textContent = tr(`lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在同步云端指纹库…`, `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · Syncing cloud bank…`);
       } else if (bank?.ready) {
-        bankLine.textContent = `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} 模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`;
+        bankLine.textContent = tr(
+          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} 模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`,
+          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} models · Built ${fmtShortDate(bank.builtAt) || "-"}`,
+        );
       } else if (bank?.error) {
-        bankLine.textContent = `指纹库同步失败：${bank.error}`;
+        bankLine.textContent = tr(`指纹库同步失败：${bank.error}`, `Bank sync failed: ${bank.error}`);
       } else {
-        bankLine.textContent = `lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载`;
+        bankLine.textContent = tr(`lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载`, `lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · Not downloaded`);
       }
     }
 
     const missBanner = $("#missing-fp-banner");
     if (det && !det.ok) {
-      missBanner.innerHTML =
-        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。` +
-        `请确认 Magpie 网关正在运行，或在「巡检与熔断策略 → 高级连接」核对网关地址后点击右上角「刷新」。`;
+      missBanner.innerHTML = tr(
+        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。请确认 Magpie 网关正在运行，或在「巡检与熔断策略 → 高级连接」核对网关地址后点击右上角「刷新」。`,
+        `⚠️ <strong>Cannot reach local Magpie gateway</strong> (${esc(det.error || det.url)}). Check that Magpie is running or verify the Gateway URL under Policy → Advanced, then click Refresh.`,
+      );
       missBanner.classList.remove("hidden");
     } else if (bank?.error && !bank?.ready) {
       missBanner.innerHTML =
-        `<span>⚠️ <strong>云端指纹库下载失败</strong>：${esc(bank.error)}（将自动尝试 lm.ikale.io 与国内 jsdmirror 镜像）。</span>` +
-        `<button class="btn small" type="button" data-retry-bank="1">重试下载指纹库</button>`;
+        `<span>⚠️ <strong>${esc(tr("云端指纹库下载失败", "Cloud reference bank download failed"))}</strong>: ${esc(bank.error)}</span>` +
+        `<button class="btn small" type="button" data-retry-bank="1">${esc(tr("重试下载指纹库", "Retry Download"))}</button>`;
       missBanner.classList.remove("hidden");
     } else {
       missBanner.classList.add("hidden");
@@ -439,10 +450,10 @@
     if (!run) {
       banner.classList.add("hidden");
       btnRun.disabled = !fpReady;
-      btnRun.title = fpReady ? "" : "Magpie 本地网关未连接";
+      btnRun.title = fpReady ? "" : tr("Magpie 本地网关未连接", "Local Magpie gateway offline");
       btnCancel.classList.add("hidden");
       btnCancel.disabled = false;
-      btnCancel.textContent = "取消任务";
+      btnCancel.textContent = tr("取消任务", "Cancel");
       syncElapsedTicker();
       return;
     }
@@ -450,28 +461,31 @@
     btnRun.disabled = true;
     btnCancel.classList.remove("hidden");
     btnCancel.disabled = Boolean(run.cancelling);
-    btnCancel.textContent = run.cancelling ? "正在取消…" : "取消任务";
+    btnCancel.textContent = run.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消任务", "Cancel");
     const labelMap = {
-      scheduled_patrol: "定时巡检中",
-      manual_patrol: "手动巡检中",
-      single_check: "单目标检测中",
-      probe_only: "单次校验中（纯看结果）",
-      speed_triggered_check: "速度异常触发精测中",
-      cooldown_recheck: "熔断冷却复测中",
-      recheck: "二次确认复测中",
+      scheduled_patrol: tr("定时巡检中", "Scheduled patrol"),
+      manual_patrol: tr("手动巡检中", "Manual patrol"),
+      single_check: tr("单目标检测中", "Checking target"),
+      probe_only: tr("单次校验中（纯看结果）", "Quick probe (read-only)"),
+      speed_triggered_check: tr("速度异常触发精测中", "Speed-triggered check"),
+      cooldown_recheck: tr("熔断冷却复测中", "Cooldown recheck"),
+      recheck: tr("二次确认复测中", "Confirmation recheck"),
     };
     const sp = run.sampleProgress;
     const sampleText = sp
-      ? ` · 样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试中）" : sp.completedSamples > 0 ? `（已完成 ${sp.completedSamples}/${sp.totalSamples}）` : ""}`
+      ? tr(
+          ` · 样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试中）" : sp.completedSamples > 0 ? `（已完成 ${sp.completedSamples}/${sp.totalSamples}）` : ""}`,
+          ` · sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retrying)" : sp.completedSamples > 0 ? ` (${sp.completedSamples}/${sp.totalSamples} done)` : ""}`,
+        )
       : "";
     const elapsed = fmtElapsed(run.startedAt);
-    const elapsedText = elapsed ? ` · 已耗时 ${elapsed}` : "";
+    const elapsedText = elapsed ? tr(` · 已耗时 ${elapsed}`, ` · ${elapsed}`) : "";
     const cur = run.cancelling
-      ? "正在中止当前采样，请稍候…"
+      ? tr("正在中止当前采样，请稍候…", "Aborting active sample…")
       : run.current
-        ? `正在检测 <strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
-        : `准备中…${esc(elapsedText)}`;
-    banner.innerHTML = `⏳ <strong>${labelMap[run.type] || "检测中"}</strong>（${run.progress}/${run.total}）— ${cur}`;
+        ? `${esc(tr("正在检测 ", "Checking "))}<strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
+        : `${esc(tr("准备中…", "Preparing…"))}${esc(elapsedText)}`;
+    banner.innerHTML = `⏳ <strong>${esc(labelMap[run.type] || tr("检测中", "Running"))}</strong> (${run.progress}/${run.total}) — ${cur}`;
     banner.classList.remove("hidden");
     syncElapsedTicker();
   }
@@ -485,28 +499,31 @@
     const pendingCount = (rt.pendingRechecks || []).length;
     const sum = rt.lastPatrolSummary;
     const sumText = sum
-      ? `正常 ${sum.ok} · 疑似 ${sum.suspect} · 降智 ${sum.degraded}${sum.error ? ` · 错 ${sum.error}` : ""}`
-      : "尚未执行过巡检";
+      ? tr(
+          `正常 ${sum.ok} · 疑似 ${sum.suspect} · 降智 ${sum.degraded}${sum.error ? ` · 错 ${sum.error}` : ""}`,
+          `OK ${sum.ok} · Suspect ${sum.suspect} · Degraded ${sum.degraded}${sum.error ? ` · Err ${sum.error}` : ""}`,
+        )
+      : tr("尚未执行过巡检", "No patrol yet");
 
     $("#kpi-grid").innerHTML = `
       <div class="kpi">
-        <div class="kpi-label">定时巡检</div>
-        <div class="kpi-value">${cfg.schedule.enabled ? `每 ${cfg.schedule.intervalMinutes} 分钟` : "已暂停"}</div>
-        <div class="kpi-sub">${cfg.schedule.enabled && rt.nextPatrolAt ? `下次：${esc(fmtCountdown(rt.nextPatrolAt))}` : "可在策略页开启"}</div>
+        <div class="kpi-label">${esc(tr("定时巡检", "Patrol Schedule"))}</div>
+        <div class="kpi-value">${esc(cfg.schedule.enabled ? tr(`每 ${cfg.schedule.intervalMinutes} 分钟`, `Every ${cfg.schedule.intervalMinutes}m`) : tr("已暂停", "Paused"))}</div>
+        <div class="kpi-sub">${esc(cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("可在策略页开启", "Enable in Policy"))}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">二次确认队列</div>
-        <div class="kpi-value">${pendingCount} 个</div>
-        <div class="kpi-sub">${cfg.recheck.enabled ? `间隔 ${cfg.recheck.delayMinutes} 分钟 · 阈值 ≥${cfg.detection.confidenceThreshold}%` : "未开启二次确认"}</div>
+        <div class="kpi-label">${esc(tr("二次确认队列", "Pending Rechecks"))}</div>
+        <div class="kpi-value">${esc(tr(`${pendingCount} 个`, `${pendingCount}`))}</div>
+        <div class="kpi-sub">${esc(cfg.recheck.enabled ? tr(`间隔 ${cfg.recheck.delayMinutes} 分钟 · 阈值 ≥${cfg.detection.confidenceThreshold}%`, `Delay ${cfg.recheck.delayMinutes}m · Threshold ≥${cfg.detection.confidenceThreshold}%`) : tr("未开启二次确认", "Recheck disabled"))}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">自动熔断</div>
-        <div class="kpi-value">${cfg.fuse.enabled ? `已开启（${fusedActive} 熔断中）` : "仅告警"}</div>
-        <div class="kpi-sub">保底留 ${cfg.fuse.minActiveAccounts} 号 · ${cfg.fuse.durationHours > 0 ? `停 ${cfg.fuse.durationHours}h` : "停至手动恢复"}</div>
+        <div class="kpi-label">${esc(tr("自动熔断", "Auto Circuit Breaker"))}</div>
+        <div class="kpi-value">${esc(cfg.fuse.enabled ? tr(`已开启（${fusedActive} 熔断中）`, `Active (${fusedActive} fused)`) : tr("仅告警", "Alert only"))}</div>
+        <div class="kpi-sub">${esc(tr(`保底留 ${cfg.fuse.minActiveAccounts} 号 · ${cfg.fuse.durationHours > 0 ? `停 ${cfg.fuse.durationHours}h` : "停至手动恢复"}`, `Keep ≥${cfg.fuse.minActiveAccounts} active · ${cfg.fuse.durationHours > 0 ? `Pause ${cfg.fuse.durationHours}h` : "Manual restore"}`))}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">最近一次巡检</div>
-        <div class="kpi-value">${rt.lastPatrolAt ? esc(fmtAgo(rt.lastPatrolAt)) : "暂无"}</div>
+        <div class="kpi-label">${esc(tr("最近一次巡检", "Last Patrol"))}</div>
+        <div class="kpi-value">${esc(rt.lastPatrolAt ? fmtAgo(rt.lastPatrolAt) : tr("暂无", "Never"))}</div>
         <div class="kpi-sub">${esc(sumText)}</div>
       </div>
     `;
@@ -526,13 +543,13 @@
         <div class="item-row">
           <div class="item-main">
             <div class="item-title">
-              <span class="badge warn">等待二次确认</span>
+              <span class="badge warn">${esc(tr("等待二次确认", "Pending Recheck"))}</span>
               <span>${esc(item.account || item.provider)}</span>
               <span class="mono muted">${esc(item.model)}</span>
             </div>
             <div class="item-meta">
-              <span>首次预测：<strong>${esc(item.firstPrediction || "-")}</strong>（${esc(fmtPct(item.firstProbability))}）</span>
-              <span>计划复测：${esc(fmtTime(item.dueAt))}（${esc(fmtCountdown(item.dueAt))}）</span>
+              <span>${esc(tr("首次预测：", "First check: "))}<strong>${esc(item.firstPrediction || "-")}</strong> (${esc(fmtPct(item.firstProbability))})</span>
+              <span>${esc(tr("计划复测：", "Due: "))}${esc(fmtTime(item.dueAt))} (${esc(fmtCountdown(item.dueAt))})</span>
             </div>
           </div>
         </div>
@@ -545,33 +562,35 @@
     const rules = state.config?.targets || [];
     const el = $("#rules-list");
     if (rules.length === 0) {
-      el.innerHTML = `<div class="empty">还没有监控规则，点击右上角「+ 添加监控模型」选择一个模型即可开始巡检。</div>`;
+      el.innerHTML = `<div class="empty">${esc(tr("还没有监控规则，点击右上角「+ 添加监控模型」选择一个模型即可开始巡检。", "No monitoring rules yet. Click + Add Rule above to get started."))}</div>`;
       return;
     }
     el.innerHTML = rules
       .map((r) => {
         const scopeText =
           r.accountScope === "selected" && r.accounts.length
-            ? `指定账号 (${r.accounts.length}个): ${r.accounts.join(", ")}`
-            : "全部启用中账号";
-        const allowText = r.allowedPredictions?.length ? ` · 白名单: ${r.allowedPredictions.join(", ")}` : "";
+            ? tr(`指定账号 (${r.accounts.length}个): ${r.accounts.join(", ")}`, `Selected (${r.accounts.length}): ${r.accounts.join(", ")}`)
+            : tr("全部启用中账号", "All enabled accounts");
+        const allowText = r.allowedPredictions?.length
+          ? tr(` · 白名单: ${r.allowedPredictions.join(", ")}`, ` · Aliases: ${r.allowedPredictions.join(", ")}`)
+          : "";
         return `
           <div class="item-row${r.enabled ? "" : " is-paused"}">
             <div class="item-main">
               <div class="item-title">
                 <span class="mono">${esc(r.model)}</span>
-                <span class="badge ${r.enabled ? "ok" : "muted"}">${r.enabled ? "监控中" : "已停用"}</span>
+                <span class="badge ${r.enabled ? "ok" : "muted"}">${esc(r.enabled ? tr("监控中", "Active") : tr("已停用", "Disabled"))}</span>
               </div>
               <div class="item-meta">
-                <span>范围：${esc(scopeText)}${esc(allowText)}</span>
+                <span>${esc(tr("范围：", "Scope: "))}${esc(scopeText)}${esc(allowText)}</span>
               </div>
             </div>
             <div class="item-actions">
-              <label class="switch" title="${r.enabled ? "关闭此规则" : "启用此规则"}">
+              <label class="switch" title="${esc(r.enabled ? tr("关闭此规则", "Disable rule") : tr("启用此规则", "Enable rule"))}">
                 <input type="checkbox" data-rule-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} />
-                <span>${r.enabled ? "启用" : "停用"}</span>
+                <span>${esc(r.enabled ? tr("启用", "On") : tr("停用", "Off"))}</span>
               </label>
-              <button class="btn small danger" type="button" data-rule-del="${esc(r.id)}">删除</button>
+              <button class="btn small danger" type="button" data-rule-del="${esc(r.id)}">${esc(tr("删除", "Delete"))}</button>
             </div>
           </div>
         `;
@@ -587,9 +606,10 @@
       return;
     }
     const r = risks[0];
+    const accList = (r.accounts || []).join(", ");
     el.innerHTML =
-      `<span><strong>代理 / IP 并发风控预警</strong>：${esc(r.hint)}（涉及：${esc((r.accounts || []).join(", "))}）</span>` +
-      `<button class="btn small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">我知道了</button>`;
+      `<span><strong>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</strong>: ${esc(tx(r.hint))}${accList ? esc(tr(`（涉及：${accList}）`, ` (affected: ${accList})`)) : ""}</span>` +
+      `<button class="btn small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>`;
     el.classList.remove("hidden");
   }
 
@@ -620,69 +640,72 @@
 
         let primaryBadge = "";
         if (isRecoveredReady) {
-          primaryBadge = `<span class="badge ok">冷却已恢复真模型 · ${esc(latest?.lastPrediction || "一致")} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+          primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
         } else if (isFusedByGuard) {
           const detailTag =
             latest?.status === "error"
-              ? "采样出错"
+              ? tr("采样出错", "error")
               : latest?.lastPrediction
-                ? `降智 ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
-                : "确认降智";
-          primaryBadge = `<span class="badge bad">已熔断 · ${esc(detailTag)}</span>`;
+                ? `${tr("降智 ", "degraded ")}${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
+                : tr("确认降智", "degraded");
+          primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
         } else if (!acc.enabled) {
           const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
-          primaryBadge = `<span class="badge muted">已暂停${esc(pausedNote)}</span>`;
+          primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
         } else if (!latest) {
-          primaryBadge = `<span class="badge ok">启用中 · 待巡检</span>`;
+          primaryBadge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
         } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
-          primaryBadge = `<span class="badge ok">启用中 · ${esc(latest.lastPrediction || "真模型")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          primaryBadge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "suspect") {
-          primaryBadge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "degraded") {
-          primaryBadge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          primaryBadge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "restored") {
-          primaryBadge = `<span class="badge info">启用中 · 已恢复待检</span>`;
+          primaryBadge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
         } else {
-          primaryBadge = `<span class="badge warn">启用中 · ${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
+          primaryBadge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
         }
 
         const metrics = [];
         const checkModel = latest?.model || defaultModel;
-        metrics.push(`<span class="mono">${esc(checkModel || "未配置模型")}</span>`);
+        metrics.push(`<span class="mono">${esc(checkModel || tr("未配置模型", "No model rule"))}</span>`);
 
         for (const w of (acc.quotas || []).slice(0, 2)) {
           if (w.remaining === null || w.remaining === undefined) continue;
           const cls = w.remaining <= 15 ? "text-bad" : w.remaining <= 30 ? "text-warn" : "";
-          const resetTip = w.resetsAt ? `重置时间：${fmtTime(w.resetsAt)}` : "";
-          const wName = w.name === "7 days" ? "7d" : w.name === "5 hours" ? "5h" : w.name || "额度";
-          metrics.push(`<span class="${cls}" title="${esc(resetTip)}">${esc(wName)} 剩 ${w.remaining}%</span>`);
+          const resetTip = w.resetsAt ? `${tr("重置时间：", "Resets: ")}${fmtTime(w.resetsAt)}` : "";
+          const wName = w.name === "7 days" ? "7d" : w.name === "5 hours" ? "5h" : w.name || tr("额度", "quota");
+          metrics.push(`<span class="${cls}" title="${esc(resetTip)}">${esc(wName)} ${esc(tr(`剩 ${w.remaining}%`, `${w.remaining}% left`))}</span>`);
         }
 
         const modelBase = checkModel.includes("/") ? checkModel.split("/").slice(1).join("/") : checkModel;
         const sm = speedMap[`${p.id}::${String(acc.user).toLowerCase()}::${modelBase.toLowerCase()}`];
         if (sm?.recentMedianTps) {
           const spike = sm.spikePct !== null && sm.spikePct >= (state.config?.speedWatch?.spikePercent ?? 25);
-          const tip = `近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）`;
+          const tip = tr(
+            `近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）`,
+            `45m median tok/s (${sm.recentCount} samples${sm.baselineMedianTps ? `, baseline ${sm.baselineMedianTps} tok/s` : ""})`,
+          );
           metrics.push(`<span class="${spike ? "text-warn" : ""}" title="${esc(tip)}">${sm.recentMedianTps} tok/s${spike ? ` (+${sm.spikePct}%)` : ""}</span>`);
         }
 
         if (latest?.lastCheckedAt) {
-          metrics.push(`<span>${esc(fmtAgo(latest.lastCheckedAt))}巡检</span>`);
+          metrics.push(`<span>${esc(tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`))}</span>`);
         }
         if (acc.offUntil) {
-          metrics.push(`<span>自动恢复：${esc(fmtTime(acc.offUntil))}</span>`);
+          metrics.push(`<span>${esc(tr(`自动恢复：${fmtTime(acc.offUntil)}`, `Auto-resume: ${fmtTime(acc.offUntil)}`))}</span>`);
         }
 
         const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
         const fpReady = state.health?.detector?.ok !== false;
         const checkBtn = checkModel
-          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "Magpie 本地网关未连接"}">立即检测</button>`
+          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("立即检测", "Check"))}</button>`
           : "";
 
         const toggleAccBtn = acc.enabled
-          ? `<button class="btn small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>暂停</button>`
-          : `<button class="btn small primary" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>恢复启用</button>`;
+          ? `<button class="btn small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
+          : `<button class="btn small primary" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
         rows.push(`
           <div class="item-row">
@@ -695,7 +718,7 @@
               <div class="item-metrics">
                 ${metrics.join('<span class="sep">·</span>')}
               </div>
-              ${showNote ? `<div class="item-note">${esc(latest.lastReason)}</div>` : ""}
+              ${showNote ? `<div class="item-note">${esc(tx(latest.lastReason))}</div>` : ""}
             </div>
             <div class="item-actions">
               ${checkBtn}
@@ -719,21 +742,21 @@
 
       let badge;
       if (!r.enabled) {
-        badge = `<span class="badge muted">规则已停用</span>`;
+        badge = `<span class="badge muted">${esc(tr("规则已停用", "Disabled"))}</span>`;
       } else if (!latest) {
-        badge = `<span class="badge ok">监控中 · 待巡检</span>`;
+        badge = `<span class="badge ok">${esc(tr("监控中 · 待巡检", "Active · Pending"))}</span>`;
       } else if (latest.status === "healthy") {
-        badge = `<span class="badge ok">正常 · ${esc(latest.lastPrediction || "真模型")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        badge = `<span class="badge ok">${esc(tr("正常", "OK"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "suspect") {
-        badge = `<span class="badge warn">疑似降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "degraded") {
-        badge = `<span class="badge bad">确认降智 · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        badge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else {
-        badge = `<span class="badge warn">${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
+        badge = `<span class="badge warn">${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
       }
 
       const metrics = [`<span class="mono">${esc(r.provider || "api")}</span>`];
-      if (latest?.lastCheckedAt) metrics.push(`<span>${esc(fmtAgo(latest.lastCheckedAt))}巡检</span>`);
+      if (latest?.lastCheckedAt) metrics.push(`<span>${esc(tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`))}</span>`);
       const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
       rows.push(`
@@ -741,14 +764,14 @@
           <div class="item-main">
             <div class="item-title">
               <span class="mono">${esc(r.model)}</span>
-              <span class="acc-plan">API 通道</span>
+              <span class="acc-plan">${esc(tr("API 通道", "API"))}</span>
               ${badge}
             </div>
             <div class="item-metrics">${metrics.join('<span class="sep">·</span>')}</div>
-            ${showNote ? `<div class="item-note">${esc(latest.lastReason)}</div>` : ""}
+            ${showNote ? `<div class="item-note">${esc(tx(latest.lastReason))}</div>` : ""}
           </div>
           <div class="item-actions">
-            <button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "Magpie 本地网关未连接"}">立即检测</button>
+            <button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("立即检测", "Check"))}</button>
           </div>
         </div>
       `);
@@ -756,7 +779,7 @@
 
     el.innerHTML = rows.length
       ? rows.join("")
-      : `<div class="empty">暂无订阅账号或监控模型，可在下方「监控目标规则」添加任意 API 模型。</div>`;
+      : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控目标规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
   }
 
   function fillPolicyForm() {
@@ -824,7 +847,9 @@
     const cdSum = $("#summary-cooldown");
     if (cdSum) {
       cdSum.className = `badge ${cdOn ? "ok" : "muted"}`;
-      cdSum.textContent = cdOn ? `每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}` : "已关闭";
+      cdSum.textContent = cdOn
+        ? tr(`每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}`, `Every ${cdHours}h · ${cdAuto ? "Auto-enable" : "Notify only"}`)
+        : tr("已关闭", "Off");
     }
 
     const spOn = $("#cfg-speed-enabled")?.checked;
@@ -833,7 +858,7 @@
     const spSum = $("#summary-speed");
     if (spSum) {
       spSum.className = `badge ${spOn ? "ok" : "muted"}`;
-      spSum.textContent = spOn ? `每 ${spInt}m · ≥${spPct}%` : "已关闭";
+      spSum.textContent = spOn ? tr(`每 ${spInt}m · ≥${spPct}%`, `Every ${spInt}m · ≥${spPct}%`) : tr("已关闭", "Off");
     }
 
     const dgOn = $("#cfg-digest-enabled")?.checked;
@@ -841,7 +866,7 @@
     const dgSum = $("#summary-digest");
     if (dgSum) {
       dgSum.className = `badge ${dgOn ? "ok" : "muted"}`;
-      dgSum.textContent = dgOn ? `每天 ${dgHr}:00` : "已关闭";
+      dgSum.textContent = dgOn ? tr(`每天 ${dgHr}:00`, `Daily ${dgHr}:00`) : tr("已关闭", "Off");
     }
   }
 
@@ -856,13 +881,13 @@
       const b = $(id);
       if (enabled && configured) {
         b.className = "badge ok";
-        b.textContent = "已启用";
+        b.textContent = tr("已启用", "Active");
       } else if (configured) {
         b.className = "badge info";
-        b.textContent = "已配未启用";
+        b.textContent = tr("已配未启用", "Saved (off)");
       } else {
         b.className = "badge muted";
-        b.textContent = "未配置";
+        b.textContent = tr("未配置", "Not set");
       }
     };
 
@@ -934,7 +959,7 @@
       }
       for (const e of allEvents) if (e.account) accounts.add(e.account);
       const sorted = [...accounts].sort();
-      const opts = [`<option value="">全部账号</option>`].concat(
+      const opts = [`<option value="">${esc(tr("全部账号", "All accounts"))}</option>`].concat(
         sorted.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`),
       );
       const nextHtml = opts.join("");
@@ -957,25 +982,25 @@
     }
     const el = $("#events-list");
     if (events.length === 0) {
-      el.innerHTML = `<div class="empty">暂无匹配记录。</div>`;
+      el.innerHTML = `<div class="empty">${esc(tr("暂无匹配记录。", "No matching events."))}</div>`;
       return;
     }
     el.innerHTML = events
       .map((e) => {
         const notifyNote =
           Array.isArray(e.notifyResults) && e.notifyResults.length
-            ? ` · 推送：${e.notifyResults.map((r) => `${r.channel}:${r.ok ? "成功" : "失败(" + r.error + ")"}`).join(", ")}`
+            ? ` · ${tr("推送：", "Notify: ")}${e.notifyResults.map((r) => `${r.channel}:${r.ok ? tr("成功", "ok") : `${tr("失败", "fail")}(${r.error})`}`).join(", ")}`
             : "";
         return `
           <div class="event-row ${esc(e.level || "info")}">
             <div class="event-head">
-              <strong>${esc(e.title || e.type)}</strong>
+              <strong>${esc(tx(e.title || e.type))}</strong>
               <span class="muted small">${esc(fmtTime(e.at))}</span>
             </div>
-            ${e.detail ? `<div class="small muted">${esc(e.detail)}${esc(notifyNote)}</div>` : ""}
+            ${e.detail ? `<div class="small muted">${esc(tx(e.detail))}${esc(notifyNote)}</div>` : ""}
             <div class="item-meta">
               ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
-              ${e.account ? `<span>账号：${esc(e.account)}</span>` : ""}
+              ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(e.account)}</span>` : ""}
               ${e.jobId ? `<span class="mono">Job: ${esc(e.jobId.slice(0, 8))}</span>` : ""}
             </div>
           </div>
@@ -988,7 +1013,7 @@
     const select = $("#new-rule-model");
     const models = state.catalog?.models || [];
     if (models.length === 0) {
-      select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
+      select.innerHTML = `<option value="">${esc(tr("未获取到模型（请检查 Magpie 网关连接）", "No models found (check Magpie gateway)"))}</option>`;
       return;
     }
     const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
@@ -1016,7 +1041,7 @@
     const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
     const accounts = pInfo?.accounts || [];
     if (accounts.length === 0) {
-      box.innerHTML = `<span class="muted small">该供应商没有多个订阅账号</span>`;
+      box.innerHTML = `<span class="muted small">${esc(tr("该供应商没有多个订阅账号", "This provider has no multiple subscription accounts"))}</span>`;
       return;
     }
     box.innerHTML = accounts
@@ -1024,7 +1049,7 @@
         (a) => `
         <label class="chip-check">
           <input type="checkbox" value="${esc(a.user)}" ${a.enabled ? "checked" : ""} />
-          <span>${esc(a.user)}${a.enabled ? "" : " (已暂停)"}</span>
+          <span>${esc(a.user)}${a.enabled ? "" : esc(tr(" (已暂停)", " (paused)"))}</span>
         </label>
       `,
       )
@@ -1042,7 +1067,7 @@
     const prevVal = select.value || prefs?.model || "";
     const models = state.catalog?.models || [];
     if (models.length === 0) {
-      select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
+      select.innerHTML = `<option value="">${esc(tr("未获取到模型（请检查 Magpie 网关连接）", "No models found (check Magpie gateway)"))}</option>`;
       renderProbeAccountsDropdown(prefs?.account || "");
       return;
     }
@@ -1056,7 +1081,12 @@
     select.innerHTML = sorted
       .map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.name ? ` (${esc(m.name)})` : ""}</option>`)
       .join("");
-    if (prevVal && sorted.some((m) => m.id === prevVal)) {
+    if (pendingActionProvider) {
+      const match = sorted.find((m) => m.provider === pendingActionProvider);
+      if (match) select.value = match.id;
+      activateTab("probe");
+      pendingActionProvider = "";
+    } else if (prevVal && sorted.some((m) => m.id === prevVal)) {
       select.value = prevVal;
     }
     renderProbeAccountsDropdown(prefs?.account || "");
@@ -1070,9 +1100,9 @@
     const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
     const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
     const accounts = pInfo?.accounts || [];
-    const opts = [`<option value="">自动路由</option>`];
+    const opts = [`<option value="">${esc(tr("自动路由", "Auto route"))}</option>`];
     for (const a of accounts) {
-      opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : " (已暂停)"}</option>`);
+      opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : tr(" (已暂停)", " (paused)")}</option>`);
     }
     select.innerHTML = opts.join("");
     if (prevVal && accounts.some((a) => a.user === prevVal)) {
@@ -1089,8 +1119,18 @@
     const isProbing = running?.type === "probe_only";
     if (btn && btn.dataset.busy !== "1") {
       btn.disabled = Boolean(running) || !detReady || !hasModels;
-      btn.textContent = isProbing ? (running?.cancelling ? "正在取消…" : "校验中…") : "开始单次校验";
-      btn.title = !detReady ? "Magpie 本地网关未连接" : !hasModels ? "暂无可校验的模型" : running ? "当前已有检测任务在运行" : "";
+      btn.textContent = isProbing
+        ? running?.cancelling
+          ? tr("正在取消…", "Cancelling…")
+          : tr("校验中…", "Probing…")
+        : tr("开始单次校验", "Run Probe");
+      btn.title = !detReady
+        ? tr("Magpie 本地网关未连接", "Local gateway offline")
+        : !hasModels
+          ? tr("暂无可校验的模型", "No models available")
+          : running
+            ? tr("当前已有检测任务在运行", "Another check is currently running")
+            : "";
     }
 
     const history = Array.isArray(state.runtime?.probeHistory) ? state.runtime.probeHistory : [];
@@ -1105,18 +1145,21 @@
     const sp = running?.sampleProgress;
     const elapsed = isProbing ? fmtElapsed(running?.startedAt) : "";
     const stepHint = running?.cancelling
-      ? "正在取消本次校验，请稍候…"
+      ? tr("正在取消本次校验，请稍候…", "Cancelling probe…")
       : sp
-        ? `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? ` · 已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`
-        : "正在初始化 3 轮数字指纹采样…";
+        ? tr(
+            `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? ` · 已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`,
+            `Sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retrying)" : sp.completedSamples > 0 ? ` · ${sp.completedSamples}/${sp.totalSamples} done` : ""}`,
+          )
+        : tr("正在初始化 3 轮数字指纹采样…", "Initializing 3 fingerprint samples…");
     const liveHtml = isProbing
       ? `<div class="probe-live">
           <div>
-            <strong>⏳ 正在校验 <span class="mono">${esc(running.current?.model || "")}</span></strong>
+            <strong>⏳ ${esc(tr("正在校验 ", "Probing "))}<span class="mono">${esc(running.current?.model || "")}</span></strong>
             ${running.current?.account ? `<span class="muted small"> · ${esc(running.current.account)}</span>` : ""}
-            <div class="muted small" style="margin-top:3px;">${esc(stepHint)}${elapsed ? ` · 已耗时 ${esc(elapsed)}` : ""}</div>
+            <div class="muted small" style="margin-top:3px;">${esc(stepHint)}${elapsed ? ` · ${esc(tr("已耗时 ", "Elapsed "))}${esc(elapsed)}` : ""}</div>
           </div>
-          <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${running?.cancelling ? "正在取消…" : "取消校验"}</button>
+          <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${esc(running?.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消校验", "Cancel"))}</button>
         </div>`
       : "";
 
@@ -1126,16 +1169,16 @@
     }
 
     if (!probe) {
-      box.innerHTML = `<div class="empty">选择模型后点击「开始单次校验」。</div>`;
+      box.innerHTML = `<div class="empty">${esc(tr("选择模型后点击「开始单次校验」。", "Choose a model and click Run Probe."))}</div>`;
       return;
     }
 
     const verdictMap = {
-      ok: { cls: "ok", text: "指纹一致" },
-      degraded: { cls: "bad", text: "疑似降智" },
-      uncertain: { cls: "warn", text: "置信度不足" },
-      cancelled: { cls: "muted", text: "已取消" },
-      error: { cls: "warn", text: "采样出错" },
+      ok: { cls: "ok", text: tr("指纹一致", "Match") },
+      degraded: { cls: "bad", text: tr("疑似降智", "Degraded") },
+      uncertain: { cls: "warn", text: tr("置信度不足", "Uncertain") },
+      cancelled: { cls: "muted", text: tr("已取消", "Cancelled") },
+      error: { cls: "warn", text: tr("采样出错", "Error") },
     };
     const v = verdictMap[probe.verdict] || verdictMap.error;
     const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
@@ -1159,10 +1202,10 @@
       : "";
 
     const sampleStateMap = {
-      complete: { cls: "ok", text: "完成" },
-      truncated: { cls: "warn", text: "截断" },
-      failed: { cls: "bad", text: "失败" },
-      cancelled: { cls: "muted", text: "取消" },
+      complete: { cls: "ok", text: tr("完成", "OK") },
+      truncated: { cls: "warn", text: tr("截断", "Truncated") },
+      failed: { cls: "bad", text: tr("失败", "Failed") },
+      cancelled: { cls: "muted", text: tr("取消", "Cancelled") },
     };
     const samplesHtml = (probe.samples || []).length
       ? `<div class="probe-samples">
@@ -1173,7 +1216,7 @@
               return `
                 <div class="probe-sample">
                   <div class="probe-sample-head">
-                    <span>样本 #${s.index}</span>
+                    <span>${esc(tr(`样本 #${s.index}`, `Sample #${s.index}`))}</span>
                     <span class="badge ${st.cls}">${esc(st.text)}</span>
                   </div>
                   <div class="muted">${s.count ?? 0}/${s.expected ?? 0}${ttft ? ` · ${esc(ttft)}` : ""}</div>
@@ -1190,11 +1233,11 @@
         <div class="row-gap">
           <span class="badge ${v.cls}">${esc(v.text)}</span>
           <span class="mono">${esc(probe.model)}</span>
-          ${probe.account ? `<span class="muted small">账号：${esc(probe.account)}</span>` : `<span class="muted small">自动路由</span>`}
+          ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(probe.account)}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
         </div>
-        <span class="muted small">${esc(probe.api)} · 耗时 ${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+        <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
       </div>
-      <div class="small muted">${esc(probe.reason || "")}</div>
+      <div class="small muted">${esc(tx(probe.reason || ""))}</div>
       ${topHtml}
       ${samplesHtml}
     `;
@@ -1202,7 +1245,7 @@
     const historyHtml =
       allProbes.length > 1
         ? `<div class="probe-history">
-            <div class="muted small">最近校验记录（点击切换对比，保留最近 10 条）</div>
+            <div class="muted small">${esc(tr("最近校验记录（点击切换对比，保留最近 10 条）", "Recent probes (click to compare, keeps last 10)"))}</div>
             ${allProbes
               .map((h) => {
                 const hv = verdictMap[h.verdict] || verdictMap.error;
@@ -1225,7 +1268,7 @@
         : "";
 
     box.innerHTML = isProbing
-      ? `${liveHtml}<div class="probe-stale"><div class="small muted">上一次校验结果（新校验完成后自动替换）：</div>${resultInner}</div>${historyHtml}`
+      ? `${liveHtml}<div class="probe-stale"><div class="small muted">${esc(tr("上一次校验结果（新校验完成后自动替换）：", "Previous result (replaced on completion):"))}</div>${resultInner}</div>${historyHtml}`
       : `${resultInner}${historyHtml}`;
   }
 
@@ -1295,23 +1338,37 @@
     };
   }
 
+  function activateTab(tabName) {
+    const btn = $(`.tab[data-tab="${tabName}"]`);
+    const panel = $(`#panel-${tabName}`);
+    if (!btn || !panel) return;
+    $$(".tab").forEach((b) => b.classList.remove("active"));
+    $$(".panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    panel.classList.add("active");
+  }
+
   function bindEvents() {
     $$(".tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        $$(".tab").forEach((b) => b.classList.remove("active"));
-        $$(".panel").forEach((p) => p.classList.remove("active"));
-        btn.classList.add("active");
-        $(`#panel-${btn.dataset.tab}`).classList.add("active");
-      });
+      btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    });
+
+    $("#btn-lang")?.addEventListener("click", () => {
+      const next = window.guardI18n?.isEn() ? "zh" : "en";
+      window.guardI18n?.setLang(next, { manual: true });
+      if (state.config) {
+        renderAll(false);
+        syncPolicyVisualStates();
+      }
     });
 
     $("#btn-refresh").addEventListener("click", () => {
-      withButtonLoading($("#btn-refresh"), "刷新中…", async () => {
+      withButtonLoading($("#btn-refresh"), tr("刷新中…", "Refreshing…"), async () => {
         const ok = await loadBootstrap(false);
         if (ok) {
           setDirty("policy", false);
           setDirty("notify", false);
-          showToast("状态已刷新", "ok");
+          showToast(tr("状态已刷新", "Refreshed"), "ok");
         }
       });
     });
@@ -1347,10 +1404,10 @@
     $("#notify-form").addEventListener("change", () => setDirty("notify", true));
 
     $("#btn-run-patrol").addEventListener("click", () => {
-      withButtonLoading($("#btn-run-patrol"), "启动中…", async () => {
+      withButtonLoading($("#btn-run-patrol"), tr("启动中…", "Starting…"), async () => {
         try {
           await api("patrol/run", { method: "POST" });
-          showToast("已开始巡检，顶部将实时显示样本进度", "ok");
+          showToast(tr("已开始巡检，顶部将实时显示样本进度", "Patrol started; live progress shown above"), "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1358,10 +1415,14 @@
     });
 
     const requestCancelCurrent = (btn) =>
-      withButtonLoading(btn, "正在取消…", async () => {
+      withButtonLoading(btn, tr("正在取消…", "Cancelling…"), async () => {
         try {
           const res = await api("patrol/cancel", { method: "POST" });
-          showToast(res?.cancelled ? "正在中止当前任务…" : "当前没有正在运行的任务");
+          showToast(
+            res?.cancelled
+              ? tr("正在中止当前任务…", "Aborting active check…")
+              : tr("当前没有正在运行的任务", "No active task running"),
+          );
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1399,15 +1460,18 @@
     $("#probe-api")?.addEventListener("change", saveProbePrefs);
     $("#btn-run-probe")?.addEventListener("click", () => {
       const model = $("#probe-model")?.value;
-      if (!model) return showToast("请先选择要校验的模型", "err");
+      if (!model) return showToast(tr("请先选择要校验的模型", "Please select a model first"), "err");
       const account = $("#probe-account")?.value || "";
       const apiProto = $("#probe-api")?.value || "auto";
       saveProbePrefs();
       selectedProbeId = "";
-      withButtonLoading($("#btn-run-probe"), "启动中…", async () => {
+      withButtonLoading($("#btn-run-probe"), tr("启动中…", "Starting…"), async () => {
         try {
           await api("probe", { method: "POST", body: { model, account, api: apiProto } });
-          showToast(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, "ok");
+          showToast(
+            tr(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, `Started read-only probe for ${model}`),
+            "ok",
+          );
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1415,10 +1479,10 @@
     });
     $("#btn-clear-probe")?.addEventListener("click", () => {
       selectedProbeId = "";
-      withButtonLoading($("#btn-clear-probe"), "清除中…", async () => {
+      withButtonLoading($("#btn-clear-probe"), tr("清除中…", "Clearing…"), async () => {
         try {
           await api("probe/clear", { method: "POST" });
-          showToast("校验结果已清除");
+          showToast(tr("校验结果已清除", "Probe history cleared"));
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1427,9 +1491,9 @@
 
     $("#btn-add-rule-confirm").addEventListener("click", () => {
       const model = $("#new-rule-model").value;
-      if (!model) return showToast("请先选择一个模型", "err");
+      if (!model) return showToast(tr("请先选择一个模型", "Please select a model"), "err");
       if ((state.config?.targets || []).some((r) => r.model === model)) {
-        return showToast(`模型 ${model} 已在监控规则中`, "warn");
+        return showToast(tr(`模型 ${model} 已在监控规则中`, `Model ${model} is already monitored`), "warn");
       }
       const provider = model.includes("/") ? model.split("/")[0] : "";
       const accountScope = $("#new-rule-scope").value;
@@ -1438,7 +1502,7 @@
           ? $$("#new-rule-accounts input:checked").map((x) => x.value)
           : [];
       if (accountScope === "selected" && accounts.length === 0) {
-        return showToast("选择「仅指定账号」时，请至少勾选 1 个账号", "warn");
+        return showToast(tr("选择「仅指定账号」时，请至少勾选 1 个账号", "Select at least 1 account"), "warn");
       }
       const allowedPredictions = $("#new-rule-allowed")
         .value.split(/[,，]/)
@@ -1457,7 +1521,7 @@
           allowedPredictions,
         },
       ];
-      withButtonLoading($("#btn-add-rule-confirm"), "保存中…", async () => {
+      withButtonLoading($("#btn-add-rule-confirm"), tr("保存中…", "Saving…"), async () => {
         try {
           const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
           state.config = res.config;
@@ -1465,7 +1529,7 @@
           $("#new-rule-allowed").value = "";
           renderRules();
           renderAccounts();
-          showToast("监控规则已添加", "ok");
+          showToast(tr("监控规则已添加", "Rule added"), "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1490,20 +1554,20 @@
       if (!toggleId) return;
       const enabled = Boolean(e.target.checked);
       const nextTargets = (state.config?.targets || []).map((r) => (r.id === toggleId ? { ...r, enabled } : r));
-      mutateRule(nextTargets, enabled ? "监控规则已启用" : "监控规则已停用");
+      mutateRule(nextTargets, enabled ? tr("监控规则已启用", "Rule enabled") : tr("监控规则已停用", "Rule disabled"));
     });
 
     $("#rules-list").addEventListener("click", (e) => {
       const delId = e.target.closest?.("[data-rule-del]")?.dataset?.ruleDel;
       if (!delId) return;
       const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
-      mutateRule(nextTargets, "规则已删除");
+      mutateRule(nextTargets, tr("规则已删除", "Rule deleted"));
     });
 
     $("#accounts-list").addEventListener("click", (e) => {
       const retryBtn = e.target.closest?.("[data-retry-boot]");
       if (retryBtn) {
-        withButtonLoading(retryBtn, "重试中…", () => loadBootstrap(false));
+        withButtonLoading(retryBtn, tr("重试中…", "Retrying…"), () => loadBootstrap(false));
         return;
       }
       const btn = e.target.closest?.("button");
@@ -1513,22 +1577,29 @@
       const pauseData = btn.dataset?.accPause;
       if (!checkData && !restoreData && !pauseData) return;
 
-      const label = checkData ? "启动中…" : restoreData ? "启用中…" : "暂停中…";
+      const label = checkData
+        ? tr("启动中…", "Starting…")
+        : restoreData
+          ? tr("启用中…", "Enabling…")
+          : tr("暂停中…", "Pausing…");
       withButtonLoading(btn, label, async () => {
         try {
           if (checkData) {
             const params = JSON.parse(checkData);
             await api("check-one", { method: "POST", body: params });
-            showToast(`已开始检测 ${params.account} (${params.model})`, "ok");
+            showToast(
+              tr(`已开始检测 ${params.account || params.provider} (${params.model})`, `Started check: ${params.account || params.provider} (${params.model})`),
+              "ok",
+            );
           } else if (restoreData) {
             const params = JSON.parse(restoreData);
             await api("accounts/restore", { method: "POST", body: params });
-            showToast(`已恢复启用账号 ${params.account}`, "ok");
+            showToast(tr(`已恢复启用账号 ${params.account}`, `Re-enabled ${params.account}`), "ok");
             await loadBootstrap(true);
           } else if (pauseData) {
             const params = JSON.parse(pauseData);
             await api("accounts/pause", { method: "POST", body: { ...params, hours: 0 } });
-            showToast(`已暂停账号 ${params.account}`, "ok");
+            showToast(tr(`已暂停账号 ${params.account}`, `Paused ${params.account}`), "ok");
             await loadBootstrap(true);
           }
         } catch (err) {
@@ -1568,7 +1639,7 @@
       const workStartHour = Number($("#cfg-work-start").value);
       const workEndHour = Number($("#cfg-work-end").value);
       if (onlyWorkHours && workStartHour === workEndHour) {
-        return showToast("指定巡检时段的开始小时与结束小时不能相同", "warn");
+        return showToast(tr("指定巡检时段的开始小时与结束小时不能相同", "Start hour and end hour cannot be the same"), "warn");
       }
 
       const body = {
@@ -1625,14 +1696,14 @@
           magpieWebKey: $("#cfg-magpie-key").value.trim(),
         },
       };
-      withButtonLoading($("#btn-save-policy"), "保存中…", async () => {
+      withButtonLoading($("#btn-save-policy"), tr("保存中…", "Saving…"), async () => {
         try {
           const res = await api("config", { method: "PUT", body });
           state.config = res.config;
           setDirty("policy", false);
           fillPolicyForm();
           await loadBootstrap(true);
-          showToast("巡检与熔断策略已保存", "ok");
+          showToast(tr("巡检与熔断策略已保存", "Policy saved"), "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1640,13 +1711,13 @@
     });
 
     $("#btn-save-notify").addEventListener("click", () => {
-      withButtonLoading($("#btn-save-notify"), "保存中…", async () => {
+      withButtonLoading($("#btn-save-notify"), tr("保存中…", "Saving…"), async () => {
         try {
           const res = await api("config", { method: "PUT", body: { notifications: collectNotifyDraft() } });
           state.config = res.config;
           setDirty("notify", false);
           fillNotifyForm();
-          showToast("异常推送配置已保存", "ok");
+          showToast(tr("异常推送配置已保存", "Alert settings saved"), "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1656,7 +1727,7 @@
     $$("button[data-test-channel]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const channel = btn.dataset.testChannel;
-        withButtonLoading(btn, "发送测试中…", async () => {
+        withButtonLoading(btn, tr("发送测试中…", "Testing…"), async () => {
           try {
             const draft = collectNotifyDraft();
             await api("notify/test", { method: "POST", body: { channel, notifications: draft } });
@@ -1665,7 +1736,7 @@
             state.config = res.config;
             setDirty("notify", false);
             fillNotifyForm();
-            showToast(`测试推送成功，已自动启用并保存（${channel}）`, "ok");
+            showToast(tr(`测试推送成功，已自动启用并保存（${channel}）`, `Test sent; enabled & saved (${channel})`), "ok");
           } catch (err) {
             showToast(err.message, "err");
           }
@@ -1687,18 +1758,30 @@
     });
 
     const triggerBankCheck = (btn) =>
-      withButtonLoading(btn, "检查更新中…", async () => {
-        showToast("正在检查云端最新模型指纹库…");
+      withButtonLoading(btn, tr("检查更新中…", "Checking…"), async () => {
+        showToast(tr("正在检查云端最新模型指纹库…", "Checking cloud reference bank…"));
         try {
           const res = await api("bank/check", { method: "POST", body: { apply: true }, timeoutMs: 45000 });
           if (res.updated) {
-            showToast(`模型指纹库已更新（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+            showToast(
+              tr(
+                `模型指纹库已更新（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`,
+                `Bank updated (${res.modelCount || 0} models, built ${fmtShortDate(res.builtAt)})`,
+              ),
+              "ok",
+            );
           } else {
-            showToast(`当前已是最新指纹库（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+            showToast(
+              tr(
+                `当前已是最新指纹库（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`,
+                `Already up to date (${res.modelCount || 0} models, built ${fmtShortDate(res.builtAt)})`,
+              ),
+              "ok",
+            );
           }
           await loadBootstrap(true);
         } catch (err) {
-          showToast(`检查指纹库失败：${err.message}`, "err");
+          showToast(tr(`检查指纹库失败：${err.message}`, `Bank check failed: ${err.message}`), "err");
         }
       });
 
@@ -1719,10 +1802,10 @@
     });
 
     $("#btn-clear-events").addEventListener("click", () => {
-      withButtonLoading($("#btn-clear-events"), "清空中…", async () => {
+      withButtonLoading($("#btn-clear-events"), tr("清空中…", "Clearing…"), async () => {
         try {
           await api("events/clear", { method: "POST" });
-          showToast("日志已清空");
+          showToast(tr("日志已清空", "Log cleared"));
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1730,18 +1813,21 @@
     });
 
     $("#btn-scan-speed").addEventListener("click", () => {
-      withButtonLoading($("#btn-scan-speed"), "扫描中…", async () => {
+      withButtonLoading($("#btn-scan-speed"), tr("扫描中…", "Scanning…"), async () => {
         try {
           const res = await api("speed-watch/scan", { method: "POST" });
           const n = (res.triggered || []).length;
           if (n > 0) {
-            showToast(`发现 ${n} 个速度/模型异常，已提前触发指纹精测`, "warn");
+            showToast(tr(`发现 ${n} 个速度/模型异常，已提前触发指纹精测`, `${n} speed/model anomaly found; triggered early probe`), "warn");
           } else if (res.logFound === false) {
-            showToast("未找到 Magpie 用量日志文件（usage.jsonl），暂无可扫描数据", "warn");
+            showToast(tr("未找到 Magpie 用量日志文件（usage.jsonl），暂无可扫描数据", "No Magpie usage.jsonl found to scan"), "warn");
           } else if (!res.metricsCount) {
-            showToast("扫描完成：近 24h 暂无足够的 200 成功请求样本", "ok");
+            showToast(tr("扫描完成：近 24h 暂无足够的 200 成功请求样本", "Scan done: not enough 24h samples yet"), "ok");
           } else {
-            showToast(`扫描完成：已检查 ${res.metricsCount} 个账号/模型维度，近期吐字速度正常`, "ok");
+            showToast(
+              tr(`扫描完成：已检查 ${res.metricsCount} 个账号/模型维度，近期吐字速度正常`, `Scan done: ${res.metricsCount} series checked, tok/s normal`),
+              "ok",
+            );
           }
           await loadBootstrap(true);
         } catch (err) {
@@ -1751,23 +1837,35 @@
     });
 
     $("#btn-send-digest").addEventListener("click", () => {
-      withButtonLoading($("#btn-send-digest"), "发送中…", async () => {
+      withButtonLoading($("#btn-send-digest"), tr("发送中…", "Sending…"), async () => {
         try {
           const res = await api("digest/send", { method: "POST" });
           const results = Array.isArray(res.notifyResults) ? res.notifyResults : [];
           const okList = results.filter((r) => r.ok);
           const failList = results.filter((r) => !r.ok);
           if (results.length === 0) {
-            showToast("已生成简报，但未启用任何推送渠道（请先在「异常推送」启用至少 1 个渠道）", "warn");
+            showToast(
+              tr("已生成简报，但未启用任何推送渠道（请先在「异常推送」启用至少 1 个渠道）", "Digest built, but no alert channel is enabled"),
+              "warn",
+            );
           } else if (failList.length === 0) {
-            showToast(`每日简报已成功发送至 ${okList.length} 个渠道`, "ok");
+            showToast(tr(`每日简报已成功发送至 ${okList.length} 个渠道`, `Digest sent to ${okList.length} channel(s)`), "ok");
           } else if (okList.length > 0) {
             showToast(
-              `简报部分成功（${okList.length}/${results.length}），失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`,
+              tr(
+                `简报部分成功（${okList.length}/${results.length}），失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`,
+                `Digest partial (${okList.length}/${results.length}); failed: ${failList.map((f) => `${f.channel}(${f.error})`).join("; ")}`,
+              ),
               "warn",
             );
           } else {
-            showToast(`简报发送失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`, "err");
+            showToast(
+              tr(
+                `简报发送失败：${failList.map((f) => `${f.channel}(${f.error})`).join("；")}`,
+                `Digest failed: ${failList.map((f) => `${f.channel}(${f.error})`).join("; ")}`,
+              ),
+              "err",
+            );
           }
         } catch (err) {
           showToast(err.message, "err");
@@ -1784,6 +1882,19 @@
       } catch {}
     });
   }
+
+  window.guardI18n?.applyDom();
+  window.guardBridge?.onLang?.((lang) => {
+    if (window.guardI18n?.setLang(lang, { manual: false }) && state.config) {
+      renderAll(false);
+    }
+  });
+  window.guardBridge?.onAction?.((action) => {
+    const pid = action?.provider?.id;
+    if (!pid) return;
+    pendingActionProvider = String(pid);
+    if (state.catalog?.models?.length) populateProbeDropdown();
+  });
 
   bindEvents();
   document.addEventListener("visibilitychange", () => {

@@ -27,7 +27,7 @@ A **standalone, zero-external-plugin** sidebar page plugin for [Magpie](https://
 - **7 Notification Channels & Daily Digest**: Built-in DingTalk (HMAC-SHA256), WeCom, Feishu/Lark (signed card), Telegram, Discord, Bark (iOS), and Generic JSON Webhook with one-click **Test & Save**, concise 4-line alerts, account quota & live tok/s badges, and optional daily summary digest.
 - **Automatic Circuit Breaker & Cooldown Auto-Recheck**: Calls Magpie's native `POST /api/login/off` to pause confirmed degraded accounts with a configurable minimum active-account safety floor (default `1`), and periodically rechecks fused accounts (default every 12h) to notify or optionally auto-restore once genuine model responses return.
 - **Dedicated Single-Run Probe Tab**: Standalone read-only probe tab to inspect any Magpie model (optionally pinned to a specific account) with Top-3 candidate bars, per-sample timing, remembered selections, and persisted history of the last 10 runs for quick comparison—without fusing, rechecking, or sending group alerts.
-- **API Relay Support & Per-Account Log Filtering**: Displays health and manual check controls for both subscription pools and standard API relay targets, with per-account and alert-only filtering in the event log.
+- **API Relay Support, Provider Menu Shortcut & Bilingual UI**: Displays health and manual check controls for both subscription pools and API relays, filters logs by account, adds a **Fingerprint Guard** shortcut directly inside Magpie's provider menu to jump to Quick Probe, and supports auto-following **English / 简体中文** UI with a topbar toggle.
 
 ---
 

@@ -140,8 +140,17 @@
     url.searchParams.set('uiOrigin', url.origin);
     if (theme) {
       url.searchParams.set('theme', theme.dark ? 'dark' : 'light');
+      if (theme.wall) url.searchParams.set('wall', '1');
       if (theme.lang) url.searchParams.set('lang', String(theme.lang));
     }
+    const ctxProvider = window.magpie?.context?.provider?.id;
+    if (ctxProvider) url.searchParams.set('provider', String(ctxProvider));
+    window.magpie?.onAction?.((action) => {
+      if (action?.provider?.id) {
+        url.searchParams.set('provider', String(action.provider.id));
+        location.replace(url.href);
+      }
+    });
 
     if (localFallback) {
       const showFallback = () => {

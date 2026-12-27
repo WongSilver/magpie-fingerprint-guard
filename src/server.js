@@ -77,6 +77,11 @@ function sanitizeLangParam(v) {
   return /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(s) ? s : "";
 }
 
+function sanitizeProviderParam(v) {
+  const s = String(v || "").trim();
+  return /^[a-zA-Z0-9._-]{1,64}$/.test(s) ? s : "";
+}
+
 function isAllowedOrigin(origin, allowedOrigins) {
   if (!origin || origin === "null") return true;
   try {
@@ -214,8 +219,9 @@ export async function startGuardServer({
         }
         const theme = sanitizeThemeParam(url.searchParams.get("theme") || "");
         const lang = sanitizeLangParam(url.searchParams.get("lang") || "");
+        const provider = sanitizeProviderParam(url.searchParams.get("provider") || "");
         const rawHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
-        const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang })};</script>`;
+        const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang, provider })};</script>`;
         const html = rawHtml.replace("__GUARD_VERSION__", `v${version}`).replace("</head>", `${bootScript}</head>`);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
