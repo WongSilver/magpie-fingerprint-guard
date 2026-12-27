@@ -54,6 +54,7 @@ export function createDefaultConfig() {
       strict: false,
     },
     targets: [],
+    accountOrder: [],
     recheck: {
       enabled: true,
       delayMinutes: 3,
@@ -203,7 +204,13 @@ export function normalizeConfig(input, existing = null) {
         .map((t, idx) => {
           const model = t.model.trim();
           const provider = String(t.provider || (model.includes("/") ? model.split("/")[0] : "")).trim();
-          return {
+          const accountOrder = Array.isArray(src.accountOrder)
+    ? [...new Set(src.accountOrder.map((x) => String(x || "").trim().slice(0, 200)).filter(Boolean))].slice(0, 500)
+    : Array.isArray(prev.accountOrder)
+      ? prev.accountOrder
+      : [];
+
+  return {
             id: String(t.id || `rule-${idx + 1}-${Date.now().toString(36)}`).slice(0, 80),
             enabled: t.enabled !== false,
             provider,
@@ -218,6 +225,12 @@ export function normalizeConfig(input, existing = null) {
           };
         })
     : prev.targets || [];
+
+  const accountOrder = Array.isArray(src.accountOrder)
+    ? [...new Set(src.accountOrder.map((x) => String(x || "").trim().slice(0, 200)).filter(Boolean))].slice(0, 500)
+    : Array.isArray(prev.accountOrder)
+      ? prev.accountOrder
+      : [];
 
   return {
     schedule: {
@@ -250,6 +263,7 @@ export function normalizeConfig(input, existing = null) {
       strict: pickBool(d.strict, prev.detection.strict),
     },
     targets,
+    accountOrder,
     recheck: {
       enabled: pickBool(r.enabled, prev.recheck.enabled),
       delayMinutes: clampNum(r.delayMinutes ?? prev.recheck.delayMinutes, 0.1, 60, def.recheck.delayMinutes),

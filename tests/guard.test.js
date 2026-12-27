@@ -389,6 +389,30 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     const patrolItems = await engine.resolvePatrolItems(configStore.get());
     expect(patrolItems.map((i) => i.account)).toEqual(["ok@example.com"]);
 
+    // Verify accountOrder controls patrol order and persists across partial config saves
+    configStore.save({ accountOrder: ["codex::b@example.com", "codex::a@example.com"] });
+    configStore.save({ detection: { confidenceThreshold: 85 } });
+    expect(configStore.get().accountOrder).toEqual(["codex::b@example.com", "codex::a@example.com"]);
+    const multiEngine = new GuardEngine({
+      configStore,
+      stateStore,
+      fpClient: {},
+      magpieClient: {
+        getSubscriptionProviders: async () => [{
+          id: "codex",
+          name: "ChatGPT",
+          agent: "codex",
+          accounts: [
+            { user: "a@example.com", enabled: true },
+            { user: "c@example.com", enabled: true },
+            { user: "b@example.com", enabled: true },
+          ],
+        }],
+      },
+    });
+    const orderedItems = await multiEngine.resolvePatrolItems(configStore.get());
+    expect(orderedItems.map((i) => i.account)).toEqual(["b@example.com", "a@example.com", "c@example.com"]);
+
     mode = "ok";
     const r2 = await engine.runSingleCheckNow({ provider: "codex", account: "paused@example.com", model: "codex/gpt-6.3-astra" });
     expect(r2.status).toBe("ok");

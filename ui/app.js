@@ -30,6 +30,8 @@
   let eventAccountFilter = "";
   let selectedProbeId = "";
   let probePrefsLoaded = false;
+  let isDraggingAccounts = false;
+  let pendingAccountsRender = false;
 
   function loadProbePrefs() {
     try {
@@ -56,6 +58,7 @@
 
   const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
   const EYE_OFF_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+  const DRAG_HANDLE_SVG = `<svg viewBox="0 0 16 16" fill="currentColor"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>`;
 
   function setDirty(which, isDirty) {
     dirty[which] = Boolean(isDirty);
@@ -602,7 +605,24 @@
     el.classList.remove("hidden");
   }
 
+  function sortByAccountOrder(items, getKey) {
+    const order = state.config?.accountOrder;
+    if (!Array.isArray(order) || order.length === 0 || items.length < 2) return items;
+    const orderMap = new Map(order.map((k, i) => [String(k).toLowerCase(), i]));
+    return [...items].sort((a, b) => {
+      const ka = String(getKey(a)).toLowerCase();
+      const kb = String(getKey(b)).toLowerCase();
+      const ia = orderMap.has(ka) ? orderMap.get(ka) : Number.MAX_SAFE_INTEGER;
+      const ib = orderMap.has(kb) ? orderMap.get(kb) : Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
+  }
+
   function renderAccounts() {
+    if (isDraggingAccounts) {
+      pendingAccountsRender = true;
+      return;
+    }
     const providers = state.catalog?.subscriptionProviders || [];
     const statesMap = state.runtime?.accountStates || {};
     const fusedMap = state.runtime?.fusedAccounts || {};
@@ -610,7 +630,7 @@
     const rules = state.config?.targets || [];
     const el = $("#accounts-list");
 
-    const rows = [];
+    const entries = [];
     const subProviderIds = new Set(providers.map((p) => p.id));
     for (const p of providers) {
       const pRules = rules.filter((r) => r.provider === p.id && r.enabled);
@@ -696,8 +716,11 @@
           ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
           : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
-        rows.push(`
-          <div class="item-row">
+        const orderKey = `${p.id}::${String(acc.user).toLowerCase()}`;
+        entries.push({
+          key: orderKey,
+          paused: false,
+          mainHtml: `
             <div class="item-main">
               <div class="item-title">
                 <span>${esc(acc.user)}</span>
@@ -713,8 +736,8 @@
               ${checkBtn}
               ${toggleAccBtn}
             </div>
-          </div>
-        `);
+          `,
+        });
       }
     }
 
@@ -748,8 +771,10 @@
       if (latest?.lastCheckedAt) metrics.push(`<span>${esc(tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`))}</span>`);
       const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
-      rows.push(`
-        <div class="item-row${r.enabled ? "" : " is-paused"}">
+      entries.push({
+        key: `api::${r.provider}::${String(r.model).toLowerCase()}`,
+        paused: !r.enabled,
+        mainHtml: `
           <div class="item-main">
             <div class="item-title">
               <span class="mono">${esc(r.model)}</span>
@@ -762,12 +787,23 @@
           <div class="item-actions">
             <button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: r.provider, account: "", model: r.model }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("检测", "Check"))}</button>
           </div>
-        </div>
-      `);
+        `,
+      });
     }
 
-    el.innerHTML = rows.length
-      ? rows.join("")
+    const ordered = sortByAccountOrder(entries, (e) => e.key);
+    const sortable = ordered.length > 1;
+    const handleHtml = sortable
+      ? `<span class="drag-handle" title="${esc(tr("拖拽排序", "Drag to reorder"))}" aria-hidden="true">${DRAG_HANDLE_SVG}</span>`
+      : "";
+
+    el.innerHTML = ordered.length
+      ? ordered
+          .map(
+            (e) =>
+              `<div class="item-row${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
+          )
+          .join("")
       : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控目标规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
   }
 
@@ -1075,7 +1111,7 @@
     const modelId = $("#probe-model")?.value || "";
     const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
     const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
-    const accounts = pInfo?.accounts || [];
+    const accounts = sortByAccountOrder(pInfo?.accounts || [], (a) => `${provider}::${a.user}`);
     const opts = [`<option value="">${esc(tr("自动路由", "Auto route"))}</option>`];
     for (const a of accounts) {
       opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : tr(" (已暂停)", " (paused)")}</option>`);
@@ -1324,7 +1360,118 @@
     panel.classList.add("active");
   }
 
+  function bindAccountsDragSort() {
+    const list = $("#accounts-list");
+    if (!list) return;
+
+    list.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest?.("button, input, select, a, label")) return;
+      const row = e.target.closest?.(".item-row.is-sortable[data-order-key]");
+      if (!row || !list.contains(row)) return;
+
+      const pointerId = e.pointerId;
+      const startY = e.clientY;
+      const initialKeys = [...list.querySelectorAll(".item-row[data-order-key]")].map((r) => r.dataset.orderKey);
+      let started = false;
+      let offsetY = 0;
+      let curT = 0;
+
+      const updateTransform = (clientY) => {
+        const naturalTop = row.getBoundingClientRect().top - curT;
+        curT = clientY - offsetY - naturalTop;
+        row.style.transform = `translateY(${curT}px)`;
+      };
+
+      const onMove = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        if (!started) {
+          if (Math.abs(ev.clientY - startY) < 5) return;
+          started = true;
+          isDraggingAccounts = true;
+          try {
+            row.setPointerCapture?.(pointerId);
+          } catch {}
+          offsetY = startY - row.getBoundingClientRect().top;
+          row.classList.add("is-dragging");
+          document.body.classList.add("is-reordering");
+          window.getSelection?.()?.removeAllRanges?.();
+        }
+
+        let prev = row.previousElementSibling;
+        while (prev?.dataset?.orderKey) {
+          const r = prev.getBoundingClientRect();
+          if (ev.clientY < r.top + r.height / 2) {
+            list.insertBefore(row, prev);
+            prev = row.previousElementSibling;
+          } else {
+            break;
+          }
+        }
+
+        let next = row.nextElementSibling;
+        while (next?.dataset?.orderKey) {
+          const r = next.getBoundingClientRect();
+          if (ev.clientY > r.top + r.height / 2) {
+            list.insertBefore(next, row);
+            next = row.nextElementSibling;
+          } else {
+            break;
+          }
+        }
+
+        updateTransform(ev.clientY);
+      };
+
+      const finish = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        if (!started) return;
+
+        try {
+          row.releasePointerCapture?.(pointerId);
+        } catch {}
+        row.style.transform = "";
+        row.classList.remove("is-dragging");
+        document.body.classList.remove("is-reordering");
+        isDraggingAccounts = false;
+
+        const nextKeys = [...list.querySelectorAll(".item-row[data-order-key]")].map((r) => r.dataset.orderKey);
+        const changed = nextKeys.length === initialKeys.length && nextKeys.some((k, i) => k !== initialKeys[i]);
+
+        if (changed) {
+          const prevOrder = state.config?.accountOrder || [];
+          if (state.config) state.config.accountOrder = nextKeys;
+          renderProbeAccountsDropdown();
+          api("config", { method: "PUT", body: { accountOrder: nextKeys } })
+            .then((res) => {
+              if (res?.config) state.config = res.config;
+              showToast(tr("账号排序已保存", "Order saved"), "ok");
+            })
+            .catch((err) => {
+              if (state.config) state.config.accountOrder = prevOrder;
+              renderAccounts();
+              renderProbeAccountsDropdown();
+              showToast(err.message, "err");
+            });
+        }
+
+        if (pendingAccountsRender) {
+          pendingAccountsRender = false;
+          renderAccounts();
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+    });
+  }
+
   function bindEvents() {
+    bindAccountsDragSort();
     $$(".tab").forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
     });

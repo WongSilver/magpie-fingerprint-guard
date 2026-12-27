@@ -880,6 +880,16 @@ export class GuardEngine extends EventEmitter {
         }
       }
     }
+    if (Array.isArray(cfg.accountOrder) && cfg.accountOrder.length > 0 && items.length > 1) {
+      const orderMap = new Map(cfg.accountOrder.map((k, i) => [norm(k), i]));
+      items.sort((a, b) => {
+        const ka = a.account ? `${a.provider}::${norm(a.account)}` : `api::${a.provider}::${norm(a.model)}`;
+        const kb = b.account ? `${b.provider}::${norm(b.account)}` : `api::${b.provider}::${norm(b.model)}`;
+        const ia = orderMap.has(ka) ? orderMap.get(ka) : Number.MAX_SAFE_INTEGER;
+        const ib = orderMap.has(kb) ? orderMap.get(kb) : Number.MAX_SAFE_INTEGER;
+        return ia - ib;
+      });
+    }
     return items;
   }
 
