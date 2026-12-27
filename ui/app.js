@@ -160,20 +160,38 @@
     }
   }
 
+  function fmtShortDate(iso) {
+    if (!iso) return "";
+    const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? `${m[2]}-${m[3]}` : String(iso).slice(0, 10);
+  }
+
   function renderHealth() {
     $("#version-badge").textContent = `v${state.version}`;
     const fp = state.health?.fingerprint;
+    const bank = state.runtime?.bankStatus || fp?.bank || null;
     const mp = state.health?.magpie;
     const pills = [];
 
     if (fp?.ok) {
-      const warnHist = fp.jobsCount >= 170 ? " warn" : "";
-      pills.push(
-        `<span class="badge ok${warnHist}" title="直连已安装的模型指纹插件 ${esc(fp.url)}"><span class="dot"></span>模型指纹 v${esc(fp.version)} · 历史 ${fp.jobsCount}/200</span>`,
-      );
+      if (bank?.updating) {
+        pills.push(
+          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>内置引擎 v${esc(fp.sdkVersion || fp.version)} · 同步指纹库中…</span>`,
+        );
+      } else if (bank?.ready) {
+        const dTag = bank.builtAt ? ` · 库 ${fmtShortDate(bank.builtAt)}` : "";
+        const mTag = bank.modelCount ? ` · ${bank.modelCount} 模型` : "";
+        pills.push(
+          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(fp.sdkVersion || fp.version)} · 直连网关 ${esc(fp.url)} · 指纹库构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>内置引擎 v${esc(fp.sdkVersion || fp.version)}${esc(mTag)}${esc(dTag)}</span>`,
+        );
+      } else {
+        pills.push(
+          `<span class="badge warn" title="首次巡检或点击更新按钮时将自动下载云端指纹库"><span class="dot"></span>内置引擎就绪 · 待下载指纹库</span>`,
+        );
+      }
     } else {
       pills.push(
-        `<span class="badge bad" title="${esc(fp?.error || "未连接")}"><span class="dot"></span>模型指纹插件未连接</span>`,
+        `<span class="badge bad" title="${esc(fp?.error || "未连接")}"><span class="dot"></span>Magpie 网关未连接</span>`,
       );
     }
 
@@ -188,13 +206,31 @@
     }
     $("#health-pills").innerHTML = pills.join("");
 
-    // 防呆引导横幅：未安装或未启用「模型指纹」插件时清晰提示，不误导用户
+    // 同步策略页里的指纹库状态行
+    const bankLine = $("#bank-info-line");
+    if (bankLine) {
+      if (bank?.updating) {
+        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在从云端下载最新模型指纹库…`;
+      } else if (bank?.ready) {
+        bankLine.textContent = `内置 lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 已收录 ${bank.modelCount || 0} 个模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`;
+      } else if (bank?.error) {
+        bankLine.textContent = `指纹库同步失败：${bank.error}`;
+      } else {
+        bankLine.textContent = `内置 lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载（首次巡检或点右侧按钮自动拉取）`;
+      }
+    }
+
+    // 仅在网关未连或指纹库下载报错时显示友好引导横幅
     const missBanner = $("#missing-fp-banner");
     if (fp && !fp.ok) {
       missBanner.innerHTML =
-        `⚠️ <strong>未检测到「模型指纹」插件运行</strong>（当前无法执行巡检，但不会影响 Magpie 使用或触发误熔断）。` +
-        `请先在左侧 <strong>插件 → 发现</strong> 中安装并启用 <strong>模型指纹</strong>（<code>@magpie-community/page-fingerprint</code>），` +
-        `或修改「巡检与熔断策略 → 高级连接」中的自定义端口后点击右上角「刷新」。`;
+        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(fp.error || fp.url)}）。` +
+        `请确认 Magpie 网关正在运行，或在「巡检与熔断策略 → 高级连接」核对网关地址后点击右上角「刷新」。`;
+      missBanner.classList.remove("hidden");
+    } else if (bank?.error && !bank?.ready) {
+      missBanner.innerHTML =
+        `<span>⚠️ <strong>云端指纹库下载失败</strong>：${esc(bank.error)}（将自动尝试 lm.ikale.io 与国内 jsdmirror 镜像）。</span>` +
+        `<button class="btn small" type="button" data-retry-bank="1">重试下载指纹库</button>`;
       missBanner.classList.remove("hidden");
     } else {
       missBanner.classList.add("hidden");
@@ -211,7 +247,7 @@
     if (!run) {
       banner.classList.add("hidden");
       btnRun.disabled = !fpReady;
-      btnRun.title = fpReady ? "" : "请先安装并启用「模型指纹」插件";
+      btnRun.title = fpReady ? "" : "Magpie 本地网关未连接";
       btnCancel.classList.add("hidden");
       return;
     }
@@ -437,7 +473,7 @@
 
         const fpReady = state.health?.fingerprint?.ok !== false;
         const checkBtn = checkModel
-          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "请先安装并启用「模型指纹」插件"}">立即检测</button>`
+          ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "Magpie 本地网关未连接"}">立即检测</button>`
           : "";
 
         const toggleAccBtn = acc.enabled
@@ -485,8 +521,7 @@
     $("#cfg-recheck-enabled").checked = cfg.recheck.enabled;
     $("#cfg-recheck-delay").value = cfg.recheck.delayMinutes;
     $("#cfg-only-enabled").checked = cfg.detection.onlyEnabledAccounts;
-    $("#cfg-auto-clean").checked = cfg.detection.autoCleanFingerprintHistory;
-    $("#cfg-max-history").value = cfg.detection.maxFingerprintHistory;
+    $("#cfg-bank-autocheck").checked = cfg.bank?.autoCheck !== false;
 
     $("#cfg-fuse-enabled").checked = cfg.fuse.enabled;
     $("#cfg-fuse-duration").value = String(cfg.fuse.durationHours);
@@ -506,13 +541,15 @@
     $("#cfg-digest-enabled").checked = Boolean(cfg.digest?.enabled);
     $("#cfg-digest-hour").value = cfg.digest?.hour ?? 9;
 
-    $("#cfg-fp-url").value = cfg.connection.fingerprintUrl || "";
+    $("#cfg-gw-url").value = cfg.connection.gatewayUrl || "";
+    $("#cfg-gw-key").value = cfg.connection.gatewayApiKey || "";
+    $("#cfg-bank-source").value = cfg.connection.bankSource || "";
     $("#cfg-magpie-url").value = cfg.connection.magpieWebUrl || "";
     $("#cfg-magpie-key").value = cfg.connection.magpieWebKey || "";
     $("#cfg-deadline").value = cfg.detection.deadlineSeconds;
     $("#cfg-sample-parallel").value = cfg.detection.sampleParallel;
     $("#cfg-retry-on-error").value = cfg.detection.retryOnError ?? 1;
-    $("#cfg-api").value = cfg.detection.api || "auto";
+    $("#cfg-api").value = cfg.detection.api === "anthropic" ? "messages" : cfg.detection.api || "auto";
   }
 
   function fillNotifyForm() {
@@ -633,7 +670,7 @@
     const select = $("#new-rule-model");
     const models = state.catalog?.models || [];
     if (models.length === 0) {
-      select.innerHTML = `<option value="">未获取到模型（请检查模型指纹插件）</option>`;
+      select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
       return;
     }
     // 将有订阅账号的供应商模型排在最前面
@@ -678,6 +715,7 @@
   }
 
   function renderRuntimeViews() {
+    renderHealth();
     renderProxyRiskBanner();
     renderRunningBanner();
     renderKpis();
@@ -935,8 +973,6 @@
         detection: {
           confidenceThreshold: Number($("#cfg-confidence").value),
           onlyEnabledAccounts: $("#cfg-only-enabled").checked,
-          autoCleanFingerprintHistory: $("#cfg-auto-clean").checked,
-          maxFingerprintHistory: Number($("#cfg-max-history").value),
           deadlineSeconds: Number($("#cfg-deadline").value),
           sampleParallel: Number($("#cfg-sample-parallel").value),
           retryOnError: Number($("#cfg-retry-on-error").value),
@@ -968,8 +1004,13 @@
           enabled: $("#cfg-digest-enabled").checked,
           hour: Number($("#cfg-digest-hour").value),
         },
+        bank: {
+          autoCheck: $("#cfg-bank-autocheck").checked,
+        },
         connection: {
-          fingerprintUrl: $("#cfg-fp-url").value.trim(),
+          gatewayUrl: $("#cfg-gw-url").value.trim(),
+          gatewayApiKey: $("#cfg-gw-key").value.trim(),
+          bankSource: $("#cfg-bank-source").value.trim(),
           magpieWebUrl: $("#cfg-magpie-url").value.trim(),
           magpieWebKey: $("#cfg-magpie-key").value.trim(),
         },
@@ -1032,13 +1073,29 @@
 
     $("#filter-alerts-only").addEventListener("change", renderEvents);
 
-    $("#btn-cleanup-fp").addEventListener("click", async () => {
+    const triggerBankCheck = async (btn) => {
+      if (btn) btn.disabled = true;
+      showToast("正在检查云端最新模型指纹库…");
       try {
-        const res = await api("fingerprint/cleanup", { method: "POST" });
-        showToast(`已清理 ${res.deleted} 条旧指纹记录（当前剩余 ${res.total} 条）`, "ok");
+        const res = await api("bank/check", { method: "POST", body: { apply: true } });
+        if (res.updated) {
+          showToast(`模型指纹库已更新（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+        } else {
+          showToast(`当前已是最新指纹库（${res.modelCount || 0} 个模型，构建于 ${fmtShortDate(res.builtAt)}）`, "ok");
+        }
         await loadBootstrap(true);
       } catch (err) {
-        showToast(err.message, "err");
+        showToast(`检查指纹库失败：${err.message}`, "err");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+
+    $("#btn-check-bank")?.addEventListener("click", () => triggerBankCheck($("#btn-check-bank")));
+
+    $("#missing-fp-banner").addEventListener("click", (e) => {
+      if (e.target.dataset?.retryBank) {
+        triggerBankCheck(e.target);
       }
     });
 

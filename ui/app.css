@@ -882,6 +882,11 @@ select:focus {
 }
 
 .banner.warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
   background: color-mix(in srgb, var(--amber) 12%, var(--card));
   border-color: color-mix(in srgb, var(--amber) 45%, transparent);
   color: var(--fg);

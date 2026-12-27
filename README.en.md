@@ -1,8 +1,8 @@
 # Magpie Fingerprint Guard
 
-[简体中文](README.md) · English · [Magpie](https://github.com/yetone/magpie) · [Magpie Fingerprint](https://github.com/KaranocaVe/magpie-fingerprint)
+[简体中文](README.md) · English · [Magpie](https://github.com/yetone/magpie) · [lm-detector / Dubias](https://github.com/Ikaleio/dubias)
 
-A zero-dependency sidebar page plugin for [Magpie](https://github.com/yetone/magpie) that delegates detection to the installed community **Fingerprint** plugin (`@magpie-community/page-fingerprint`), adding **scheduled patrol, two-step confirmation, alert notifications, and an automatic account circuit breaker**.
+A **standalone, zero-external-plugin** sidebar page plugin for [Magpie](https://github.com/yetone/magpie) with a built-in MIT [`lmfpd-sdk`](https://github.com/Ikaleio/dubias) (v0.4.0) fingerprint engine and automatic daily cloud reference-bank updates. Provides **scheduled patrol, speed-spike pre-check, two-step confirmation, 7-channel alerts, automatic account circuit breaking, and cooldown auto-recheck**.
 
 ## Preview
 
@@ -12,18 +12,18 @@ A zero-dependency sidebar page plugin for [Magpie](https://github.com/yetone/mag
 
 ---
 
-## Decoupled Design
+## Standalone Design & Automatic New-Model Support
 
-- **No embedded fingerprint SDK or reference bank**: Communicates with the already-installed `@magpie-community/page-fingerprint` service over loopback HTTP (`http://127.0.0.1:3488` by default).
-- **Always up to date**: Updating the upstream Fingerprint plugin for new models and reference banks automatically makes them available here without touching this plugin.
-- **Safe fallback**: If the Fingerprint plugin is not installed or stopped, Magpie continues unaffected, patrols are gracefully skipped without false positives, and the UI displays an installation banner.
+- **Single-plugin install**: No companion fingerprint plugin required; no 200-job history cap or manual-run lock conflicts.
+- **Automatic cloud reference-bank updates**: Bundles MIT `lmfpd-sdk@0.4.0` (zero runtime dependencies) and checks upstream [`Ikaleio/dubias`](https://github.com/Ikaleio/dubias) data (`https://lm.ikale.io/data/` with automatic fallback to `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`) every 24 hours with SHA-256 verification and atomic swap. Newly released LLMs are supported automatically without upgrading the plugin.
+- **Surgical per-sample retries**: Probes subscription accounts directly via Magpie's native `X-Magpie-Account` and `X-Magpie-Session` headers; transient proxy `502 EOF` or upstream overload errors retry only the failed challenge instead of wasting a full round.
 
 ---
 
 ## Features
 
-- **Scheduled Patrol & Zero-Cost Speed-Spike Pre-Check**: Configurable patrol interval and working-hours window, polite queueing around manual runs, rolling cleanup of older passing jobs (stays safely under the 200-job history cap), plus background `usage.jsonl` streaming tok/s and model-drift monitoring that triggers immediate fingerprint verification when speed spikes (e.g. `+25%`).
-- **Two-Step Confirmation & Proxy/IP Risk Alert**: Flags suspected degradation when predicted model differs and confidence `>= 70%`, schedules a targeted recheck after 3 minutes before taking action, and flags potential shared proxy/IP risk when 2+ accounts under the same provider degrade concurrently.
+- **Scheduled Patrol & Zero-Cost Speed-Spike Pre-Check**: Configurable patrol interval and working-hours window, plus background `usage.jsonl` streaming tok/s and model-drift monitoring that triggers immediate fingerprint verification when speed spikes (e.g. `+25%`).
+- **Two-Step Confirmation & Proxy/IP Risk Alert**: Flags suspected degradation when predicted model differs and confidence `>= 70%`, persists and schedules a targeted recheck after 3 minutes before taking action, and flags potential shared proxy/IP risk when 2+ accounts under the same provider degrade concurrently.
 - **7 Notification Channels & Daily Digest**: Built-in DingTalk (HMAC-SHA256), WeCom, Feishu/Lark (signed card), Telegram, Discord, Bark (iOS), and Generic JSON Webhook with one-click **Test & Save**, concise 4-line alerts, account quota & live tok/s badges, and optional daily summary digest.
 - **Automatic Circuit Breaker & Cooldown Auto-Recheck**: Calls Magpie's native `POST /api/login/off` to pause confirmed degraded accounts with a configurable minimum active-account safety floor (default `1`), and periodically rechecks fused accounts (default every 12h) to notify or optionally auto-restore once genuine model responses return.
 
@@ -31,15 +31,13 @@ A zero-dependency sidebar page plugin for [Magpie](https://github.com/yetone/mag
 
 ## Installation
 
-1. Install and enable the community Fingerprint plugin first:
-   ```sh
-   magpie plugin add @magpie-community/page-fingerprint
-   ```
-2. Install Fingerprint Guard:
-   ```sh
-   magpie plugin add github:WongSilver/magpie-fingerprint-guard
-   ```
-3. Open **Fingerprint Guard** from the Magpie sidebar to configure models, thresholds, and notification channels.
+No companion plugins required (requires Magpie with `page.service` and Bun 1.4.4+):
+
+```sh
+magpie plugin add github:WongSilver/magpie-fingerprint-guard
+```
+
+Open **Fingerprint Guard** from the Magpie sidebar to configure models, thresholds, and notification channels.
 
 ---
 
@@ -50,6 +48,7 @@ bun test
 bun src/cli.js
 ```
 
-## License
+## Credits & License
 
-[MIT](LICENSE)
+- Built-in fingerprint engine and cloud reference data powered by [Ikaleio/dubias](https://github.com/Ikaleio/dubias) (`lmfpd-sdk`, MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Licensed under [MIT](LICENSE).

@@ -295,6 +295,7 @@ export async function startGuardServer({
               runtime: engine.getRuntimeSnapshot(),
               health: {
                 fingerprint: fpHealth,
+                detector: fpHealth,
                 magpie: magpieHealth,
               },
               catalog: {
@@ -348,6 +349,30 @@ export async function startGuardServer({
           return;
         }
 
+        // 手动检查并更新云端模型指纹库
+        if (pathname === "/api/bank/check" && req.method === "POST") {
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (typeof fpClient?.checkBankUpdate !== "function") {
+            sendJson(res, 400, { error: "当前检测后端不支持手动更新指纹库" }, corsHeaders);
+            return;
+          }
+          const result = await fpClient.checkBankUpdate({
+            apply: body?.apply !== false,
+            forceDownload: Boolean(body?.forceDownload),
+          });
+          if (result?.updated) {
+            stateStore.addEvent({
+              type: "bank_updated",
+              level: "info",
+              title: `模型指纹库已更新（${result.modelCount || "?"} 个模型）`,
+              detail: `构建时间：${result.builtAt || "-"} · 来源：${result.source || "-"}`,
+            });
+            engine.emitUpdate("bank_updated");
+          }
+          sendJson(res, 200, { ...result, bank: fpClient.getBankStatus?.() || null }, corsHeaders);
+          return;
+        }
+
         // 立即执行完整巡检
         if (pathname === "/api/patrol/run" && req.method === "POST") {
           if (engine.runningTask) {
@@ -356,7 +381,7 @@ export async function startGuardServer({
           }
           const fpHealth = await fpClient.checkHealth();
           if (!fpHealth?.ok) {
-            sendJson(res, 503, { error: "未检测到「模型指纹」插件运行，请先安装并启用 @magpie-community/page-fingerprint" }, corsHeaders);
+            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
             return;
           }
           // 异步启动，立刻返回 202，前端通过 SSE 实时追踪进度
@@ -386,7 +411,7 @@ export async function startGuardServer({
           }
           const fpHealth = await fpClient.checkHealth();
           if (!fpHealth?.ok) {
-            sendJson(res, 503, { error: "未检测到「模型指纹」插件运行，请先安装并启用 @magpie-community/page-fingerprint" }, corsHeaders);
+            sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
             return;
           }
           const provider = body.provider || (String(body.model).includes("/") ? String(body.model).split("/")[0] : "");

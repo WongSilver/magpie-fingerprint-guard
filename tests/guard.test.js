@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { ConfigStore, MASKED_PLACEHOLDER, sanitizeConfigForUI } from "../src/config.js";
 import { GuardEngine, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
-import { FingerprintPluginClient } from "../src/fingerprint-client.js";
+import {
+  LocalFingerprintDetector,
+  SDK_VERSION,
+  chooseApi,
+  discoverGatewayUrl,
+  encodeAccountHeader,
+  filterCatalogModels,
+  readBankManifest,
+  verifyBankFileChecksum,
+} from "../src/local-detector.js";
 import { MagpieClient } from "../src/magpie-client.js";
 import { buildNotificationContent, dispatchNotifications, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
@@ -674,32 +683,175 @@ describe("SpeedWatch zero-cost anomaly detection", () => {
   });
 });
 
-describe("FingerprintPluginClient history cleanup", () => {
-  test("deletes oldest managed ok jobs first and preserves degraded and user manual jobs", async () => {
+describe("LocalFingerprintDetector standalone engine", () => {
+  test("filters routing groups & non-text models, chooses protocol, and encodes account headers", () => {
+    const models = filterCatalogModels([
+      { id: "codex/gpt-6.3-astra", display_name: "GPT 6.3 Astra", native_endpoints: ["/v1/responses"] },
+      { id: "google-vertex/gemini-4-neon", display_name: "Gemini 4 Neon" },
+      { id: "claude/claude-opus-5.6", native_endpoints: ["/v1/messages"] },
+      { id: "group/default", magpie_cards: [{ id: "a" }] },
+      { id: "auto/smart", magpie_by: "routing group", owned_by: "system" },
+      { id: "codex/gpt-image-2", kind: "image" },
+      { id: "openai/text-embedding-3-large", type: "embedding" },
+      { id: "bare-model-without-provider" },
+    ]);
+    expect(models.map((m) => m.id)).toEqual([
+      "codex/gpt-6.3-astra",
+      "google-vertex/gemini-4-neon",
+      "claude/claude-opus-5.6",
+    ]);
+    expect(chooseApi("auto", models[0])).toBe("responses");
+    expect(chooseApi("auto", models[1])).toBe("chat_completions");
+    expect(chooseApi("auto", models[2])).toBe("messages");
+    expect(chooseApi("anthropic", models[0])).toBe("messages");
+    expect(encodeAccountHeader("demo@example.com")).toBe("demo@example.com");
+    expect(encodeAccountHeader("测试账号")).toBe(encodeURIComponent("测试账号"));
+    expect(discoverGatewayUrl("[::]:20801")).toBe("http://127.0.0.1:20801");
+    expect(discoverGatewayUrl("0.0.0.0:3425")).toBe("http://127.0.0.1:3425");
+  });
+
+  test("reads bank manifest header and verifies sha256 payload checksum", async () => {
     const dir = makeTmpDir();
-    const stateStore = new StateStore(dir);
-    const jobs = [];
-    for (let i = 1; i <= 15; i++) {
-      const id = `job-${String(i).padStart(2, "0")}`;
-      jobs.push({ id, state: "completed", createdAt: `2026-12-25T00:${String(i).padStart(2, "0")}:00Z` });
-      if (i <= 8) stateStore.recordManagedJob(id, { outcome: "ok" });
-      else if (i <= 10) stateStore.recordManagedJob(id, { outcome: "degraded" });
-      // 11..15 are manual user jobs (not in managedJobs)
-    }
+    const binPath = path.join(dir, "reference.bin");
+    const payload = Buffer.from("mock-detector-binary-payload-v2");
+    const crypto = await import("node:crypto");
+    const sha = crypto.createHash("sha256").update(payload).digest("hex");
+    const bundle = Buffer.from(
+      JSON.stringify({
+        schema: "lmfpd-data-v1",
+        detector_schema: "shared-detector-v2",
+        built_at: "2026-12-22T07:32:45.044Z",
+        models: [{ id: "gpt-6.3-astra" }, { id: "gpt-5.6-luna" }],
+        files: { "shared_detector.bin": { sha256: sha } },
+      }),
+      "utf8",
+    );
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(bundle.length, 0);
+    fs.writeFileSync(binPath, Buffer.concat([lenBuf, bundle, payload]));
 
-    const deletedIds = [];
-    const client = new FingerprintPluginClient({
-      getConfig: () => ({ connection: { fingerprintUrl: "http://127.0.0.1:3488" } }),
-    });
-    client.listJobs = async () => jobs;
-    client.deleteJob = async (id) => {
-      deletedIds.push(id);
-    };
+    const m = await readBankManifest(binPath);
+    expect(m.modelCount).toBe(2);
+    expect(m.builtAt).toBe("2026-12-22T07:32:45.044Z");
+    expect(m.version).toBe(sha);
+    const verified = await verifyBankFileChecksum(binPath, sha);
+    expect(verified.version).toBe(sha);
 
-    const res = await client.cleanupHistory({ maxKeep: 10, stateStore });
-    expect(res.deleted).toBe(5);
-    expect(deletedIds).toEqual(["job-01", "job-02", "job-03", "job-04", "job-05"]);
+    await expect(verifyBankFileChecksum(binPath, "0".repeat(64))).rejects.toThrow("checksum mismatch");
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("routes per-account probes through scoped loopback proxy and retries only the failed sample", async () => {
+    const dir = makeTmpDir();
+    const capturedHeaders = [];
+
+    // Mock Magpie local gateway
+    const http = await import("node:http");
+    const mockGateway = http.createServer((req, res) => {
+      if (req.url === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [{ id: "codex/gpt-6.3-astra", display_name: "GPT 6.3 Astra", native_endpoints: ["/v1/responses"] }],
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/v1/magpie/route")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ route: { model: "codex/gpt-6.3-astra" } }));
+        return;
+      }
+      if (req.url === "/v1/responses") {
+        capturedHeaders.push({
+          account: req.headers["x-magpie-account"],
+          session: req.headers["x-magpie-session"],
+        });
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "X-Magpie-Provider": "codex",
+          "X-Magpie-Model": "codex/gpt-6.3-astra",
+        });
+        res.end("data: {}\n\n");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = mockGateway.address().port;
+
+    let sampleCalls = 0;
+    const detector = new LocalFingerprintDetector({
+      getConfig: () => ({
+        connection: { gatewayUrl: `http://127.0.0.1:${gwPort}`, gatewayApiKey: "", bankSource: "" },
+        bank: { autoCheck: false },
+      }),
+      dataDir: dir,
+      generateChallengesImpl: () => [
+        { id: "c1", expected_count: 300, prompt: "p1" },
+        { id: "c2", expected_count: 305, prompt: "p2" },
+        { id: "c3", expected_count: 310, prompt: "p3" },
+      ],
+      requestSampleImpl: async (cfg, ch) => {
+        sampleCalls++;
+        // Actually send POST through the scoped loopback proxy to verify header injection!
+        const res = await fetch(`${cfg.baseUrl}/responses`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model: cfg.model }),
+        });
+        await res.text();
+        // Fail sample #2 on first attempt only; retry must re-run ONLY sample #2 (total 4 calls, not 6!)
+        if (ch.id === "c2" && sampleCalls === 2) {
+          return { state: "failed", text: "", raw_text: "", count: 0, expected_count: ch.expected_count, error: "502 EOF" };
+        }
+        return {
+          state: "complete",
+          text: "1,2,3",
+          raw_text: "1,2,3",
+          count: ch.expected_count,
+          expected_count: ch.expected_count,
+          first_byte_ms: 420,
+          response_model: cfg.model,
+          response_id: `resp-${sampleCalls}`,
+          error: null,
+        };
+      },
+    });
+    detector.detector = {
+      builtAt: "2026-12-22T07:32:45.044Z",
+      analyze: (outputs) => ({
+        decision: "scored",
+        prediction: "gpt-6.3-astra",
+        prediction_name: "gpt-6.3-astra",
+        results: [{ model: "gpt-6.3-astra", display_name: "gpt-6.3-astra", probability: 0.96, score: 3.7 }],
+        used_outputs: outputs.length,
+      }),
+    };
+    detector.bankMeta = { builtAt: "2026-12-22T07:32:45.044Z", checkedAtMs: Date.now(), modelCount: 89, version: "a".repeat(64) };
+    detector.bankStatus.ready = true;
+    detector.bankStatus.builtAt = "2026-12-22T07:32:45.044Z";
+
+    try {
+      const job = await detector.runSingleDetection(
+        { model: "codex/gpt-6.3-astra", account: "demo@example.com", sampleParallel: 1, retryOnError: 1 },
+        { sampleRetryDelayMs: 5 },
+      );
+      expect(job.state).toBe("completed");
+      expect(job.bank.sdk).toBe(SDK_VERSION);
+      expect(sampleCalls).toBe(4); // 3 challenges + 1 surgical retry for c2
+      expect(capturedHeaders.length).toBe(4);
+      expect(capturedHeaders.every((h) => h.account === "demo@example.com")).toBe(true);
+      expect(capturedHeaders.every((h) => String(h.session || "").startsWith("fp-guard-"))).toBe(true);
+      const ev = evaluateFingerprintJob(job, "codex/gpt-6.3-astra", { confidenceThreshold: 70 });
+      expect(ev.verdict).toBe("ok");
+      expect(ev.prediction).toBe("gpt-6.3-astra");
+    } finally {
+      await detector.close();
+      await new Promise((r) => mockGateway.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -790,7 +942,12 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       notifications: { dingtalk: { enabled: true, webhook: "https://dt.example/real", secret: "SECreal" } },
     });
     const stateStore = new StateStore(dir);
-    const fpClient = { checkHealth: async () => ({ ok: true, version: "0.2.10", jobsCount: 5 }), getModelsAndAccounts: async () => ({ models: [], accounts: [] }) };
+    const fpClient = {
+      checkHealth: async () => ({ ok: true, mode: "builtin", version: "0.4.0", sdkVersion: "0.4.0", bank: { ready: true, modelCount: 89, builtAt: "2026-12-22T07:32:45.044Z" } }),
+      getModelsAndAccounts: async () => ({ models: [], accounts: [] }),
+      checkBankUpdate: async () => ({ ok: true, updated: true, modelCount: 90, builtAt: "2026-12-27T00:00:00.000Z", source: "https://lm.ikale.io/data/" }),
+      getBankStatus: () => ({ ready: true, modelCount: 90, builtAt: "2026-12-27T00:00:00.000Z", sdkVersion: "0.4.0" }),
+    };
     const magpieClient = { checkHealth: async () => ({ ok: true, providerCount: 2 }), getSubscriptionProviders: async () => [] };
     const engine = new GuardEngine({ configStore, stateStore, fpClient, magpieClient });
 
@@ -831,6 +988,17 @@ describe("Schedule window & Config secret masking & HTTP Server", () => {
       expect(html).not.toContain("__GUARD_VERSION__");
       const pkgVer = JSON.parse(fs.readFileSync(path.resolve(import.meta.dir, "..", "package.json"), "utf8")).version;
       expect(html).toContain(`v${pkgVer}`);
+
+      // Verify POST /api/bank/check manual update endpoint
+      const bankRes = await fetch(`http://127.0.0.1:${srv.port}/api/bank/check`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apply: true }),
+      });
+      expect(bankRes.status).toBe(200);
+      const bankData = await bankRes.json();
+      expect(bankData.updated).toBe(true);
+      expect(bankData.modelCount).toBe(90);
     } finally {
       engine.stop();
       await srv.close();

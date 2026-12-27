@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_PORT = 3489;
-export const DEFAULT_FINGERPRINT_PORT = 3488;
 export const MASKED_PLACEHOLDER = "••••••••";
 
 export function getDataDir(customDir) {
@@ -71,9 +70,15 @@ export function createDefaultConfig() {
       enabled: false,
       hour: 9, // 默认北京时间 09:00 推送前 24 小时简报
     },
+    // 内置云端模型指纹库自动更新
+    bank: {
+      autoCheck: true, // 默认每 24 小时从 lm.ikale.io / 国内镜像自动热更新模型指纹库
+    },
     // 连接设置（留空即自动发现）
     connection: {
-      fingerprintUrl: "",
+      gatewayUrl: "",
+      gatewayApiKey: "",
+      bankSource: "",
       magpieWebUrl: "",
       magpieWebKey: "",
     },
@@ -152,6 +157,8 @@ export function normalizeConfig(input, existing = null) {
         cooldownRecheck: { ...def.cooldownRecheck, ...(existing.cooldownRecheck || {}) },
         speedWatch: { ...def.speedWatch, ...(existing.speedWatch || {}) },
         digest: { ...def.digest, ...(existing.digest || {}) },
+        bank: { ...def.bank, ...(existing.bank || {}) },
+        connection: { ...def.connection, ...(existing.connection || {}) },
         notifications: {
           ...def.notifications,
           ...(existing.notifications || {}),
@@ -174,6 +181,7 @@ export function normalizeConfig(input, existing = null) {
   const cr = src.cooldownRecheck || {};
   const sw = src.speedWatch || {};
   const dg = src.digest || {};
+  const bk = src.bank || {};
   const c = src.connection || {};
   const n = src.notifications || {};
 
@@ -224,9 +232,12 @@ export function normalizeConfig(input, existing = null) {
       sampleParallel: clampInt(d.sampleParallel ?? prev.detection.sampleParallel, 1, 3, def.detection.sampleParallel),
       retryOnError: clampInt(d.retryOnError ?? prev.detection.retryOnError, 0, 3, def.detection.retryOnError),
       deadlineSeconds: clampInt(d.deadlineSeconds ?? prev.detection.deadlineSeconds, 30, 900, def.detection.deadlineSeconds),
-      api: ["auto", "chat_completions", "responses", "anthropic", "gemini"].includes(d.api)
-        ? d.api
-        : prev.detection.api || "auto",
+      api: (() => {
+        const raw = d.api === "anthropic" ? "messages" : d.api;
+        if (["auto", "chat_completions", "responses", "messages"].includes(raw)) return raw;
+        const prevApi = prev.detection.api === "anthropic" ? "messages" : prev.detection.api;
+        return ["auto", "chat_completions", "responses", "messages"].includes(prevApi) ? prevApi : "auto";
+      })(),
       effort: typeof d.effort === "string" ? d.effort.slice(0, 64) : prev.detection.effort || "",
       serviceTier: ["default", "flex", "fast", "ultrafast"].includes(d.serviceTier)
         ? d.serviceTier
@@ -277,9 +288,14 @@ export function normalizeConfig(input, existing = null) {
       enabled: dg.enabled !== undefined ? Boolean(dg.enabled) : prev.digest.enabled,
       hour: clampInt(dg.hour ?? prev.digest.hour, 0, 23, def.digest.hour),
     },
+    bank: {
+      autoCheck: bk.autoCheck !== undefined ? Boolean(bk.autoCheck) : prev.bank.autoCheck,
+    },
     connection: {
-      fingerprintUrl:
-        c.fingerprintUrl !== undefined ? String(c.fingerprintUrl).trim().replace(/\/+$/, "") : prev.connection.fingerprintUrl,
+      gatewayUrl:
+        c.gatewayUrl !== undefined ? String(c.gatewayUrl).trim().replace(/\/+$/, "") : prev.connection.gatewayUrl || "",
+      gatewayApiKey: mergeSecret(c.gatewayApiKey, prev.connection.gatewayApiKey),
+      bankSource: c.bankSource !== undefined ? String(c.bankSource).trim() : prev.connection.bankSource || "",
       magpieWebUrl:
         c.magpieWebUrl !== undefined ? String(c.magpieWebUrl).trim().replace(/\/+$/, "") : prev.connection.magpieWebUrl,
       magpieWebKey: mergeSecret(c.magpieWebKey, prev.connection.magpieWebKey),
@@ -353,6 +369,8 @@ export function normalizeConfig(input, existing = null) {
 export function sanitizeConfigForUI(cfg) {
   const clone = structuredClone(cfg);
   const mask = (v) => (v ? MASKED_PLACEHOLDER : "");
+  clone.connection.gatewayApiKey = mask(clone.connection.gatewayApiKey);
+  clone.connection._hasGatewayApiKey = Boolean(cfg.connection.gatewayApiKey);
   clone.connection.magpieWebKey = mask(clone.connection.magpieWebKey);
   clone.connection._hasMagpieWebKey = Boolean(cfg.connection.magpieWebKey);
 

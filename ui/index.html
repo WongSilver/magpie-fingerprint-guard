@@ -68,7 +68,7 @@
           <div class="card-head">
             <div>
               <h2>监控目标规则</h2>
-              <p class="muted small">模型列表从已安装的「模型指纹」插件实时读取，不写死模型名，指纹插件更新后自动支持新模型。</p>
+              <p class="muted small">内置 lm-detector (lmfpd-sdk) 引擎，云端模型指纹库自动热更，单插件开箱即用。</p>
             </div>
             <button id="btn-add-rule-toggle" class="btn primary small" type="button">+ 添加监控模型</button>
           </div>
@@ -181,15 +181,18 @@
                 </div>
               </label>
               <label>
-                <span>指纹历史自动清理</span>
+                <span>云端指纹库热更新</span>
                 <div class="check-field">
-                  <label class="inline-check"><input id="cfg-auto-clean" type="checkbox" /> 自动清理旧正常记录（防满 200）</label>
+                  <label class="inline-check"><input id="cfg-bank-autocheck" type="checkbox" /> 每 24 小时自动同步新模型指纹库</label>
                 </div>
+                <small class="muted" id="bank-info-line">内置 lmfpd-sdk v0.4.0 · 正在读取指纹库信息…</small>
               </label>
               <label>
-                <span>保留指纹历史上限（条）</span>
-                <input id="cfg-max-history" type="number" min="20" max="180" />
-                <small class="muted">原指纹插件硬上限为 200，建议保留 120 条</small>
+                <span>手动同步新模型</span>
+                <div class="check-field">
+                  <button id="btn-check-bank" class="btn small" type="button">检查并更新指纹库</button>
+                </div>
+                <small class="muted">主源 lm.ikale.io · 自动回退国内 jsdmirror 镜像</small>
               </label>
             </div>
           </div>
@@ -318,8 +321,19 @@
             <summary class="details-summary">高级连接与采样设置（通常留空自动发现即可）</summary>
             <div class="form-grid cols-3" style="margin-top: 16px;">
               <label>
-                <span>模型指纹插件地址</span>
-                <input id="cfg-fp-url" type="text" placeholder="留空自动发现 (默认 http://127.0.0.1:3488)" />
+                <span>Magpie 本地网关地址</span>
+                <input id="cfg-gw-url" type="text" placeholder="留空自动发现 (如 http://127.0.0.1:20801)" />
+              </label>
+              <label>
+                <span>Magpie 网关 Key（可选）</span>
+                <div class="secret-wrap">
+                  <input id="cfg-gw-key" type="password" autocomplete="off" placeholder="本机免密访问时留空即可" />
+                  <button class="eye-btn" type="button" data-toggle-secret="cfg-gw-key" title="显示/隐藏" aria-label="显示/隐藏"></button>
+                </div>
+              </label>
+              <label>
+                <span>指纹库自定义源（可选）</span>
+                <input id="cfg-bank-source" type="text" placeholder="留空默认 lm.ikale.io + 国内镜像" />
               </label>
               <label>
                 <span>Magpie Web 管理地址</span>
@@ -333,6 +347,15 @@
                 </div>
               </label>
               <label>
+                <span>API 协议</span>
+                <select id="cfg-api">
+                  <option value="auto">auto（按模型自动选择）</option>
+                  <option value="responses">responses</option>
+                  <option value="chat_completions">chat_completions</option>
+                  <option value="messages">messages (Anthropic)</option>
+                </select>
+              </label>
+              <label>
                 <span>单目标超时（秒）</span>
                 <input id="cfg-deadline" type="number" min="30" max="900" />
               </label>
@@ -341,18 +364,8 @@
                 <input id="cfg-sample-parallel" type="number" min="1" max="3" />
               </label>
               <label>
-                <span>采样出错自动重试次数（0-3）</span>
+                <span>单样本出错自动重试次数（0-3）</span>
                 <input id="cfg-retry-on-error" type="number" min="0" max="3" />
-              </label>
-              <label>
-                <span>API 协议</span>
-                <select id="cfg-api">
-                  <option value="auto">auto（自动）</option>
-                  <option value="responses">responses</option>
-                  <option value="chat_completions">chat_completions</option>
-                  <option value="anthropic">anthropic</option>
-                  <option value="gemini">gemini</option>
-                </select>
               </label>
             </div>
           </details>
@@ -629,7 +642,6 @@
               </label>
             </div>
             <div class="row-gap">
-              <button id="btn-cleanup-fp" class="btn small" type="button">清理指纹历史</button>
               <button id="btn-clear-events" class="btn small" type="button">清空日志</button>
             </div>
           </div>

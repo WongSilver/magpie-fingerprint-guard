@@ -1,6 +1,6 @@
-import { ConfigStore, DEFAULT_FINGERPRINT_PORT, DEFAULT_PORT } from "./config.js";
+import { ConfigStore, DEFAULT_PORT } from "./config.js";
 import { GuardEngine } from "./engine.js";
-import { FingerprintPluginClient } from "./fingerprint-client.js";
+import { LocalFingerprintDetector } from "./local-detector.js";
 import { MagpieClient } from "./magpie-client.js";
 import { startGuardServer } from "./server.js";
 import { StateStore } from "./storage.js";
@@ -27,14 +27,11 @@ async function isCompatibleServiceRunning(port) {
 
 export async function startGuardService(options = {}) {
   const port = parsePort(options.port ?? process.env.MAGPIE_GUARD_PORT, DEFAULT_PORT);
-  const fingerprintPort = parsePort(
-    options.fingerprintPort ?? process.env.MAGPIE_FINGERPRINT_PORT,
-    DEFAULT_FINGERPRINT_PORT,
-  );
   const dataDir = options.dataDir;
 
   let srv = null;
   let engine = null;
+  let detector = null;
   let closed = false;
   let booting = null;
   let lastErrMsg = "";
@@ -45,17 +42,19 @@ export async function startGuardService(options = {}) {
 
     const configStore = new ConfigStore(dataDir);
     const stateStore = new StateStore(dataDir);
-    const fpClient = new FingerprintPluginClient({
+    let eng = null;
+    const det = new LocalFingerprintDetector({
       getConfig: () => configStore.get(),
-      defaultPort: fingerprintPort,
+      dataDir,
+      onBankUpdated: () => eng?.emitUpdate("bank_updated"),
     });
     const magpieClient = new MagpieClient({
       getConfig: () => configStore.get(),
     });
-    const eng = new GuardEngine({
+    eng = new GuardEngine({
       configStore,
       stateStore,
-      fpClient,
+      fpClient: det,
       magpieClient,
     });
 
@@ -64,20 +63,23 @@ export async function startGuardService(options = {}) {
         port,
         configStore,
         stateStore,
-        fpClient,
+        fpClient: det,
         magpieClient,
         engine: eng,
       });
       if (closed) {
         eng.stop();
+        await det.close();
         await started.close();
         return;
       }
       srv = started;
       engine = eng;
+      detector = det;
       engine.start();
     } catch (err) {
       eng.stop();
+      await det.close().catch(() => {});
       if (err?.code === "EADDRINUSE" && (await isCompatibleServiceRunning(port))) {
         return;
       }
@@ -124,8 +126,10 @@ export async function startGuardService(options = {}) {
       clearInterval(recoveryTimer);
       await booting;
       engine?.stop();
+      await detector?.close();
       await srv?.close();
       engine = null;
+      detector = null;
       srv = null;
     },
   };

@@ -24,7 +24,7 @@ export function createInitialState() {
     pendingRechecks: {},
     // 最近检测/告警/熔断记录（倒序，最新在前）
     events: [],
-    // 哨兵创建的 page-fingerprint job ID 记录
+    // 最近检测任务 ID 索引
     managedJobs: {},
   };
 }

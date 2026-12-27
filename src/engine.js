@@ -60,7 +60,7 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
 }
 
 /**
- * 根据已安装 page-fingerprint 插件返回的 Job 对象进行降智判定。
+ * 根据指纹检测返回的 Job 对象进行降智判定。
  */
 export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 70, allowedPredictions = [] } = {}) {
   const jobId = job?.id || "";
@@ -246,6 +246,7 @@ export class GuardEngine extends EventEmitter {
     this.cooldownTimer = null;
     this.speedTimer = null;
     this.digestTimer = null;
+    this.bankTimer = null;
 
     this.latestSpeedMetrics = {};
     this.pendingRechecks = new Map();
@@ -311,7 +312,8 @@ export class GuardEngine extends EventEmitter {
         if (!this.stopped) {
           this.restorePendingRechecks();
           this.rescheduleAll();
-          // 启动后先静默刷一次速度指标用于 UI 展示（不主动触发指纹检测）
+          // 启动后静默检查/预热本地模型指纹库，并在后台刷一次速度指标用于 UI 展示
+          this.fpClient?.ensureBankFreshInBackground?.();
           this.refreshSpeedMetricsOnly();
         }
       });
@@ -345,13 +347,14 @@ export class GuardEngine extends EventEmitter {
 
   stop() {
     this.stopped = true;
-    for (const t of [this.patrolTimer, this.cooldownTimer, this.speedTimer, this.digestTimer]) {
+    for (const t of [this.patrolTimer, this.cooldownTimer, this.speedTimer, this.digestTimer, this.bankTimer]) {
       if (t) clearTimeout(t);
     }
     this.patrolTimer = null;
     this.cooldownTimer = null;
     this.speedTimer = null;
     this.digestTimer = null;
+    this.bankTimer = null;
     this.nextPatrolAt = null;
     for (const item of this.pendingRechecks.values()) {
       clearTimeout(item.timer);
@@ -415,6 +418,10 @@ export class GuardEngine extends EventEmitter {
       clearInterval(this.digestTimer);
       this.digestTimer = null;
     }
+    if (this.bankTimer) {
+      clearInterval(this.bankTimer);
+      this.bankTimer = null;
+    }
     if (this.stopped) return;
 
     const cfg = this.configStore.get();
@@ -448,6 +455,14 @@ export class GuardEngine extends EventEmitter {
         });
       }, 5 * 60 * 1000);
       if (typeof this.digestTimer.unref === "function") this.digestTimer.unref();
+    }
+
+    // 4. 云端模型指纹库自动热更检查器（每 6 小时检查是否到达 24h 刷新间隔）
+    if (cfg.bank?.autoCheck !== false && typeof this.fpClient?.ensureBankFreshInBackground === "function") {
+      this.bankTimer = setInterval(() => {
+        this.fpClient.ensureBankFreshInBackground();
+      }, 6 * 60 * 60 * 1000);
+      if (typeof this.bankTimer.unref === "function") this.bankTimer.unref();
     }
   }
 
@@ -636,10 +651,12 @@ export class GuardEngine extends EventEmitter {
    */
   async detectAndEvaluateWithRetry(item, { signal, retryDelayMs = 8000 } = {}) {
     const cfg = this.configStore.get();
-    const maxRetries = Math.max(0, Math.min(3, Number(cfg.detection?.retryOnError ?? 1)));
+    const configuredRetries = Math.max(0, Math.min(3, Number(cfg.detection?.retryOnError ?? 1)));
+    // 内置引擎已支持按单条失败样本精准重试，避免整轮重复扣额度
+    const outerRetries = this.fpClient?.handlesSampleRetries ? 0 : configuredRetries;
     let lastEval = null;
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= outerRetries; attempt++) {
       if (signal?.aborted) throw new Error("Aborted");
       if (attempt > 0 && retryDelayMs > 0) {
         await new Promise((resolve, reject) => {
@@ -666,6 +683,7 @@ export class GuardEngine extends EventEmitter {
             strict: cfg.detection.strict,
             sampleParallel: cfg.detection.sampleParallel,
             deadlineSeconds: cfg.detection.deadlineSeconds,
+            retryOnError: configuredRetries,
           },
           { stateStore: this.stateStore, signal },
         );
@@ -1065,8 +1083,8 @@ export class GuardEngine extends EventEmitter {
               type: "patrol_skipped_no_fp",
               level: "warning",
               trigger,
-              title: "巡检跳过：未检测到「模型指纹」插件运行",
-              detail: `请先在 Magpie 安装并启用 @magpie-community/page-fingerprint（${fpHealth?.error || "服务未响应"}）。未触发任何熔断。`,
+              title: "巡检跳过：Magpie 本地网关未就绪",
+              detail: `${fpHealth?.error || "无法连接 Magpie 本地网关"}。未触发任何熔断。`,
             });
           }
           this.emitUpdate("patrol_skipped");
@@ -1130,7 +1148,7 @@ export class GuardEngine extends EventEmitter {
           }
         }
 
-        if (cfg.detection.autoCleanFingerprintHistory) {
+        if (typeof this.fpClient?.cleanupHistory === "function" && !this.fpClient?.handlesSampleRetries && cfg.detection.autoCleanFingerprintHistory) {
           await this.fpClient
             .cleanupHistory({
               maxKeep: cfg.detection.maxFingerprintHistory,
@@ -1155,7 +1173,7 @@ export class GuardEngine extends EventEmitter {
       if (typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) {
-          throw new Error("未检测到「模型指纹」插件运行，请先安装并启用 @magpie-community/page-fingerprint");
+          throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
         }
       }
       const cfg = this.configStore.get();
@@ -1200,7 +1218,7 @@ export class GuardEngine extends EventEmitter {
           { phase: "primary", trigger, allowFuse, signal: abortController.signal },
         );
 
-        if (cfg.detection.autoCleanFingerprintHistory) {
+        if (typeof this.fpClient?.cleanupHistory === "function" && !this.fpClient?.handlesSampleRetries && cfg.detection.autoCleanFingerprintHistory) {
           await this.fpClient
             .cleanupHistory({ maxKeep: cfg.detection.maxFingerprintHistory, stateStore: this.stateStore })
             .catch(() => {});
@@ -1828,6 +1846,7 @@ export class GuardEngine extends EventEmitter {
       lastPatrolSummary: this.stateStore.state.lastPatrolSummary,
       lastSpeedScanAt: this.stateStore.state.lastSpeedScanAt,
       lastDigestDate: this.stateStore.state.lastDigestDate,
+      bankStatus: this.fpClient?.getBankStatus?.() || null,
       speedMetrics: this.latestSpeedMetrics,
       proxyRiskAlerts: activeProxyRisks,
       accountStates: this.stateStore.state.accountStates,

@@ -1,13 +1,13 @@
 {
   "name": "magpie-fingerprint-guard",
-  "version": "0.3.1",
-  "description": "指纹哨兵 · 复用已安装的 Magpie 模型指纹插件，提供定时巡检、速度突变预检、二次确认、全渠道异常推送、自动熔断与冷却自动复测。Scheduled model fingerprint patrol, speed-spike pre-check, two-step confirmation, multi-channel alerts, and automatic account circuit breaker for Magpie.",
+  "version": "0.4.0",
+  "description": "指纹哨兵 · 独立开箱即用的 Magpie 模型降智巡检与自动熔断插件。内置 lm-detector (lmfpd-sdk v0.4.0) 引擎与云端指纹库每日自动热更，提供定时巡检、速度突变预检、二次确认、7 渠道异常推送、自动熔断与冷却自动复测。Standalone model fingerprint patrol, cloud reference-bank auto-update, speed-spike pre-check, two-step confirmation, multi-channel alerts, and automatic account circuit breaker for Magpie.",
   "type": "module",
   "license": "MIT",
   "author": "WongSilver",
   "repository": {
     "type": "git",
-    "url": "https://github.com/WongSilver/magpie-fingerprint-guard.git"
+    "url": "git+https://github.com/WongSilver/magpie-fingerprint-guard.git"
   },
   "homepage": "https://github.com/WongSilver/magpie-fingerprint-guard#readme",
   "bugs": {
@@ -25,14 +25,16 @@
   "main": "src/plugin.js",
   "files": [
     "src",
+    "vendor",
     "ui",
     "page",
     "README.md",
     "README.en.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE"
   ],
   "engines": {
-    "bun": ">=1.4.2"
+    "bun": ">=1.4.4"
   },
   "scripts": {
     "start": "bun src/cli.js",
@@ -41,8 +43,8 @@
   "magpie": {
     "name": "指纹哨兵",
     "summary": {
-      "zh": "复用已安装的「模型指纹」插件，提供定时巡检、二次确认、钉钉/企微/飞书异常推送与自动熔断保底保护。",
-      "en": "Delegates to the installed Fingerprint plugin for scheduled patrol, two-step confirmation, DingTalk/WeCom/Feishu/Webhook alerts, and automatic account circuit breaking."
+      "zh": "独立开箱即用的模型降智巡检与自动熔断插件：内置指纹引擎 + 云端新模型库自动热更，支持定时巡检、二次确认、钉钉/企微/飞书等 7 渠道推送与自动熔断保底。",
+      "en": "Standalone model degradation patrol & auto circuit-breaker plugin with built-in lmfpd-sdk engine, daily cloud bank auto-updates, two-step confirmation, and 7-channel alerts."
     },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTY4NzdkIiBzdHJva2Utd2lkdGg9IjEuNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj4KICA8cGF0aCBkPSJNMTIgMkw0IDV2NmMwIDUuMiAzLjQgOS44IDggMTEgNC42LTEuMiA4LTUuOCA4LTExVjVsLTgtM3oiLz4KICA8cGF0aCBkPSJNOSAxMmEzIDMgMCAwIDEgNiAwYzAgMi4yLS43IDQuMS0xLjkgNS41Ii8+CiAgPHBhdGggZD0iTTEyIDEyYzAgMS43LS40IDMuMi0xLjIgNC4zIi8+Cjwvc3ZnPgo=",
     "page": {
@@ -61,7 +63,7 @@
     },
     "options": {
       "port": 3489,
-      "fingerprintPort": 3488
+      "autoCheckBank": true
     },
     "permissions": []
   }
