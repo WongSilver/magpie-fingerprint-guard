@@ -1,21 +1,8 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { sleepAbortable } from "./local-detector.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { scanUsageSpeed } from "./speed-watch.js";
-
-function sleepAbortable(ms, signal) {
-  return new Promise((resolve) => {
-    if (signal?.aborted || ms <= 0) return resolve();
-    const t = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(t);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 function norm(s) {
   return String(s || "").trim().toLowerCase();
@@ -37,9 +24,8 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
   if (pred === expectedBase || pred === expectedFull) return true;
   if (predName && (predName === expectedBase || predName === expectedFull)) return true;
 
-  // 处理形如 "gpt-6-astra/6.1-sol" 的合并参考名称（后段可能省略公共前缀如 "gpt-"）
   if (predName.includes("/")) {
-    const parts = predName.split("/").map((x) => norm(x)).filter(Boolean);
+    const parts = predName.split("/").map(norm).filter(Boolean);
     if (parts.includes(expectedBase)) return true;
     const prefixMatch = parts[0]?.match(/^([a-z]+-)/);
     if (prefixMatch) {
@@ -52,23 +38,34 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
 
   for (const allow of allowedPredictions || []) {
     const a = norm(allow);
-    if (a && (a === pred || a === predName || stripProviderPrefix(a) === pred)) {
-      return true;
-    }
+    if (a && (a === pred || a === predName || stripProviderPrefix(a) === pred)) return true;
   }
   return false;
 }
 
-/**
- * 根据指纹检测返回的 Job 对象进行降智判定。
- */
+function makeErrorEvaluation(expectedModel, reason, extra = {}) {
+  return {
+    verdict: "error",
+    jobId: "",
+    expectedModel,
+    expectedBase: stripProviderPrefix(expectedModel),
+    prediction: null,
+    predictionName: null,
+    probability: null,
+    decision: null,
+    topCandidates: [],
+    provenanceMismatch: false,
+    responseModels: [],
+    reason,
+    ...extra,
+  };
+}
+
 export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 85, allowedPredictions = [] } = {}) {
   const jobId = job?.id || "";
   const result = Array.isArray(job?.results) ? job.results[0] : null;
   const provenanceMismatch = Boolean(result?.provenance?.some((p) => p?.mismatch));
-  const responseModels = [
-    ...new Set((result?.samples || []).map((s) => s?.response_model).filter(Boolean)),
-  ];
+  const responseModels = [...new Set((result?.samples || []).map((s) => s?.response_model).filter(Boolean))];
 
   if (!job || job.state !== "completed" || !result || result.state !== "completed") {
     const samples = Array.isArray(result?.samples) ? result.samples : [];
@@ -81,23 +78,16 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
       errMsg = `检测未完成 (job=${job?.state || "unknown"}, target=${result?.state || "none"})`;
     }
     const partialPred = result?.analysis?.decision === "partial" ? result?.analysis?.prediction : null;
-    if (partialPred) {
-      errMsg += `（已有样本偏向 ${partialPred}）`;
-    }
-    return {
-      verdict: "error",
+    if (partialPred) errMsg += `（已有样本偏向 ${partialPred}）`;
+
+    return makeErrorEvaluation(expectedModel, errMsg, {
       jobId,
-      expectedModel,
-      expectedBase: stripProviderPrefix(expectedModel),
       prediction: partialPred,
       predictionName: result?.analysis?.prediction_name || partialPred,
-      probability: null,
       decision: result?.analysis?.decision || null,
-      topCandidates: [],
       provenanceMismatch,
       responseModels,
-      reason: errMsg,
-    };
+    });
   }
 
   const analysis = result.analysis;
@@ -113,72 +103,37 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
     score: Number(r.score || 0),
   }));
 
-  if (!analysis || analysis.decision !== "scored" || !prediction) {
-    return {
-      verdict: "uncertain",
-      jobId,
-      expectedModel,
-      expectedBase: stripProviderPrefix(expectedModel),
-      prediction,
-      predictionName,
-      probability,
-      decision: analysis?.decision || "unscored",
-      topCandidates,
-      provenanceMismatch,
-      responseModels,
-      reason: `指纹未能给出有效评分 (decision=${analysis?.decision || "none"})`,
-    };
-  }
-
-  const matched = isModelMatch(expectedModel, prediction, predictionName, allowedPredictions);
-  const pct = probability !== null ? probability * 100 : 0;
-
-  if (matched) {
-    return {
-      verdict: "ok",
-      jobId,
-      expectedModel,
-      expectedBase: stripProviderPrefix(expectedModel),
-      prediction,
-      predictionName,
-      probability,
-      decision: analysis.decision,
-      topCandidates,
-      provenanceMismatch,
-      responseModels,
-      reason: `指纹一致：${prediction} (${pct.toFixed(2)}%)`,
-    };
-  }
-
-  if (pct >= confidenceThreshold) {
-    return {
-      verdict: "degraded",
-      jobId,
-      expectedModel,
-      expectedBase: stripProviderPrefix(expectedModel),
-      prediction,
-      predictionName,
-      probability,
-      decision: analysis.decision,
-      topCandidates,
-      provenanceMismatch,
-      responseModels,
-      reason: `疑似模型替换/降智：预期 ${stripProviderPrefix(expectedModel)}，实际指纹 ${prediction} (${pct.toFixed(2)}% >= ${confidenceThreshold}%)`,
-    };
-  }
-
-  return {
-    verdict: "uncertain",
+  const base = {
     jobId,
     expectedModel,
     expectedBase: stripProviderPrefix(expectedModel),
     prediction,
     predictionName,
     probability,
-    decision: analysis.decision,
+    decision: analysis?.decision || "unscored",
     topCandidates,
     provenanceMismatch,
     responseModels,
+  };
+
+  if (!analysis || analysis.decision !== "scored" || !prediction) {
+    return { ...base, verdict: "uncertain", reason: `指纹未能给出有效评分 (decision=${analysis?.decision || "none"})` };
+  }
+
+  const pct = probability !== null ? probability * 100 : 0;
+  if (isModelMatch(expectedModel, prediction, predictionName, allowedPredictions)) {
+    return { ...base, verdict: "ok", reason: `指纹一致：${prediction} (${pct.toFixed(2)}%)` };
+  }
+  if (pct >= confidenceThreshold) {
+    return {
+      ...base,
+      verdict: "degraded",
+      reason: `疑似模型替换/降智：预期 ${base.expectedBase}，实际指纹 ${prediction} (${pct.toFixed(2)}% >= ${confidenceThreshold}%)`,
+    };
+  }
+  return {
+    ...base,
+    verdict: "uncertain",
     reason: `预测为 ${prediction}，但置信度 ${pct.toFixed(2)}% 低于阈值 ${confidenceThreshold}%，暂不判定降智`,
   };
 }
@@ -193,11 +148,8 @@ export function isWithinScheduleWindow(scheduleCfg, now = new Date()) {
     const hour = now.getHours();
     const start = Number(scheduleCfg.workStartHour ?? 8);
     const end = Number(scheduleCfg.workEndHour ?? 22);
-    if (start < end) {
-      if (hour < start || hour >= end) return false;
-    } else if (start > end) {
-      if (hour < start && hour >= end) return false;
-    }
+    if (start < end && (hour < start || hour >= end)) return false;
+    if (start > end && hour < start && hour >= end) return false;
   }
   return true;
 }
@@ -259,22 +211,26 @@ export class GuardEngine extends EventEmitter {
     this.emit("update", { reason, at: new Date().toISOString() });
   }
 
-  async ensureInitialRuleIfFirstRun() {
-    const cfg = this.configStore.get();
-    if (cfg.targets.length > 0) return;
-    try {
-      const fs = await import("node:fs");
-      if (fs.existsSync(this.configStore.filePath)) return;
-    } catch {
-      return;
-    }
+  updateAccountState(key, item, patch) {
+    this.stateStore.state.accountStates[key] = {
+      ...(this.stateStore.state.accountStates[key] || {}),
+      provider: item.provider,
+      providerName: item.providerName,
+      agent: item.agent,
+      account: item.account,
+      model: item.model,
+      ...patch,
+    };
+  }
 
+  async ensureInitialRuleIfFirstRun() {
+    if (this.configStore.get().targets.length > 0 || fs.existsSync(this.configStore.filePath)) return;
     try {
       const providers = await this.magpieClient.getSubscriptionProviders();
       const fpData = await this.fpClient.getModelsAndAccounts().catch(() => null);
       const fpModelIds = new Set((fpData?.models || []).map((m) => m.id));
-
       const autoTargets = [];
+
       for (const p of providers) {
         if (!p.accounts.length) continue;
         const firstChosen = p.chosenModels?.[0];
@@ -296,9 +252,7 @@ export class GuardEngine extends EventEmitter {
           });
         }
       }
-      if (autoTargets.length > 0) {
-        this.configStore.save({ targets: autoTargets });
-      }
+      if (autoTargets.length > 0) this.configStore.save({ targets: autoTargets });
     } catch {
       // ignore
     }
@@ -309,19 +263,14 @@ export class GuardEngine extends EventEmitter {
     this.ensureInitialRuleIfFirstRun()
       .catch(() => {})
       .finally(() => {
-        if (!this.stopped) {
-          this.restorePendingRechecks();
-          this.rescheduleAll();
-          // 启动后静默检查/预热本地模型指纹库，并在后台刷一次速度指标用于 UI 展示
-          this.fpClient?.ensureBankFreshInBackground?.();
-          this.refreshSpeedMetricsOnly();
-        }
+        if (this.stopped) return;
+        this.restorePendingRechecks();
+        this.rescheduleAll();
+        this.fpClient?.ensureBankFreshInBackground?.();
+        this.refreshSpeedMetricsOnly();
       });
   }
 
-  /**
-   * 服务重启后自动恢复尚未过期的二次确认队列，防止插件更新/重启丢掉 3 分钟复测任务
-   */
   restorePendingRechecks() {
     const saved = this.stateStore.state.pendingRechecks || {};
     const now = Date.now();
@@ -330,13 +279,12 @@ export class GuardEngine extends EventEmitter {
 
     for (const [key, entry] of Object.entries(saved)) {
       const dueMs = Date.parse(entry?.dueAt || "");
-      if (!entry || !entry.model || !Number.isFinite(dueMs) || now - dueMs > maxStaleMs) {
+      if (!entry?.model || !Number.isFinite(dueMs) || now - dueMs > maxStaleMs) {
         delete saved[key];
         changed = true;
         continue;
       }
-      const delayMs = Math.max(5000, dueMs - now);
-      this.armRecheckTimer(key, entry, delayMs);
+      this.armRecheckTimer(key, entry, Math.max(5000, dueMs - now));
     }
 
     if (changed) {
@@ -345,24 +293,26 @@ export class GuardEngine extends EventEmitter {
     }
   }
 
+  clearAuxTimers() {
+    for (const key of ["cooldownTimer", "speedTimer", "digestTimer", "bankTimer"]) {
+      if (this[key]) {
+        clearInterval(this[key]);
+        this[key] = null;
+      }
+    }
+  }
+
   stop() {
     this.stopped = true;
-    for (const t of [this.patrolTimer, this.cooldownTimer, this.speedTimer, this.digestTimer, this.bankTimer]) {
-      if (t) clearTimeout(t);
+    if (this.patrolTimer) {
+      clearTimeout(this.patrolTimer);
+      this.patrolTimer = null;
     }
-    this.patrolTimer = null;
-    this.cooldownTimer = null;
-    this.speedTimer = null;
-    this.digestTimer = null;
-    this.bankTimer = null;
+    this.clearAuxTimers();
     this.nextPatrolAt = null;
-    for (const item of this.pendingRechecks.values()) {
-      clearTimeout(item.timer);
-    }
+    for (const item of this.pendingRechecks.values()) clearTimeout(item.timer);
     this.pendingRechecks.clear();
-    if (this.runningTask?.abortController) {
-      this.runningTask.abortController.abort();
-    }
+    this.runningTask?.abortController?.abort();
   }
 
   rescheduleAll() {
@@ -383,86 +333,53 @@ export class GuardEngine extends EventEmitter {
     }
 
     const intervalMs = cfg.schedule.intervalMinutes * 60 * 1000;
-    let delayMs = intervalMs;
     const last = this.stateStore.state.lastPatrolAt ? Date.parse(this.stateStore.state.lastPatrolAt) : NaN;
+    let delayMs = intervalMs;
     if (Number.isFinite(last)) {
       const elapsed = Date.now() - last;
-      if (elapsed >= intervalMs) {
-        delayMs = 60 * 1000;
-      } else {
-        delayMs = Math.max(15 * 1000, intervalMs - elapsed);
-      }
+      delayMs = elapsed >= intervalMs ? 60 * 1000 : Math.max(15 * 1000, intervalMs - elapsed);
     }
 
     this.nextPatrolAt = new Date(Date.now() + delayMs).toISOString();
     this.patrolTimer = setTimeout(() => {
       this.patrolTimer = null;
-      this.runScheduledPatrol().catch((err) => {
-        console.warn(`[fingerprint-guard] Scheduled patrol error: ${err?.message || err}`);
-      });
+      this.runScheduledPatrol().catch((err) => console.warn(`[fingerprint-guard] Scheduled patrol error: ${err?.message || err}`));
     }, delayMs);
     if (typeof this.patrolTimer.unref === "function") this.patrolTimer.unref();
     this.emitUpdate("schedule");
   }
 
   rescheduleAuxTimers() {
-    if (this.cooldownTimer) {
-      clearInterval(this.cooldownTimer);
-      this.cooldownTimer = null;
-    }
-    if (this.speedTimer) {
-      clearInterval(this.speedTimer);
-      this.speedTimer = null;
-    }
-    if (this.digestTimer) {
-      clearInterval(this.digestTimer);
-      this.digestTimer = null;
-    }
-    if (this.bankTimer) {
-      clearInterval(this.bankTimer);
-      this.bankTimer = null;
-    }
+    this.clearAuxTimers();
     if (this.stopped) return;
-
     const cfg = this.configStore.get();
 
-    // 1. 熔断账号冷却自动复测检查器（每 15 分钟检查是否到达冷却复测间隔）
+    const startInterval = (fn, ms) => {
+      const t = setInterval(fn, ms);
+      if (typeof t.unref === "function") t.unref();
+      return t;
+    };
+
     if (cfg.cooldownRecheck?.enabled) {
-      this.cooldownTimer = setInterval(() => {
-        this.runDueCooldownRechecks().catch((err) => {
-          console.warn(`[fingerprint-guard] Cooldown recheck error: ${err?.message || err}`);
-        });
-      }, 15 * 60 * 1000);
-      if (typeof this.cooldownTimer.unref === "function") this.cooldownTimer.unref();
+      this.cooldownTimer = startInterval(
+        () => this.runDueCooldownRechecks().catch((e) => console.warn(`[fingerprint-guard] Cooldown recheck error: ${e?.message || e}`)),
+        15 * 60 * 1000,
+      );
     }
-
-    // 2. 零额度速度/模型突变旁路监听
     if (cfg.speedWatch?.enabled) {
-      const ms = Math.max(5, cfg.speedWatch.intervalMinutes || 20) * 60 * 1000;
-      this.speedTimer = setInterval(() => {
-        this.runSpeedWatchScan().catch((err) => {
-          console.warn(`[fingerprint-guard] Speed watch error: ${err?.message || err}`);
-        });
-      }, ms);
-      if (typeof this.speedTimer.unref === "function") this.speedTimer.unref();
+      this.speedTimer = startInterval(
+        () => this.runSpeedWatchScan().catch((e) => console.warn(`[fingerprint-guard] Speed watch error: ${e?.message || e}`)),
+        Math.max(5, cfg.speedWatch.intervalMinutes || 20) * 60 * 1000,
+      );
     }
-
-    // 3. 每日巡检简报检查器（每 5 分钟检查北京时间是否到达指定小时）
     if (cfg.digest?.enabled) {
-      this.digestTimer = setInterval(() => {
-        this.maybeSendDailyDigest().catch((err) => {
-          console.warn(`[fingerprint-guard] Daily digest error: ${err?.message || err}`);
-        });
-      }, 5 * 60 * 1000);
-      if (typeof this.digestTimer.unref === "function") this.digestTimer.unref();
+      this.digestTimer = startInterval(
+        () => this.maybeSendDailyDigest().catch((e) => console.warn(`[fingerprint-guard] Daily digest error: ${e?.message || e}`)),
+        5 * 60 * 1000,
+      );
     }
-
-    // 4. 云端模型指纹库自动热更检查器（每 6 小时检查是否到达 24h 刷新间隔）
     if (cfg.bank?.autoCheck !== false && typeof this.fpClient?.ensureBankFreshInBackground === "function") {
-      this.bankTimer = setInterval(() => {
-        this.fpClient.ensureBankFreshInBackground();
-      }, 6 * 60 * 60 * 1000);
-      if (typeof this.bankTimer.unref === "function") this.bankTimer.unref();
+      this.bankTimer = startInterval(() => this.fpClient.ensureBankFreshInBackground(), 6 * 60 * 60 * 1000);
     }
   }
 
@@ -479,9 +396,6 @@ export class GuardEngine extends EventEmitter {
     }
   }
 
-  /**
-   * 零额度速度与模型漂移扫描：一旦发现启用中的被监控账号吐字速度骤升或后端模型名漂移，立刻触发提前指纹精测
-   */
   async runSpeedWatchScan() {
     const cfg = this.configStore.get();
     if (!cfg.speedWatch?.enabled) return { scanned: false, triggered: [] };
@@ -494,20 +408,15 @@ export class GuardEngine extends EventEmitter {
     this.stateStore.state.lastSpeedScanAt = new Date().toISOString();
     this.stateStore.save();
 
-    if (!anomalies || anomalies.length === 0) {
+    if (!anomalies?.length) {
       this.emitUpdate("speed_scan");
       return { scanned: true, triggered: [] };
     }
 
     const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
-    if (enabledRules.length === 0) return { scanned: true, triggered: [] };
+    if (!enabledRules.length) return { scanned: true, triggered: [] };
 
-    let subProviders = [];
-    try {
-      subProviders = await this.magpieClient.getSubscriptionProviders();
-    } catch {
-      subProviders = [];
-    }
+    const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
     const enabledAccountSet = new Set();
     for (const p of subProviders) {
       for (const a of p.accounts || []) {
@@ -519,24 +428,19 @@ export class GuardEngine extends EventEmitter {
     const triggered = [];
 
     for (const anom of anomalies) {
-      // 查找覆盖该 (provider, modelBase) 的监控规则
       const rule = enabledRules.find(
         (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
       );
       if (!rule) continue;
-      if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) {
+      if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) continue;
+      if (rule.accountScope === "selected" && rule.accounts.length > 0 && !rule.accounts.some((x) => norm(x) === norm(anom.account))) {
         continue;
-      }
-      if (rule.accountScope === "selected" && rule.accounts.length > 0) {
-        if (!rule.accounts.some((x) => norm(x) === norm(anom.account))) continue;
       }
 
       const key = stateKey(anom.provider, anom.account, rule.model);
       if (this.pendingRechecks.has(key)) continue;
 
-      const lastTrig = this.stateStore.state.speedTriggerCooldowns[key]
-        ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key])
-        : 0;
+      const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
       if (Date.now() - lastTrig < cooldownMs) continue;
 
       this.stateStore.state.speedTriggerCooldowns[key] = new Date().toISOString();
@@ -551,7 +455,6 @@ export class GuardEngine extends EventEmitter {
       });
       triggered.push({ provider: anom.provider, account: anom.account, model: rule.model, reason: anom.reason });
 
-      // 异步加入串行队列立刻做指纹精测（不阻塞循环）
       this.runSingleCheckNow({
         provider: anom.provider,
         account: anom.account,
@@ -565,24 +468,13 @@ export class GuardEngine extends EventEmitter {
     return { scanned: true, triggered };
   }
 
-  /**
-   * 熔断账号冷却自动复测：到达冷却间隔后自动测 1 次指纹，恢复真模型后发通知（可选自动重新启用）
-   */
   async runDueCooldownRechecks({ force = false } = {}) {
     const cfg = this.configStore.get();
     if (!force && !cfg.cooldownRecheck?.enabled) return [];
+    if (typeof this.fpClient?.checkHealth === "function" && !(await this.fpClient.checkHealth())?.ok) return [];
 
-    if (typeof this.fpClient?.checkHealth === "function") {
-      const fpHealth = await this.fpClient.checkHealth();
-      if (!fpHealth?.ok) return [];
-    }
-
-    let subProviders = [];
-    try {
-      subProviders = await this.magpieClient.getSubscriptionProviders();
-    } catch {
-      return [];
-    }
+    const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+    if (!subProviders.length) return [];
 
     const intervalMs = Math.max(1, Number(cfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
     const checked = [];
@@ -592,7 +484,6 @@ export class GuardEngine extends EventEmitter {
 
       const pInfo = subProviders.find((p) => p.id === rec.provider);
       const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
-      // 如果账号已被人在 Magpie 中手动恢复，自动同步状态
       if (accInfo?.enabled) {
         rec.restoredAt = new Date().toISOString();
         this.stateStore.state.fusedAccounts[fk] = rec;
@@ -601,9 +492,7 @@ export class GuardEngine extends EventEmitter {
       }
 
       const lastTs = Date.parse(rec.lastCooldownCheckAt || rec.fusedAt || "");
-      if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) {
-        continue;
-      }
+      if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
 
       const outcome = await this.enqueue(async () => {
         const abortController = new AbortController();
@@ -645,32 +534,15 @@ export class GuardEngine extends EventEmitter {
     return checked;
   }
 
-  /**
-   * 封装带失败自动重试的单目标检测：遇到上游瞬时过载或单条样本抽风（verdict === "error"）时，
-   * 自动等待 retryDelayMs 后重跑，大幅降低偶发采样失败率。
-   */
   async detectAndEvaluateWithRetry(item, { signal, retryDelayMs = 8000 } = {}) {
     const cfg = this.configStore.get();
     const configuredRetries = Math.max(0, Math.min(3, Number(cfg.detection?.retryOnError ?? 1)));
-    // 内置引擎已支持按单条失败样本精准重试，避免整轮重复扣额度
     const outerRetries = this.fpClient?.handlesSampleRetries ? 0 : configuredRetries;
     let lastEval = null;
 
     for (let attempt = 0; attempt <= outerRetries; attempt++) {
       if (signal?.aborted) throw new Error("Aborted");
-      if (attempt > 0 && retryDelayMs > 0) {
-        await new Promise((resolve, reject) => {
-          const t = setTimeout(() => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve();
-          }, retryDelayMs);
-          const onAbort = () => {
-            clearTimeout(t);
-            reject(new Error("Aborted"));
-          };
-          signal?.addEventListener("abort", onAbort, { once: true });
-        });
-      }
+      if (attempt > 0 && retryDelayMs > 0) await sleepAbortable(retryDelayMs, signal);
 
       try {
         const job = await this.fpClient.runSingleDetection(
@@ -685,39 +557,17 @@ export class GuardEngine extends EventEmitter {
             deadlineSeconds: cfg.detection.deadlineSeconds,
             retryOnError: configuredRetries,
           },
-          { stateStore: this.stateStore, signal },
+          { signal },
         );
-
         const evaluation = evaluateFingerprintJob(job, item.model, {
           confidenceThreshold: cfg.detection.confidenceThreshold,
           allowedPredictions: item.rule?.allowedPredictions || [],
         });
-        this.stateStore.recordManagedJob(job.id, {
-          outcome: evaluation.verdict,
-          account: item.account || "",
-          model: item.model,
-        });
-
         lastEval = evaluation;
-        if (evaluation.verdict !== "error") {
-          return evaluation;
-        }
+        if (evaluation.verdict !== "error") return evaluation;
       } catch (err) {
         if (signal?.aborted) throw err;
-        lastEval = {
-          verdict: "error",
-          jobId: "",
-          expectedModel: item.model,
-          expectedBase: stripProviderPrefix(item.model),
-          prediction: null,
-          predictionName: null,
-          probability: null,
-          decision: null,
-          topCandidates: [],
-          provenanceMismatch: false,
-          responseModels: [],
-          reason: err?.message || String(err),
-        };
+        lastEval = makeErrorEvaluation(item.model, err?.message || String(err));
       }
     }
 
@@ -763,13 +613,7 @@ export class GuardEngine extends EventEmitter {
         rec.recoveredAt = nowIso;
       }
 
-      this.stateStore.state.accountStates[key] = {
-        ...(this.stateStore.state.accountStates[key] || {}),
-        provider: item.provider,
-        providerName: item.providerName,
-        agent: item.agent,
-        account: item.account,
-        model: item.model,
+      this.updateAccountState(key, item, {
         status: restored ? "healthy" : "recovered_ready",
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
@@ -777,11 +621,10 @@ export class GuardEngine extends EventEmitter {
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
         consecutiveDegraded: 0,
-      };
+      });
 
-      const shouldNotify = restored || !rec.recoveryNotifiedAt;
       let notifyResults = [];
-      if (shouldNotify) {
+      if (restored || !rec.recoveryNotifiedAt) {
         rec.recoveryNotifiedAt = nowIso;
         notifyResults = await this.notifyFn(cfg.notifications, {
           type: "cooldown_recovered",
@@ -816,22 +659,15 @@ export class GuardEngine extends EventEmitter {
       return { status: "recovered", restored, evaluation };
     }
 
-    // 仍然降智 / 出错：同步刷新最新 status（修复旧 error 状态残留），静默记录不打扰群通知
     rec.recoveredReady = false;
-    this.stateStore.state.accountStates[key] = {
-      ...(this.stateStore.state.accountStates[key] || {}),
-      provider: item.provider,
-      providerName: item.providerName,
-      agent: item.agent,
-      account: item.account,
-      model: item.model,
+    this.updateAccountState(key, item, {
       status: evaluation.verdict,
       lastCheckedAt: nowIso,
       lastPrediction: evaluation.prediction,
       lastProbability: evaluation.probability,
       lastJobId: evaluation.jobId,
       lastReason: evaluation.reason,
-    };
+    });
     this.stateStore.addEvent({
       type: evaluation.verdict === "error" ? "cooldown_check_error" : "cooldown_still_degraded",
       level: evaluation.verdict === "error" ? "warning" : "info",
@@ -851,19 +687,13 @@ export class GuardEngine extends EventEmitter {
     return { status: evaluation.verdict, evaluation };
   }
 
-  /**
-   * 检测同一供应商下 60 分钟内是否出现 >= 2 个不同账号并发降智（疑似代理/IP 风控）
-   */
   detectConcurrentProxyRisk(provider, currentAccount, nowMs = Date.now(), windowMs = 60 * 60 * 1000) {
     const affected = new Set();
     if (currentAccount) affected.add(norm(currentAccount));
     for (const st of Object.values(this.stateStore.state.accountStates || {})) {
-      if (!st || st.provider !== provider || !st.account) continue;
-      if (!["degraded", "suspect"].includes(st.status)) continue;
+      if (!st || st.provider !== provider || !st.account || !["degraded", "suspect"].includes(st.status)) continue;
       const t = Date.parse(st.lastCheckedAt || "");
-      if (Number.isFinite(t) && nowMs - t <= windowMs) {
-        affected.add(norm(st.account));
-      }
+      if (Number.isFinite(t) && nowMs - t <= windowMs) affected.add(norm(st.account));
     }
     if (affected.size < 2) return null;
 
@@ -880,9 +710,6 @@ export class GuardEngine extends EventEmitter {
     return { count: accounts.length, accounts, hint };
   }
 
-  /**
-   * 构造并发送每日极简巡检简报
-   */
   async sendDailyDigest({ trigger = "schedule", now = new Date() } = {}) {
     const cfg = this.configStore.get();
     const nowIso = now.toISOString();
@@ -901,36 +728,28 @@ export class GuardEngine extends EventEmitter {
       } else if (e.type === "confirmed_degraded") degradedCount++;
       else if (e.type === "cooldown_recovered" || e.type === "cooldown_auto_restored") recoveredCount++;
     }
-    const totalChecks = okCount + degradedCount;
 
     let enabledTotal = 0;
     let pausedTotal = 0;
     let lowestQuota = null;
-    try {
-      const subs = await this.magpieClient.getSubscriptionProviders();
-      for (const p of subs) {
-        for (const a of p.accounts || []) {
-          if (a.enabled) enabledTotal++;
-          else pausedTotal++;
-          for (const w of a.quotas || []) {
-            if (w.remaining !== null && (!lowestQuota || w.remaining < lowestQuota.remaining)) {
-              lowestQuota = { account: a.user, window: w.name, remaining: w.remaining };
-            }
+    for (const p of await this.magpieClient.getSubscriptionProviders().catch(() => [])) {
+      for (const a of p.accounts || []) {
+        if (a.enabled) enabledTotal++;
+        else pausedTotal++;
+        for (const w of a.quotas || []) {
+          if (w.remaining !== null && (!lowestQuota || w.remaining < lowestQuota.remaining)) {
+            lowestQuota = { account: a.user, window: w.name, remaining: w.remaining };
           }
         }
       }
-    } catch {
-      // ignore
     }
 
     const activeFused = Object.values(this.stateStore.state.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
     const customLines = [
-      `**近 24 小时**：检测 ${totalChecks} 次（正常 ${okCount} · 降智 ${degradedCount} · 熔断 ${fusedCount}${recoveredCount ? ` · 恢复 ${recoveredCount}` : ""}）`,
+      `**近 24 小时**：检测 ${okCount + degradedCount} 次（正常 ${okCount} · 降智 ${degradedCount} · 熔断 ${fusedCount}${recoveredCount ? ` · 恢复 ${recoveredCount}` : ""}）`,
       `**账号池**：启用中 ${enabledTotal} 个 · 熔断中 ${activeFused} 个（总暂停 ${pausedTotal} 个）`,
     ];
-    if (lowestQuota) {
-      customLines.push(`**最低额度**：${lowestQuota.account}（${lowestQuota.window} 剩 ${lowestQuota.remaining}%）`);
-    }
+    if (lowestQuota) customLines.push(`**最低额度**：${lowestQuota.account}（${lowestQuota.window} 剩 ${lowestQuota.remaining}%）`);
 
     const notifyResults = await this.notifyFn(cfg.notifications, {
       type: "daily_digest",
@@ -956,10 +775,8 @@ export class GuardEngine extends EventEmitter {
   async maybeSendDailyDigest(now = new Date()) {
     const cfg = this.configStore.get();
     if (!cfg.digest?.enabled) return false;
-    const today = fmtBeijingTime(now.toISOString(), { dateOnly: true });
-    if (this.stateStore.state.lastDigestDate === today) return false;
-    const currentHour = getBeijingHour(now);
-    if (currentHour < Number(cfg.digest.hour ?? 9)) return false;
+    if (this.stateStore.state.lastDigestDate === fmtBeijingTime(now.toISOString(), { dateOnly: true })) return false;
+    if (getBeijingHour(now) < Number(cfg.digest.hour ?? 9)) return false;
     await this.sendDailyDigest({ trigger: "schedule", now });
     return true;
   }
@@ -967,17 +784,11 @@ export class GuardEngine extends EventEmitter {
   async runScheduledPatrol() {
     const cfg = this.configStore.get();
     if (!cfg.schedule.enabled || this.stopped) return;
-
     if (!isWithinScheduleWindow(cfg.schedule, new Date())) {
-      this.stateStore.addEvent({
-        type: "patrol_skipped",
-        level: "info",
-        title: "定时巡检跳过（不在工作时段内）",
-      });
+      this.stateStore.addEvent({ type: "patrol_skipped", level: "info", title: "定时巡检跳过（不在工作时段内）" });
       this.reschedulePatrol();
       return;
     }
-
     await this.runPatrol({ trigger: "schedule" });
     this.reschedulePatrol();
   }
@@ -990,38 +801,24 @@ export class GuardEngine extends EventEmitter {
 
   async resolvePatrolItems(cfg) {
     const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
-    if (enabledRules.length === 0) return [];
+    if (!enabledRules.length) return [];
 
-    let subProviders = [];
-    try {
-      subProviders = await this.magpieClient.getSubscriptionProviders();
-    } catch {
-      subProviders = [];
-    }
+    const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
     const providerMap = new Map(subProviders.map((p) => [p.id, p]));
-
-    let fpAccounts = [];
-    if (subProviders.length === 0) {
-      try {
-        const fpModels = await this.fpClient.getModelsAndAccounts();
-        fpAccounts = Array.isArray(fpModels?.accounts) ? fpModels.accounts : [];
-      } catch {
-        fpAccounts = [];
-      }
-    }
+    const fpAccounts = subProviders.length === 0
+      ? (await this.fpClient.getModelsAndAccounts().catch(() => null))?.accounts || []
+      : [];
 
     const items = [];
     for (const rule of enabledRules) {
       const pInfo = providerMap.get(rule.provider);
-      if (pInfo && pInfo.accounts.length > 0) {
+      if (pInfo?.accounts.length) {
         let candidates = pInfo.accounts;
         if (rule.accountScope === "selected" && rule.accounts.length > 0) {
-          const wanted = new Set(rule.accounts.map((x) => norm(x)));
+          const wanted = new Set(rule.accounts.map(norm));
           candidates = candidates.filter((a) => wanted.has(norm(a.user)));
         }
-        if (cfg.detection.onlyEnabledAccounts) {
-          candidates = candidates.filter((a) => a.enabled);
-        }
+        if (cfg.detection.onlyEnabledAccounts) candidates = candidates.filter((a) => a.enabled);
         for (const acc of candidates) {
           items.push({
             rule,
@@ -1034,34 +831,17 @@ export class GuardEngine extends EventEmitter {
           });
         }
       } else {
-        const matchedFpAccounts = fpAccounts.filter((a) => a.provider === rule.provider);
-        if (matchedFpAccounts.length > 0) {
-          let list = matchedFpAccounts;
-          if (rule.accountScope === "selected" && rule.accounts.length > 0) {
-            const wanted = new Set(rule.accounts.map((x) => norm(x)));
-            list = list.filter((a) => wanted.has(norm(a.id)));
-          }
-          for (const acc of list) {
-            items.push({
-              rule,
-              provider: rule.provider,
-              providerName: rule.provider,
-              agent: rule.provider,
-              account: acc.id,
-              accountEnabled: true,
-              model: rule.model,
-            });
+        let matched = fpAccounts.filter((a) => a.provider === rule.provider);
+        if (rule.accountScope === "selected" && rule.accounts.length > 0) {
+          const wanted = new Set(rule.accounts.map(norm));
+          matched = matched.filter((a) => wanted.has(norm(a.id)));
+        }
+        if (matched.length > 0) {
+          for (const acc of matched) {
+            items.push({ rule, provider: rule.provider, providerName: rule.provider, agent: rule.provider, account: acc.id, accountEnabled: true, model: rule.model });
           }
         } else {
-          items.push({
-            rule,
-            provider: rule.provider,
-            providerName: rule.provider,
-            agent: rule.provider,
-            account: "",
-            accountEnabled: true,
-            model: rule.model,
-          });
+          items.push({ rule, provider: rule.provider, providerName: rule.provider, agent: rule.provider, account: "", accountEnabled: true, model: rule.model });
         }
       }
     }
@@ -1076,11 +856,10 @@ export class GuardEngine extends EventEmitter {
       if (typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) {
-          const summary = { trigger, skipped: "fingerprint_unavailable", total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
-          const latestEvt = this.stateStore.state.events[0];
-          if (latestEvt?.type !== "patrol_skipped_no_fp") {
+          const summary = { trigger, skipped: "gateway_unavailable", total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
+          if (this.stateStore.state.events[0]?.type !== "patrol_skipped_gateway") {
             this.stateStore.addEvent({
-              type: "patrol_skipped_no_fp",
+              type: "patrol_skipped_gateway",
               level: "warning",
               trigger,
               title: "巡检跳过：Magpie 本地网关未就绪",
@@ -1093,9 +872,8 @@ export class GuardEngine extends EventEmitter {
       }
 
       const items = await this.resolvePatrolItems(cfg);
-
-      if (items.length === 0) {
-        const summary = { trigger, total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
+      const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
+      if (!items.length) {
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
         this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
         this.stateStore.state.lastPatrolSummary = summary;
@@ -1115,14 +893,11 @@ export class GuardEngine extends EventEmitter {
       };
       this.emitUpdate("patrol_start");
 
-      const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
       try {
         for (let i = 0; i < items.length; i++) {
           if (abortController.signal.aborted || this.stopped) break;
           const item = items[i];
-          const key = stateKey(item.provider, item.account, item.model);
-
-          if (this.pendingRechecks.has(key)) {
+          if (this.pendingRechecks.has(stateKey(item.provider, item.account, item.model))) {
             summary.suspect++;
             this.runningTask.progress = i + 1;
             this.emitUpdate("patrol_progress");
@@ -1133,10 +908,7 @@ export class GuardEngine extends EventEmitter {
           this.emitUpdate("patrol_progress");
 
           const outcome = await this.executeCheck(item, { phase: "primary", trigger, signal: abortController.signal });
-          if (outcome.status === "ok") summary.ok++;
-          else if (outcome.status === "suspect") summary.suspect++;
-          else if (outcome.status === "degraded") summary.degraded++;
-          else if (outcome.status === "uncertain") summary.uncertain++;
+          if (outcome.status in summary) summary[outcome.status]++;
           else summary.error++;
 
           this.runningTask.progress = i + 1;
@@ -1144,17 +916,8 @@ export class GuardEngine extends EventEmitter {
 
           const delaySec = cfg.schedule.delayBetweenTargetsSec || 0;
           if (delaySec > 0 && i < items.length - 1 && !abortController.signal.aborted) {
-            await sleepAbortable(delaySec * 1000, abortController.signal);
+            await sleepAbortable(delaySec * 1000, abortController.signal).catch(() => {});
           }
-        }
-
-        if (typeof this.fpClient?.cleanupHistory === "function" && !this.fpClient?.handlesSampleRetries && cfg.detection.autoCleanFingerprintHistory) {
-          await this.fpClient
-            .cleanupHistory({
-              maxKeep: cfg.detection.maxFingerprintHistory,
-              stateStore: this.stateStore,
-            })
-            .catch(() => {});
         }
       } finally {
         this.runningTask = null;
@@ -1172,21 +935,12 @@ export class GuardEngine extends EventEmitter {
     return this.enqueue(async () => {
       if (typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
-        if (!fpHealth?.ok) {
-          throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
-        }
+        if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
       }
       const cfg = this.configStore.get();
-      let pInfo = null;
-      let accInfo = null;
-      try {
-        const subs = await this.magpieClient.getSubscriptionProviders();
-        pInfo = subs.find((p) => p.id === provider) || null;
-        accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(account)) || null;
-      } catch {
-        // ignore
-      }
-
+      const subs = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+      const pInfo = subs.find((p) => p.id === provider) || null;
+      const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(account)) || null;
       const rule = (cfg.targets || []).find((r) => r.model === model && r.provider === provider) || {
         provider,
         model,
@@ -1205,7 +959,7 @@ export class GuardEngine extends EventEmitter {
       this.emitUpdate("single_start");
 
       try {
-        const outcome = await this.executeCheck(
+        return await this.executeCheck(
           {
             rule,
             provider,
@@ -1217,13 +971,6 @@ export class GuardEngine extends EventEmitter {
           },
           { phase: "primary", trigger, allowFuse, signal: abortController.signal },
         );
-
-        if (typeof this.fpClient?.cleanupHistory === "function" && !this.fpClient?.handlesSampleRetries && cfg.detection.autoCleanFingerprintHistory) {
-          await this.fpClient
-            .cleanupHistory({ maxKeep: cfg.detection.maxFingerprintHistory, stateStore: this.stateStore })
-            .catch(() => {});
-        }
-        return outcome;
       } finally {
         this.runningTask = null;
         this.emitUpdate("single_done");
@@ -1232,12 +979,10 @@ export class GuardEngine extends EventEmitter {
   }
 
   cancelRunning() {
-    if (this.runningTask?.abortController) {
-      this.runningTask.abortController.abort();
-      this.emitUpdate("cancelled");
-      return true;
-    }
-    return false;
+    if (!this.runningTask?.abortController) return false;
+    this.runningTask.abortController.abort();
+    this.emitUpdate("cancelled");
+    return true;
   }
 
   armRecheckTimer(key, entry, delayMs) {
@@ -1278,10 +1023,7 @@ export class GuardEngine extends EventEmitter {
             {
               phase: "recheck",
               trigger: "recheck",
-              firstCheck: {
-                at: entry.firstEval?.at || new Date().toISOString(),
-                ...(entry.firstEval || {}),
-              },
+              firstCheck: { at: entry.firstEval?.at || new Date().toISOString(), ...(entry.firstEval || {}) },
               signal: abortController.signal,
             },
           );
@@ -1289,9 +1031,7 @@ export class GuardEngine extends EventEmitter {
           this.runningTask = null;
           this.emitUpdate("recheck_done");
         }
-      }).catch((err) => {
-        console.warn(`[fingerprint-guard] Recheck failed for ${key}: ${err?.message || err}`);
-      });
+      }).catch((err) => console.warn(`[fingerprint-guard] Recheck failed for ${key}: ${err?.message || err}`));
     }, delayMs);
 
     if (typeof timer.unref === "function") timer.unref();
@@ -1318,7 +1058,9 @@ export class GuardEngine extends EventEmitter {
       agent: item.agent,
       account: item.account,
       model: item.model,
-      rule: item.rule ? { id: item.rule.id, provider: item.rule.provider, model: item.rule.model, allowedPredictions: item.rule.allowedPredictions || [] } : null,
+      rule: item.rule
+        ? { id: item.rule.id, provider: item.rule.provider, model: item.rule.model, allowedPredictions: item.rule.allowedPredictions || [] }
+        : null,
       firstEval: {
         at: firstEval?.at || new Date().toISOString(),
         prediction: firstEval?.prediction || null,
@@ -1343,25 +1085,11 @@ export class GuardEngine extends EventEmitter {
     try {
       evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
     } catch (err) {
-      evaluation = {
-        verdict: "error",
-        jobId: "",
-        expectedModel: item.model,
-        expectedBase: stripProviderPrefix(item.model),
-        prediction: null,
-        predictionName: null,
-        probability: null,
-        decision: null,
-        topCandidates: [],
-        provenanceMismatch: false,
-        responseModels: [],
-        reason: err?.message || String(err),
-      };
+      evaluation = makeErrorEvaluation(item.model, err?.message || String(err));
     }
 
     const prevState = this.stateStore.state.accountStates[key] || {};
 
-    // Case 1: 正常一致
     if (evaluation.verdict === "ok") {
       const wasSuspect = phase === "recheck";
       const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
@@ -1370,13 +1098,7 @@ export class GuardEngine extends EventEmitter {
         this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
         this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
       }
-      this.stateStore.state.accountStates[key] = {
-        ...prevState,
-        provider: item.provider,
-        providerName: item.providerName,
-        agent: item.agent,
-        account: item.account,
-        model: item.model,
+      this.updateAccountState(key, item, {
         status: isDisabledAcc ? "recovered_ready" : "healthy",
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
@@ -1385,7 +1107,7 @@ export class GuardEngine extends EventEmitter {
         lastReason: evaluation.reason,
         recheckDueAt: null,
         consecutiveDegraded: 0,
-      };
+      });
       this.stateStore.addEvent({
         type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
         level: "success",
@@ -1418,23 +1140,15 @@ export class GuardEngine extends EventEmitter {
           prediction: evaluation.prediction,
           probability: evaluation.probability,
           jobId: evaluation.jobId,
-          title: `✅ 复测恢复正常`,
+          title: "✅ 复测恢复正常",
           shortAction: "已解除预警，未触发熔断",
         }).catch(() => {});
       }
-
       return { status: "ok", evaluation };
     }
 
-    // Case 2: 出错或置信度不足 -> 保守处理绝不误熔断
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
-      this.stateStore.state.accountStates[key] = {
-        ...prevState,
-        provider: item.provider,
-        providerName: item.providerName,
-        agent: item.agent,
-        account: item.account,
-        model: item.model,
+      this.updateAccountState(key, item, {
         status: evaluation.verdict,
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
@@ -1442,7 +1156,7 @@ export class GuardEngine extends EventEmitter {
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
         recheckDueAt: null,
-      };
+      });
       this.stateStore.addEvent({
         type: evaluation.verdict === "error" ? "check_error" : "check_uncertain",
         level: "warning",
@@ -1455,10 +1169,7 @@ export class GuardEngine extends EventEmitter {
         prediction: evaluation.prediction,
         probability: evaluation.probability,
         jobId: evaluation.jobId,
-        title:
-          evaluation.verdict === "error"
-            ? `检测出错（不熔断）：${item.account || item.model}`
-            : `置信度不足（不熔断）：${item.account || item.model}`,
+        title: evaluation.verdict === "error" ? `检测出错（不熔断）：${item.account || item.model}` : `置信度不足（不熔断）：${item.account || item.model}`,
         detail: evaluation.reason,
       });
 
@@ -1471,28 +1182,20 @@ export class GuardEngine extends EventEmitter {
           providerName: item.providerName,
           account: item.account,
           model: item.model,
-          title: `⚠️ 指纹巡检出错`,
+          title: "⚠️ 指纹巡检出错",
           shortAction: evaluation.reason,
         }).catch(() => {});
       }
-
       return { status: evaluation.verdict, evaluation };
     }
 
-    // Case 3 (静默旁路): 目标账号本就已停用/已熔断 -> 仅更新状态与日志，不排二次确认、不重复发群告警
     if (Boolean(item.account) && item.accountEnabled === false) {
       const fk = fuseKey(item.provider, item.account);
       if (this.stateStore.state.fusedAccounts[fk]) {
         this.stateStore.state.fusedAccounts[fk].recoveredReady = false;
         this.stateStore.state.fusedAccounts[fk].lastCooldownCheckAt = nowIso;
       }
-      this.stateStore.state.accountStates[key] = {
-        ...prevState,
-        provider: item.provider,
-        providerName: item.providerName,
-        agent: item.agent,
-        account: item.account,
-        model: item.model,
+      this.updateAccountState(key, item, {
         status: "degraded",
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
@@ -1500,7 +1203,7 @@ export class GuardEngine extends EventEmitter {
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
         recheckDueAt: null,
-      };
+      });
       this.stateStore.addEvent({
         type: "disabled_account_still_degraded",
         level: "info",
@@ -1524,16 +1227,9 @@ export class GuardEngine extends EventEmitter {
       };
     }
 
-    // Case 3a: 初次降智且开启二次确认
     if (phase === "primary" && cfg.recheck.enabled) {
       const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso });
-      this.stateStore.state.accountStates[key] = {
-        ...prevState,
-        provider: item.provider,
-        providerName: item.providerName,
-        agent: item.agent,
-        account: item.account,
-        model: item.model,
+      this.updateAccountState(key, item, {
         status: "suspect",
         lastCheckedAt: nowIso,
         lastPrediction: evaluation.prediction,
@@ -1542,10 +1238,9 @@ export class GuardEngine extends EventEmitter {
         lastReason: evaluation.reason,
         recheckDueAt: dueAt,
         consecutiveDegraded: (prevState.consecutiveDegraded || 0) + 1,
-      };
+      });
 
       const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
-
       this.stateStore.addEvent({
         type: "suspect_degraded",
         level: "warning",
@@ -1574,34 +1269,28 @@ export class GuardEngine extends EventEmitter {
           prediction: evaluation.prediction,
           probability: evaluation.probability,
           jobId: evaluation.jobId,
-          title: `⚠️ 疑似降智（待复测）`,
+          title: "⚠️ 疑似降智（待复测）",
           shortAction: `${cfg.recheck.delayMinutes} 分钟后自动二次确认，暂未停用`,
           proxyRiskHint: proxyRisk?.hint || null,
         }).catch(() => {});
       }
-
       return { status: "suspect", evaluation, recheckDueAt: dueAt, proxyRisk };
     }
 
-    // Case 3b: 二次确认命中（或未启用二次确认）-> 确认降智 + 自动熔断 + 代理并发风控检查 + 推送
     const fuseResult = await this.maybeFuseAccount(item, evaluation, { allowFuse, nowIso });
     const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
-
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAlertAt = prevState.lastAlertAt ? Date.parse(prevState.lastAlertAt) : 0;
-    // 双保险：若账号已处于停用状态（already_disabled），绝不重复往群里刷降智告警
-    const shouldAlert =
-      fuseResult.action !== "already_disabled" &&
-      (fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs);
+    const shouldAlert = fuseResult.action !== "already_disabled" && (fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs);
 
     let notifyResults = [];
     if (shouldAlert) {
       const alertTitle =
         fuseResult.action === "fused"
-          ? `🚨 账号降智已自动熔断`
+          ? "🚨 账号降智已自动熔断"
           : fuseResult.action === "protected_last_account"
-            ? `🚨 账号降智（保底未停用）`
-            : `🚨 账号确认降智告警`;
+            ? "🚨 账号降智（保底未停用）"
+            : "🚨 账号确认降智告警";
 
       notifyResults = await this.notifyFn(cfg.notifications, {
         type: "confirmed_degraded",
@@ -1613,13 +1302,8 @@ export class GuardEngine extends EventEmitter {
         model: item.model,
         prediction: evaluation.prediction,
         probability: evaluation.probability,
-        firstCheck: firstCheck
-          ? { prediction: firstCheck.prediction, probability: firstCheck.probability, at: firstCheck.at }
-          : null,
-        secondCheck:
-          phase === "recheck"
-            ? { prediction: evaluation.prediction, probability: evaluation.probability, at: nowIso }
-            : null,
+        firstCheck: firstCheck ? { prediction: firstCheck.prediction, probability: firstCheck.probability, at: firstCheck.at } : null,
+        secondCheck: phase === "recheck" ? { prediction: evaluation.prediction, probability: evaluation.probability, at: nowIso } : null,
         shortAction: fuseResult.shortSummary || fuseResult.summary,
         fuseSummary: fuseResult.summary,
         proxyRiskHint: proxyRisk?.hint || null,
@@ -1629,13 +1313,7 @@ export class GuardEngine extends EventEmitter {
       }).catch((e) => [{ channel: "dispatch", ok: false, error: e?.message || String(e) }]);
     }
 
-    this.stateStore.state.accountStates[key] = {
-      ...prevState,
-      provider: item.provider,
-      providerName: item.providerName,
-      agent: item.agent,
-      account: item.account,
-      model: item.model,
+    this.updateAccountState(key, item, {
       status: "degraded",
       lastCheckedAt: nowIso,
       lastPrediction: evaluation.prediction,
@@ -1647,7 +1325,7 @@ export class GuardEngine extends EventEmitter {
       lastAlertAt: shouldAlert ? nowIso : prevState.lastAlertAt || null,
       lastFuseAction: fuseResult.action,
       lastFuseSummary: fuseResult.summary,
-    };
+    });
 
     this.stateStore.addEvent({
       type: fuseResult.action === "fused" ? "account_fused" : "confirmed_degraded",
@@ -1665,10 +1343,7 @@ export class GuardEngine extends EventEmitter {
       fuseSummary: fuseResult.summary,
       proxyRisk,
       notifyResults,
-      title:
-        fuseResult.action === "fused"
-          ? `确认降智并自动熔断：${item.account}`
-          : `确认降智：${item.account || item.model}`,
+      title: fuseResult.action === "fused" ? `确认降智并自动熔断：${item.account}` : `确认降智：${item.account || item.model}`,
       detail: `${evaluation.reason}；${fuseResult.summary}${proxyRisk ? `；${proxyRisk.hint}` : ""}`,
     });
 
@@ -1687,14 +1362,10 @@ export class GuardEngine extends EventEmitter {
     try {
       const providers = await this.magpieClient.getSubscriptionProviders();
       const pInfo = providers.find((p) => p.id === item.provider);
-      if (!pInfo) {
-        return { action: "failed", summary: `未在 Magpie 中找到供应商 ${item.provider}` };
-      }
+      if (!pInfo) return { action: "failed", summary: `未在 Magpie 中找到供应商 ${item.provider}` };
 
       const targetAcc = pInfo.accounts.find((a) => norm(a.user) === norm(item.account));
-      if (!targetAcc) {
-        return { action: "failed", summary: `未在 Magpie 中找到账号 ${item.account}` };
-      }
+      if (!targetAcc) return { action: "failed", summary: `未在 Magpie 中找到账号 ${item.account}` };
       if (!targetAcc.enabled) {
         return { action: "already_disabled", shortSummary: "账号已处于停用状态", summary: "该账号已处于停用/暂停状态，无需重复熔断" };
       }
@@ -1710,16 +1381,11 @@ export class GuardEngine extends EventEmitter {
       }
 
       const hours = cfg.fuse.durationHours || 0;
-      await this.magpieClient.disableAccount({
-        agent: pInfo.agent,
-        user: targetAcc.user,
-        hours,
-      });
+      await this.magpieClient.disableAccount({ agent: pInfo.agent, user: targetAcc.user, hours });
 
       const durationText = hours > 0 ? `停用 ${hours} 小时后自动恢复` : "停用直到手动恢复";
       const shortDuration = hours > 0 ? `停 ${hours} 小时` : "手动恢复";
-      const fk = fuseKey(item.provider, targetAcc.user);
-      this.stateStore.state.fusedAccounts[fk] = {
+      this.stateStore.state.fusedAccounts[fuseKey(item.provider, targetAcc.user)] = {
         provider: item.provider,
         providerName: pInfo.name,
         agent: pInfo.agent,
@@ -1744,18 +1410,14 @@ export class GuardEngine extends EventEmitter {
         summary: `已自动熔断停用账号 ${targetAcc.user}（${durationText}，池内仍保留 ${enabledOthers.length} 个正常可用账号）`,
       };
     } catch (err) {
-      return {
-        action: "failed",
-        summary: `自动熔断调用失败：${err?.message || String(err)}`,
-      };
+      return { action: "failed", summary: `自动熔断调用失败：${err?.message || String(err)}` };
     }
   }
 
   async restoreAccount({ provider, agent, account }) {
     const subs = await this.magpieClient.getSubscriptionProviders();
     const pInfo = subs.find((p) => p.id === provider);
-    const resolvedAgent = agent || pInfo?.agent || provider;
-    await this.magpieClient.enableAccount({ agent: resolvedAgent, user: account });
+    await this.magpieClient.enableAccount({ agent: agent || pInfo?.agent || provider, user: account });
 
     const fk = fuseKey(provider, account);
     if (this.stateStore.state.fusedAccounts[fk]) {
@@ -1786,8 +1448,7 @@ export class GuardEngine extends EventEmitter {
   async pauseAccountManual({ provider, agent, account, hours = 0 }) {
     const subs = await this.magpieClient.getSubscriptionProviders();
     const pInfo = subs.find((p) => p.id === provider);
-    const resolvedAgent = agent || pInfo?.agent || provider;
-    await this.magpieClient.disableAccount({ agent: resolvedAgent, user: account, hours });
+    await this.magpieClient.disableAccount({ agent: agent || pInfo?.agent || provider, user: account, hours });
     this.stateStore.addEvent({
       type: "account_paused_manual",
       level: "info",
@@ -1810,19 +1471,16 @@ export class GuardEngine extends EventEmitter {
   }
 
   getRuntimeSnapshot() {
-    const pending = [];
-    for (const [key, item] of this.pendingRechecks.entries()) {
-      pending.push({
-        key,
-        provider: item.provider,
-        account: item.account,
-        model: item.model,
-        dueAt: item.dueAt,
-        firstPrediction: item.firstEval?.prediction || null,
-        firstProbability: item.firstEval?.probability ?? null,
-      });
-    }
-    // 仅返回最近 2 小时内的多号并发代理风控预警
+    const pending = [...this.pendingRechecks.entries()].map(([key, item]) => ({
+      key,
+      provider: item.provider,
+      account: item.account,
+      model: item.model,
+      dueAt: item.dueAt,
+      firstPrediction: item.firstEval?.prediction || null,
+      firstProbability: item.firstEval?.probability ?? null,
+    }));
+
     const activeProxyRisks = {};
     const riskCutoff = Date.now() - 2 * 60 * 60 * 1000;
     for (const [prov, r] of Object.entries(this.stateStore.state.proxyRiskAlerts || {})) {

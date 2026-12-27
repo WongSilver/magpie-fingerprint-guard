@@ -2,36 +2,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-function parseWebPortFromSystemd() {
+function readSystemdUnit() {
   try {
     const unit = path.join(os.homedir(), ".config", "systemd", "user", "magpie.service");
-    if (!fs.existsSync(unit)) return null;
-    const text = fs.readFileSync(unit, "utf8");
-    const m = text.match(/--web=(?:[^\s"]*:)?(\d+)/);
-    if (m) return Number(m[1]);
+    return fs.existsSync(unit) ? fs.readFileSync(unit, "utf8") : "";
   } catch {
-    // ignore
+    return "";
   }
-  return null;
+}
+
+function parseWebPortFromSystemd() {
+  const m = readSystemdUnit().match(/--web=(?:[^\s"]*:)?(\d+)/);
+  return m ? Number(m[1]) : null;
 }
 
 function parseWebKeyFromSystemd() {
-  try {
-    const unit = path.join(os.homedir(), ".config", "systemd", "user", "magpie.service");
-    if (!fs.existsSync(unit)) return "";
-    const text = fs.readFileSync(unit, "utf8");
-    const m = text.match(/MAGPIE_WEB_KEY=([^\s"\r\n]+)/);
-    if (m) return m[1].trim();
-  } catch {
-    // ignore
-  }
-  return "";
+  const m = readSystemdUnit().match(/MAGPIE_WEB_KEY=([^\s"\r\n]+)/);
+  return m ? m[1].trim() : "";
 }
 
 function parseGatewayPort() {
   try {
-    const envAddr = process.env.MAGPIE_ADDR || "";
-    const m1 = envAddr.match(/:(\d+)$/);
+    const m1 = (process.env.MAGPIE_ADDR || "").match(/:(\d+)$/);
     if (m1) return Number(m1[1]);
     const gwFile = path.join(os.homedir(), ".config", "magpie", "gateway.json");
     if (fs.existsSync(gwFile)) {
@@ -46,16 +38,12 @@ function parseGatewayPort() {
 }
 
 export function isLoginEnabled(login, offPickSet = new Set()) {
-  if (!login) return false;
-  if (!login.on) return false;
-  if (login.paused) return false;
-  if (login.signedOut || login.expired) return false;
+  if (!login || !login.on || login.paused || login.signedOut || login.expired) return false;
   if (login.offUntil) {
     const t = Date.parse(login.offUntil);
     if (Number.isFinite(t) && t > Date.now()) return false;
   }
-  if (offPickSet.has(String(login.user || "").toLowerCase())) return false;
-  return true;
+  return !offPickSet.has(String(login.user || "").toLowerCase());
 }
 
 export class MagpieClient {
@@ -65,7 +53,7 @@ export class MagpieClient {
     this.cookie = "";
     this.resolvedUrl = "";
     this.quotaCacheTtlMs = quotaCacheTtlMs;
-    this.quotaCache = null; // { at, map }
+    this.quotaCache = null;
   }
 
   getWebKey() {
@@ -93,7 +81,6 @@ export class MagpieClient {
     }
 
     if (this.resolvedUrl) add(this.resolvedUrl);
-
     if (process.env.MAGPIE_WEB_URL && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):/i.test(process.env.MAGPIE_WEB_URL)) {
       add(process.env.MAGPIE_WEB_URL);
     }
@@ -110,19 +97,16 @@ export class MagpieClient {
   }
 
   extractCookie(res) {
-    // Bun/Node Fetch getSetCookie() 或 header set-cookie
     const setCookies =
       typeof res.headers.getSetCookie === "function"
         ? res.headers.getSetCookie()
         : res.headers.get("set-cookie")
           ? [res.headers.get("set-cookie")]
           : [];
-    const parts = [];
-    for (const sc of setCookies) {
-      const kv = String(sc || "").split(";")[0].trim();
-      if (kv) parts.push(kv);
-    }
-    return parts.join("; ");
+    return setCookies
+      .map((sc) => String(sc || "").split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
   }
 
   async authenticate(force = false) {
@@ -131,10 +115,9 @@ export class MagpieClient {
     }
 
     const key = this.getWebKey();
-    const candidates = this.getCandidateUrls();
     let lastError = null;
 
-    for (const baseUrl of candidates) {
+    for (const baseUrl of this.getCandidateUrls()) {
       try {
         const authUrl = key ? `${baseUrl}/?k=${encodeURIComponent(key)}` : `${baseUrl}/api/providers`;
         const res = await this.fetch(authUrl, {
@@ -149,8 +132,6 @@ export class MagpieClient {
           this.cookie = cookie;
           return { url: baseUrl, cookie };
         }
-
-        // 无密钥本地模式（或直接 200）
         if (res.status === 200 && !key) {
           this.resolvedUrl = baseUrl;
           this.cookie = "";
@@ -163,7 +144,7 @@ export class MagpieClient {
     }
 
     throw new Error(
-      `无法连接本机 Magpie Web 管理接口${lastError ? `：${lastError.message}` : ""}。请在「连接设置」检查 Magpie Web 地址与密钥。`,
+      `无法连接本机 Magpie Web 管理接口${lastError ? `：${lastError.message}` : ""}。请在「高级连接设置」检查 Magpie Web 地址与密钥。`,
     );
   }
 
@@ -209,11 +190,10 @@ export class MagpieClient {
   async checkHealth() {
     try {
       const data = await this.api("GET", "/api/providers", { timeoutMs: 5000 });
-      const providers = Array.isArray(data?.providers) ? data.providers : [];
       return {
         ok: true,
         url: this.resolvedUrl,
-        providerCount: providers.length,
+        providerCount: Array.isArray(data?.providers) ? data.providers.length : 0,
         hasKey: Boolean(this.getWebKey()),
       };
     } catch (err) {
@@ -226,17 +206,13 @@ export class MagpieClient {
     }
   }
 
-  /**
-   * 读取各订阅账号的额度窗口（优先从 Magpie Web /api/usage/quotas，失败回退 ~/.config/magpie/quotas.json）
-   * 返回 Map<`${provider}::${userLower}`, Array<{ name, used, remaining, resetsAt }>>
-   */
   async getQuotasMap({ force = false } = {}) {
     if (!force && this.quotaCache && Date.now() - this.quotaCache.at < this.quotaCacheTtlMs) {
       return this.quotaCache.map;
     }
     const map = new Map();
     const ingest = (entry) => {
-      if (!entry || !entry.provider || !entry.user) return;
+      if (!entry?.provider || !entry?.user) return;
       const key = `${entry.provider}::${String(entry.user).toLowerCase()}`;
       const windows = (entry.windows || []).map((w) => {
         const used = Number.isFinite(Number(w.used)) ? Number(w.used) : null;
@@ -271,9 +247,7 @@ export class MagpieClient {
       const qFile = path.join(os.homedir(), ".config", "magpie", "quotas.json");
       if (fs.existsSync(qFile)) {
         const raw = JSON.parse(fs.readFileSync(qFile, "utf8"));
-        for (const val of Object.values(raw || {})) {
-          ingest(val?.quota || val);
-        }
+        for (const val of Object.values(raw || {})) ingest(val?.quota || val);
       }
     } catch {
       // ignore
@@ -282,19 +256,6 @@ export class MagpieClient {
     return map;
   }
 
-  /**
-   * 获取指定供应商的 /api/served/stats 统计
-   */
-  async getServedStats(provider) {
-    return this.api("POST", "/api/served/stats", {
-      body: { provider },
-      timeoutMs: 8000,
-    });
-  }
-
-  /**
-   * 获取所有带订阅账号的供应商及账号启停状态（附带剩余额度）
-   */
   async getSubscriptionProviders() {
     const [data, quotasMap] = await Promise.all([
       this.api("GET", "/api/providers", { timeoutMs: 10000 }),
@@ -312,24 +273,20 @@ export class MagpieClient {
       );
 
       const agent = p.account.agent || p.id;
-      const accounts = logins.map((l) => {
-        const enabled = isLoginEnabled(l, offPickSet);
-        const qKey = `${p.id}::${String(l.user || "").toLowerCase()}`;
-        return {
-          provider: p.id,
-          providerName: p.name || p.id,
-          agent,
-          user: l.user,
-          plan: l.plan || "",
-          active: Boolean(l.active),
-          on: Boolean(l.on),
-          paused: Boolean(l.paused),
-          offUntil: l.offUntil || null,
-          until: l.until || null,
-          enabled,
-          quotas: quotasMap.get(qKey) || [],
-        };
-      });
+      const accounts = logins.map((l) => ({
+        provider: p.id,
+        providerName: p.name || p.id,
+        agent,
+        user: l.user,
+        plan: l.plan || "",
+        active: Boolean(l.active),
+        on: Boolean(l.on),
+        paused: Boolean(l.paused),
+        offUntil: l.offUntil || null,
+        until: l.until || null,
+        enabled: isLoginEnabled(l, offPickSet),
+        quotas: quotasMap.get(`${p.id}::${String(l.user || "").toLowerCase()}`) || [],
+      }));
 
       list.push({
         id: p.id,
@@ -342,13 +299,6 @@ export class MagpieClient {
     return list;
   }
 
-  /**
-   * 停用/熔断指定订阅账号
-   * @param {object} params
-   * @param {string} params.agent - 例如 "codex", "claude"
-   * @param {string} params.user - 账号邮箱/标识
-   * @param {number} params.hours - 0 = 停用直到手动恢复；>0 = 停用 N 小时自动恢复
-   */
   async disableAccount({ agent, user, hours = 0 }) {
     return this.api("POST", "/api/login/off", {
       body: { agent, user, hours: Math.max(0, Math.round(Number(hours) || 0)) },
@@ -356,9 +306,6 @@ export class MagpieClient {
     });
   }
 
-  /**
-   * 恢复/启用指定订阅账号
-   */
   async enableAccount({ agent, user }) {
     return this.api("POST", "/api/login/on", {
       body: { agent, user },

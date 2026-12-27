@@ -14,7 +14,6 @@
   --font: var(--magpie-font, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   --code: var(--magpie-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   --radius: 10px;
-  /* 01 间距体系（严格 4px 倍数梯度：紧邻 / 同组 / 内部 / 区块） */
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 16px;
@@ -41,7 +40,6 @@
   box-sizing: border-box;
 }
 
-/* 彻底隐藏滚动条（保留滚轮/触控板滚动），消除切 Tab 左右跳动 */
 html,
 body {
   scrollbar-width: none;
@@ -72,7 +70,6 @@ body {
   padding: 20px var(--sp-4) 72px;
 }
 
-/* 顶部栏 */
 .topbar {
   display: flex;
   flex-wrap: wrap;
@@ -123,7 +120,6 @@ body {
   gap: var(--sp-2);
 }
 
-/* 导航 Tabs（与正文区拉开 24px 层级） */
 .tabs {
   display: flex;
   flex-wrap: wrap;
@@ -163,7 +159,6 @@ body {
   display: block;
 }
 
-/* 区块容器：卡片之间统一 16px，小节之间拉开明显层级 */
 .stack {
   display: flex;
   flex-direction: column;
@@ -183,7 +178,6 @@ body {
   margin-top: 0;
 }
 
-/* KPI 总览网格（与下方大卡片拉开 24px） */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -226,7 +220,6 @@ body {
   margin-top: 6px;
 }
 
-/* 卡片容器（内边距 18px 20px，卡片间 20px，拉开内外层级） */
 .card {
   background: var(--card);
   border: 1px solid var(--line);
@@ -318,7 +311,6 @@ body {
   line-height: 1.45;
 }
 
-/* 折叠卡片（推送渠道 & 高级设置） */
 details.card {
   padding: 14px 18px;
 }
@@ -431,11 +423,6 @@ details.channel-card[open] .channel-caret {
 
 .text-warn {
   color: var(--amber);
-  font-weight: 550;
-}
-
-.text-ok {
-  color: var(--green);
   font-weight: 550;
 }
 
@@ -580,7 +567,6 @@ details.channel-card[open] .channel-caret {
   gap: 4px;
 }
 
-/* 分段筛选胶囊（列表过滤专用，视觉清晰不粘标题） */
 .segmented {
   display: inline-flex;
   align-items: center;
@@ -642,7 +628,6 @@ details.channel-card[open] .channel-caret {
   flex: 1;
 }
 
-/* 02 亲密性：主行聚焦账号身份 + 核心健康主态 */
 .item-title {
   display: flex;
   flex-wrap: wrap;
@@ -658,7 +643,6 @@ details.channel-card[open] .channel-caret {
   color: var(--muted);
 }
 
-/* 次行紧凑指标栏（用点号分隔，减少灰框噪声） */
 .item-metrics {
   font-size: 12px;
   color: var(--muted);
@@ -710,7 +694,6 @@ details.channel-card[open] .channel-caret {
   margin-top: 12px;
 }
 
-/* 02 亲密性：字段间 16px，明显大于字段内 6px */
 .form-grid {
   display: grid;
   gap: var(--sp-3);
@@ -791,7 +774,6 @@ select:focus {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
-/* 03 实际视觉间距：复选框与同排 34px 输入框垂直中轴完全齐平 */
 .check-field {
   min-height: 34px;
   display: flex;
@@ -834,7 +816,6 @@ select:focus {
   height: 15px;
 }
 
-/* 现代 Toggle 开关（所有单一布尔开关 100% 统一） */
 .switch {
   display: inline-flex;
   flex-direction: row;
@@ -890,7 +871,6 @@ select:focus {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
-/* 自定义圆角勾选框（仅用于多项并选，彻底淘汰原生丑方框） */
 .inline-check {
   display: inline-flex;
   flex-direction: row;
@@ -962,14 +942,6 @@ select:focus {
   opacity: 0.65;
 }
 
-.checkbox-col {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 7px;
-  min-height: 34px;
-}
-
 .checkbox-row {
   display: flex;
   flex-wrap: wrap;
@@ -996,7 +968,6 @@ select:focus {
   cursor: pointer;
 }
 
-/* 03 视觉减重：未修改时轻柔贴底，仅在有未保存修改时高亮提醒 */
 .form-footer {
   position: sticky;
   bottom: 14px;

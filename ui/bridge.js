@@ -1,8 +1,6 @@
 (() => {
-  // 兼容 Magpie 插件 iframe 通信协议 (hello / theme / visibility)
   const pending = new Map();
   let seq = 0;
-  const themeListeners = [];
 
   function applyTheme(t) {
     if (!t || typeof t !== "object") return;
@@ -37,13 +35,6 @@
     if (!msg || msg.magpie !== 1) return;
     if (msg.event === "theme") {
       applyTheme(msg.data);
-      for (const fn of themeListeners) {
-        try {
-          fn(msg.data);
-        } catch {
-          // ignore
-        }
-      }
       return;
     }
     if (msg.id && pending.has(msg.id)) {
@@ -54,7 +45,6 @@
     }
   });
 
-  // 独立浏览器打开时跟随系统暗黑模式或 URL 参数
   const boot = window.__GUARD_BOOT__ || {};
   if (boot.theme === "dark" || boot.theme === "light") {
     applyTheme({ dark: boot.theme === "dark", lang: boot.lang || "zh-CN" });
@@ -62,7 +52,6 @@
     applyTheme({ dark: true, lang: boot.lang || "zh-CN" });
   }
 
-  // 在 Magpie iframe 内时立刻发 hello 握手，防止出现 "page didn't answer"
   let ready = Promise.resolve(null);
   if (window.parent && window.parent !== window) {
     ready = callParent("hello")
@@ -73,10 +62,5 @@
       .catch(() => null);
   }
 
-  window.guardBridge = {
-    ready,
-    onTheme(fn) {
-      themeListeners.push(fn);
-    },
-  };
+  window.guardBridge = { ready };
 })();

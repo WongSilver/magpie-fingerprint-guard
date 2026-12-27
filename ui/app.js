@@ -7,7 +7,7 @@
     config: null,
     runtime: null,
     health: null,
-    catalog: { subscriptionProviders: [], models: [], fpAccounts: [] },
+    catalog: { subscriptionProviders: [], models: [] },
   };
 
   let toastTimer = null;
@@ -100,7 +100,6 @@
     }
     const res = await fetch(`./api/${pathname}`, opts);
     if (res.status === 401) {
-      // 插件服务重启后 token 刷新：单次重载
       const u = new URL(location.href);
       if (u.searchParams.get("_reloaded") !== "1") {
         u.searchParams.set("_reloaded", "1");
@@ -132,7 +131,6 @@
             const nowRunning = Boolean(state.runtime?.running);
             renderRuntimeViews();
             if (prevRunning && !nowRunning) {
-              // 任务刚结束，刷新一次完整 bootstrap 以同步账号最新启停和指纹历史数量
               loadBootstrap(true).catch(() => {});
             }
           }
@@ -141,7 +139,7 @@
         }
       };
     } catch {
-      // SSE unavailable, fallback to manual refresh
+      // fallback to manual refresh
     }
   }
 
@@ -153,7 +151,7 @@
         config: data.config,
         runtime: data.runtime,
         health: data.health,
-        catalog: data.catalog || { subscriptionProviders: [], models: [], fpAccounts: [] },
+        catalog: data.catalog || { subscriptionProviders: [], models: [] },
       };
       renderAll(!silent);
     } catch (err) {
@@ -169,21 +167,21 @@
 
   function renderHealth() {
     $("#version-badge").textContent = `v${state.version}`;
-    const fp = state.health?.fingerprint;
-    const bank = state.runtime?.bankStatus || fp?.bank || null;
+    const det = state.health?.detector;
+    const bank = state.runtime?.bankStatus || det?.bank || null;
     const mp = state.health?.magpie;
     const pills = [];
 
-    if (fp?.ok) {
+    if (det?.ok) {
       if (bank?.updating) {
         pills.push(
-          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>内置引擎 v${esc(fp.sdkVersion || fp.version)} · 同步指纹库中…</span>`,
+          `<span class="badge info" title="正在从云端同步最新模型指纹库"><span class="dot"></span>内置引擎 v${esc(det.sdkVersion || det.version)} · 同步指纹库中…</span>`,
         );
       } else if (bank?.ready) {
         const dTag = bank.builtAt ? ` · 库 ${fmtShortDate(bank.builtAt)}` : "";
         const mTag = bank.modelCount ? ` · ${bank.modelCount} 模型` : "";
         pills.push(
-          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(fp.sdkVersion || fp.version)} · 直连网关 ${esc(fp.url)} · 指纹库构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>内置引擎 v${esc(fp.sdkVersion || fp.version)}${esc(mTag)}${esc(dTag)}</span>`,
+          `<span class="badge ok" title="内置 lmfpd-sdk v${esc(det.sdkVersion || det.version)} · 直连网关 ${esc(det.url)} · 指纹库构建于 ${esc(bank.builtAt || "-")}"><span class="dot"></span>内置引擎 v${esc(det.sdkVersion || det.version)}${esc(mTag)}${esc(dTag)}</span>`,
         );
       } else {
         pills.push(
@@ -192,7 +190,7 @@
       }
     } else {
       pills.push(
-        `<span class="badge bad" title="${esc(fp?.error || "未连接")}"><span class="dot"></span>Magpie 网关未连接</span>`,
+        `<span class="badge bad" title="${esc(det?.error || "未连接")}"><span class="dot"></span>Magpie 网关未连接</span>`,
       );
     }
 
@@ -207,7 +205,6 @@
     }
     $("#health-pills").innerHTML = pills.join("");
 
-    // 同步策略页里的指纹库状态行
     const bankLine = $("#bank-info-line");
     if (bankLine) {
       if (bank?.updating) {
@@ -221,11 +218,10 @@
       }
     }
 
-    // 仅在网关未连或指纹库下载报错时显示友好引导横幅
     const missBanner = $("#missing-fp-banner");
-    if (fp && !fp.ok) {
+    if (det && !det.ok) {
       missBanner.innerHTML =
-        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(fp.error || fp.url)}）。` +
+        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。` +
         `请确认 Magpie 网关正在运行，或在「巡检与熔断策略 → 高级连接」核对网关地址后点击右上角「刷新」。`;
       missBanner.classList.remove("hidden");
     } else if (bank?.error && !bank?.ready) {
@@ -240,7 +236,7 @@
 
   function renderRunningBanner() {
     const run = state.runtime?.running;
-    const fpReady = state.health?.fingerprint?.ok !== false;
+    const fpReady = state.health?.detector?.ok !== false;
     const banner = $("#running-banner");
     const btnRun = $("#btn-run-patrol");
     const btnCancel = $("#btn-cancel-patrol");
@@ -416,7 +412,6 @@
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
         const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
 
-        // 02 亲密性：主行只留 1 个聚焦核心状态主胶囊，消除 6 个胶囊互相抢焦点的视觉噪声
         let primaryBadge = "";
         if (isRecoveredReady) {
           primaryBadge = `<span class="badge ok">冷却已恢复真模型 · ${esc(latest?.lastPrediction || "一致")} (${esc(fmtPct(latest?.lastProbability))})</span>`;
@@ -445,7 +440,6 @@
           primaryBadge = `<span class="badge warn">启用中 · ${latest.status === "error" ? "采样出错" : "置信度不足"}</span>`;
         }
 
-        // 次行聚合遥测指标（去边框降噪，仅在低额度/飙升时文字高亮）
         const metrics = [];
         const checkModel = latest?.model || defaultModel;
         metrics.push(`<span class="mono">${esc(checkModel || "未配置模型")}</span>`);
@@ -475,7 +469,7 @@
 
         const showNote = latest?.lastReason && !["healthy", "recovered_ready"].includes(latest.status);
 
-        const fpReady = state.health?.fingerprint?.ok !== false;
+        const fpReady = state.health?.detector?.ok !== false;
         const checkBtn = checkModel
           ? `<button class="btn small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${fpReady ? "" : "Magpie 本地网关未连接"}">立即检测</button>`
           : "";
@@ -629,7 +623,6 @@
     $("#ntf-wh-headers").value = n.webhook.headersJson || "";
     setBadge("#status-webhook", n.webhook.enabled, n.webhook._configured);
 
-    // 首次加载时按「已启用/已配置则展开、未配置则折叠」自动收敛页面高度（全部未配时默认展开钉钉方便引导）
     if (!channelsInitialized) {
       channelsInitialized = true;
       const entries = [
@@ -691,7 +684,6 @@
       select.innerHTML = `<option value="">未获取到模型（请检查 Magpie 网关连接）</option>`;
       return;
     }
-    // 将有订阅账号的供应商模型排在最前面
     const subIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
     const sorted = [...models].sort((a, b) => {
       const sa = subIds.has(a.provider) ? 0 : 1;
@@ -743,7 +735,6 @@
   }
 
   function renderAll(forceForms = true) {
-    renderHealth();
     renderRules();
     populateAddRuleDropdown();
     if (forceForms || !dirty.policy) fillPolicyForm();
@@ -798,7 +789,6 @@
   }
 
   function bindEvents() {
-    // Tabs
     $$(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         $$(".tab").forEach((b) => b.classList.remove("active"));
@@ -814,7 +804,6 @@
       loadBootstrap(false).then(() => showToast("状态已刷新", "ok"));
     });
 
-    // 阻止点击渠道卡片右侧「启用开关 / 测试并保存」按钮时误触发 <details> 折叠/展开
     $$("[data-stop-toggle]").forEach((wrap) => {
       wrap.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -829,7 +818,6 @@
       });
     });
 
-    // 密钥输入框显隐切换小眼睛
     $$("[data-toggle-secret]").forEach((btn) => {
       btn.innerHTML = EYE_OPEN_SVG;
       btn.addEventListener("click", () => {
@@ -841,7 +829,6 @@
       });
     });
 
-    // 追踪表单未保存修改，防止后台 SSE 刷新把正在输入的草稿冲掉
     $("#policy-form").addEventListener("input", () => setDirty("policy", true));
     $("#policy-form").addEventListener("change", () => setDirty("policy", true));
     $("#notify-form").addEventListener("input", () => setDirty("notify", true));
@@ -865,7 +852,6 @@
       }
     });
 
-    // 添加规则表单
     $("#btn-add-rule-toggle").addEventListener("click", () => {
       $("#add-rule-form").classList.toggle("hidden");
     });
@@ -914,7 +900,6 @@
       }
     });
 
-    // 规则操作委托（滑动开关即时启停 + 删除按钮）
     const mutateRule = async (nextTargets, toastMsg) => {
       try {
         const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
@@ -943,7 +928,6 @@
       mutateRule(nextTargets, "规则已删除");
     });
 
-    // 账号列表按钮委托
     $("#accounts-list").addEventListener("click", async (e) => {
       const checkData = e.target.dataset?.checkOne;
       const restoreData = e.target.dataset?.accRestore;
@@ -969,7 +953,6 @@
       }
     });
 
-    // 快捷周期按钮（位于巡检周期标签行右侧，实时高亮当前值）
     $$(".pill-btn[data-interval]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("#cfg-interval").value = btn.dataset.interval;
@@ -992,7 +975,6 @@
       $("#work-hours-row").classList.toggle("hidden", !e.target.checked);
     });
 
-    // 保存策略按钮（使用普通 button click，避免被 Magpie iframe sandbox 拦截 form submit）
     $("#btn-save-policy").addEventListener("click", async () => {
       const btn = $("#btn-save-policy");
       btn.disabled = true;
@@ -1064,7 +1046,6 @@
       }
     });
 
-    // 保存推送按钮（同样使用 button click，兼容 Magpie sandbox="allow-scripts"）
     $("#btn-save-notify").addEventListener("click", async () => {
       const btn = $("#btn-save-notify");
       btn.disabled = true;
@@ -1081,18 +1062,13 @@
       }
     });
 
-    // 测试各通知渠道（测试通过后自动勾选启用并保存，防止“测通了但忘点保存”）
     $$("button[data-test-channel]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const channel = btn.dataset.testChannel;
         btn.disabled = true;
         try {
           const draft = collectNotifyDraft();
-          await api("notify/test", {
-            method: "POST",
-            body: { channel, notifications: draft },
-          });
-          // 测试成功后自动启用该渠道并保存整份推送配置
+          await api("notify/test", { method: "POST", body: { channel, notifications: draft } });
           if (draft[channel]) draft[channel].enabled = true;
           const res = await api("config", { method: "PUT", body: { notifications: draft } });
           state.config = res.config;
@@ -1189,7 +1165,6 @@
     });
   }
 
-  // 启动
   bindEvents();
   setInterval(() => {
     if (state.config && state.runtime) {

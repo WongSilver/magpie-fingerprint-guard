@@ -18,7 +18,7 @@ const MANIFEST_LIMIT = 1024 * 1024;
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const VALID_APIS = ["responses", "chat_completions", "messages"];
 
-function sleepAbortable(ms, signal) {
+export function sleepAbortable(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("Aborted"));
     if (ms <= 0) return resolve();
@@ -37,11 +37,8 @@ function sleepAbortable(ms, signal) {
 function normalizeGatewayAddr(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
-  if (/^https?:\/\//i.test(s)) {
-    return s.replace(/\/+$/, "");
-  }
-  const normalizedHost = s.replace(/^(0\.0\.0\.0|\[::\]|::):/, "127.0.0.1:");
-  return `http://${normalizedHost}`.replace(/\/+$/, "");
+  if (/^https?:\/\//i.test(s)) return s.replace(/\/+$/, "");
+  return `http://${s.replace(/^(0\.0\.0\.0|\[::\]|::):/, "127.0.0.1:")}`.replace(/\/+$/, "");
 }
 
 export function discoverGatewayUrl(configuredUrl = "") {
@@ -58,13 +55,10 @@ export function discoverGatewayUrl(configuredUrl = "") {
   } catch {
     // ignore
   }
-
   return "http://127.0.0.1:3425";
 }
 
-/**
- * X-Magpie-Account header value: ASCII goes as-is; non-ASCII (e.g. CJK) goes percent-encoded.
- */
+// ASCII account names go raw; non-ASCII names are percent-encoded for HTTP header safety.
 export function encodeAccountHeader(account) {
   const s = String(account || "");
   return /^[\x20-\x7e]*$/.test(s) ? s : encodeURIComponent(s);
@@ -73,8 +67,7 @@ export function encodeAccountHeader(account) {
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
 
 export function decodeHeaderValue(value) {
-  if (!value) return undefined;
-  if (/^[\x00-\x7f]*$/.test(value)) return value;
+  if (!value || /^[\x00-\x7f]*$/.test(value)) return value || undefined;
   const bytes = new Uint8Array(value.length);
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -91,8 +84,7 @@ export function decodeHeaderValue(value) {
 export function normalizeApiChoice(api) {
   const s = String(api || "auto").trim().toLowerCase();
   if (s === "anthropic") return "messages";
-  if (s === "auto" || VALID_APIS.includes(s)) return s;
-  return "auto";
+  return s === "auto" || VALID_APIS.includes(s) ? s : "auto";
 }
 
 export function chooseApi(configuredApi, modelInfo) {
@@ -109,17 +101,15 @@ export function chooseApi(configuredApi, modelInfo) {
 }
 
 export function filterCatalogModels(rawItems) {
-  const raw = Array.isArray(rawItems) ? rawItems : [];
   const seen = new Set();
   const models = [];
 
-  for (const m of raw) {
+  for (const m of Array.isArray(rawItems) ? rawItems : []) {
     const id = m?.id;
     if (typeof id !== "string" || id.startsWith("group/") || seen.has(id)) continue;
     const sep = id.indexOf("/");
     if (sep < 1 || sep === id.length - 1) continue;
 
-    // Exclude Magpie routing groups (local and remote-forwarded)
     if (Array.isArray(m.magpie_cards)) continue;
     if (
       m.magpie_by === "routing group" &&
@@ -128,17 +118,12 @@ export function filterCatalogModels(rawItems) {
       continue;
     }
 
-    // Exclude image / embedding / audio models
-    if (m.kind === "image") continue;
-    if (/^(embedding|image|audio)(_|$)/.test(m.type || "")) continue;
+    if (m.kind === "image" || /^(embedding|image|audio)(_|$)/.test(m.type || "")) continue;
     if (Array.isArray(m.modalities?.output) && m.modalities.output.length > 0 && !m.modalities.output.includes("text")) {
       continue;
     }
     const native = Array.isArray(m.native_endpoints) ? m.native_endpoints : [];
-    if (
-      native.length > 0 &&
-      native.every((ep) => typeof ep === "string" && /\/(images|embeddings|audio)\b/.test(ep))
-    ) {
+    if (native.length > 0 && native.every((ep) => typeof ep === "string" && /\/(images|embeddings|audio)\b/.test(ep))) {
       continue;
     }
 
@@ -159,20 +144,16 @@ export function filterCatalogModels(rawItems) {
   return models;
 }
 
-/**
- * Fast header-only read of cached reference.bin (4-byte uint32LE length + bundle.json).
- */
+// Cache format: [uint32LE bundleLen][bundle.json UTF-8][shared_detector.bin]
 export async function readBankManifest(filePath) {
   const fh = await fsp.open(filePath, "r");
   try {
     const header = Buffer.alloc(4);
-    const hRead = await fh.read(header, 0, 4, 0);
-    if (hRead.bytesRead !== 4) throw new Error("Missing reference cache header");
+    if ((await fh.read(header, 0, 4, 0)).bytesRead !== 4) throw new Error("Missing reference cache header");
     const length = header.readUInt32LE(0);
     if (length <= 0 || length > MANIFEST_LIMIT) throw new Error("Invalid reference cache manifest length");
     const bytes = Buffer.alloc(length);
-    const bRead = await fh.read(bytes, 0, length, 4);
-    if (bRead.bytesRead !== length) throw new Error("Truncated reference cache manifest");
+    if ((await fh.read(bytes, 0, length, 4)).bytesRead !== length) throw new Error("Truncated reference cache manifest");
     const manifest = JSON.parse(bytes.toString("utf8"));
     const stat = await fh.stat();
     const version = manifest?.files?.["shared_detector.bin"]?.sha256 || "";
@@ -197,9 +178,8 @@ export async function verifyBankFileChecksum(filePath, expectedVersion = "") {
     throw new Error(`Incompatible reference bank schema: ${manifest.schema}/${manifest.detectorSchema}`);
   }
   const targetHash = (expectedVersion || manifest.version || "").toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(targetHash)) {
-    throw new Error("Missing or invalid reference bank sha256");
-  }
+  if (!/^[a-f0-9]{64}$/.test(targetHash)) throw new Error("Missing or invalid reference bank sha256");
+
   const hash = crypto.createHash("sha256");
   await new Promise((resolve, reject) => {
     const stream = fs.createReadStream(filePath, { start: 4 + manifest.length });
@@ -207,10 +187,7 @@ export async function verifyBankFileChecksum(filePath, expectedVersion = "") {
     stream.on("end", resolve);
     stream.on("error", reject);
   });
-  const digest = hash.digest("hex");
-  if (digest !== targetHash) {
-    throw new Error("Reference data checksum mismatch");
-  }
+  if (hash.digest("hex") !== targetHash) throw new Error("Reference data checksum mismatch");
   return manifest;
 }
 
@@ -232,9 +209,7 @@ export async function probeRemoteBankSource(source, fetchImpl = globalThis.fetch
   }
   const version = String(manifest?.files?.["shared_detector.bin"]?.sha256 || "").toLowerCase();
   const builtAt = String(manifest?.built_at || "");
-  if (!/^[a-f0-9]{64}$/.test(version) || !builtAt) {
-    throw new Error("Missing remote reference version or built_at");
-  }
+  if (!/^[a-f0-9]{64}$/.test(version) || !builtAt) throw new Error("Missing remote reference version or built_at");
   return {
     source: base,
     version,
@@ -243,11 +218,6 @@ export async function probeRemoteBankSource(source, fetchImpl = globalThis.fetch
   };
 }
 
-/**
- * Ephemeral loopback proxy (127.0.0.1:0) that lets lmfpd-sdk requestSample()
- * target a specific Magpie account & session via X-Magpie-Account / X-Magpie-Session
- * while supporting immediate abort cancellation and provenance header inspection.
- */
 class ScopedGatewayProxy {
   constructor({ getGatewayInfo, fetchImpl = globalThis.fetch }) {
     this.getGatewayInfo = getGatewayInfo;
@@ -297,13 +267,7 @@ class ScopedGatewayProxy {
       session,
       api,
       signal,
-      provenance: {
-        session,
-        requestedModel: model,
-        provider: undefined,
-        model: undefined,
-        mismatch: false,
-      },
+      provenance: { session, requestedModel: model, provider: undefined, model: undefined, mismatch: false },
     };
     this.routes.set(token, entry);
     return entry;
@@ -320,8 +284,7 @@ class ScopedGatewayProxy {
       return;
     }
 
-    const url = new URL(req.url || "/", `http://127.0.0.1:${this.port}`);
-    const pathname = url.pathname;
+    const pathname = new URL(req.url || "/", `http://127.0.0.1:${this.port}`).pathname;
     if (!["/v1/responses", "/v1/chat/completions", "/v1/messages"].includes(pathname)) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: `Unsupported endpoint ${pathname}` } }));
@@ -329,8 +292,7 @@ class ScopedGatewayProxy {
     }
 
     const auth = String(req.headers.authorization || "");
-    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    const token = bearer || String(req.headers["x-api-key"] || "").trim();
+    const token = (auth.startsWith("Bearer ") ? auth.slice(7) : String(req.headers["x-api-key"] || "")).trim();
     const entry = this.routes.get(token);
     if (!entry) {
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -350,7 +312,6 @@ class ScopedGatewayProxy {
       }
       chunks.push(chunk);
     }
-    const bodyBuf = Buffer.concat(chunks);
 
     const { url: gwUrl, apiKey: gwKey } = this.getGatewayInfo();
     const outHeaders = {
@@ -369,18 +330,15 @@ class ScopedGatewayProxy {
     const onResClose = () => {
       if (!res.writableEnded) upstreamAbort.abort();
     };
-    if (entry.signal?.aborted) {
-      upstreamAbort.abort();
-    } else {
-      entry.signal?.addEventListener("abort", onParentAbort, { once: true });
-    }
+    if (entry.signal?.aborted) upstreamAbort.abort();
+    else entry.signal?.addEventListener("abort", onParentAbort, { once: true });
     res.on("close", onResClose);
 
     try {
       const upstreamRes = await this.fetch(`${gwUrl}${pathname}`, {
         method: "POST",
         headers: outHeaders,
-        body: bodyBuf,
+        body: Buffer.concat(chunks),
         signal: upstreamAbort.signal,
         redirect: "error",
       });
@@ -403,10 +361,8 @@ class ScopedGatewayProxy {
         }
       }
 
-      const passHeaders = {};
       const ct = upstreamRes.headers.get("content-type");
-      if (ct) passHeaders["Content-Type"] = ct;
-      res.writeHead(upstreamRes.status, passHeaders);
+      res.writeHead(upstreamRes.status, ct ? { "Content-Type": ct } : {});
 
       if (upstreamRes.body) {
         const reader = upstreamRes.body.getReader();
@@ -437,12 +393,6 @@ class ScopedGatewayProxy {
   }
 }
 
-/**
- * Built-in standalone fingerprint detector engine (zero external plugin dependency).
- * Directly embeds MIT lmfpd-sdk@0.4.0, auto-updates cloud reference banks from
- * lm.ikale.io/data/ and China mirror cdn.jsdmirror.com/npm/lmfpd-data@latest/,
- * and routes per-account probes directly through Magpie's local gateway.
- */
 export class LocalFingerprintDetector {
   constructor({
     getConfig,
@@ -488,46 +438,38 @@ export class LocalFingerprintDetector {
     });
   }
 
-  getBankSourceKey() {
-    const { localDir, urls } = this.getBankSources();
-    return localDir ? `local:${localDir}` : `remote:${urls.join(",")}`;
-  }
-
-  /**
-   * Clear in-memory catalog and/or detector caches when gateway or bankSource config changes.
-   */
-  invalidateCaches({ clearDetector = true } = {}) {
-    this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
-    if (clearDetector) {
-      this.detector = null;
-      this.bankMeta = null;
-      this.lastBankSourceKey = "";
-      this.bankStatus = {
-        ...this.bankStatus,
-        ready: false,
-        updateAvailable: false,
-        error: null,
-      };
-    }
-  }
-
   getGatewayInfo() {
     const cfg = this.getConfig?.();
-    const url = discoverGatewayUrl(cfg?.connection?.gatewayUrl);
-    const apiKey = (cfg?.connection?.gatewayApiKey || process.env.MAGPIE_GUARD_API_KEY || "").trim();
-    return { url, apiKey };
+    return {
+      url: discoverGatewayUrl(cfg?.connection?.gatewayUrl),
+      apiKey: (cfg?.connection?.gatewayApiKey || process.env.MAGPIE_GUARD_API_KEY || "").trim(),
+    };
   }
 
   getBankSources() {
     const cfg = this.getConfig?.();
     const custom = (cfg?.connection?.bankSource || process.env.MAGPIE_GUARD_BANK_SOURCE || "").trim();
     if (custom) {
-      if (!/^https?:\/\//i.test(custom)) {
-        return { localDir: custom, urls: [] };
-      }
-      return { localDir: "", urls: [custom.replace(/\/+$/, "") + "/"] };
+      return /^https?:\/\//i.test(custom)
+        ? { localDir: "", urls: [custom.replace(/\/+$/, "") + "/"] }
+        : { localDir: custom, urls: [] };
     }
     return { localDir: "", urls: [...DEFAULT_DATA_URLS] };
+  }
+
+  getBankSourceKey() {
+    const { localDir, urls } = this.getBankSources();
+    return localDir ? `local:${localDir}` : `remote:${urls.join(",")}`;
+  }
+
+  invalidateCaches({ clearDetector = true } = {}) {
+    this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
+    if (clearDetector) {
+      this.detector = null;
+      this.bankMeta = null;
+      this.lastBankSourceKey = "";
+      this.bankStatus = { ...this.bankStatus, ready: false, updateAvailable: false, error: null };
+    }
   }
 
   gatewayHeaders(extra = {}) {
@@ -539,19 +481,13 @@ export class LocalFingerprintDetector {
     };
   }
 
-  /**
-   * Warm-seed local cache from ~/.config/magpie/fingerprint/reference.bin if present
-   * and valid, so users migrating from page-fingerprint get instant zero-download startup.
-   */
   async maybeSeedFromLegacyCache() {
     if (fs.existsSync(this.cachePath)) return false;
     const legacyPath = path.join(os.homedir(), ".config", "magpie", "fingerprint", "reference.bin");
     if (legacyPath === this.cachePath || !fs.existsSync(legacyPath)) return false;
     try {
-      const manifest = await readBankManifest(legacyPath);
-      if (manifest.schema !== "lmfpd-data-v1" || manifest.detectorSchema !== "shared-detector-v2" || !manifest.version) {
-        return false;
-      }
+      const m = await readBankManifest(legacyPath);
+      if (m.schema !== "lmfpd-data-v1" || m.detectorSchema !== "shared-detector-v2" || !m.version) return false;
       await fsp.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
       const tmp = `${this.cachePath}.seed-${process.pid}.tmp`;
       await fsp.copyFile(legacyPath, tmp);
@@ -565,25 +501,13 @@ export class LocalFingerprintDetector {
   async refreshLocalBankMeta() {
     const { localDir } = this.getBankSources();
     if (localDir) {
-      this.bankStatus = {
-        ...this.bankStatus,
-        ready: Boolean(this.detector),
-        source: localDir,
-        sdkVersion: SDK_VERSION,
-      };
+      this.bankStatus = { ...this.bankStatus, ready: Boolean(this.detector), source: localDir, sdkVersion: SDK_VERSION };
       return this.bankMeta;
     }
     await this.maybeSeedFromLegacyCache();
     if (!fs.existsSync(this.cachePath)) {
       this.bankMeta = null;
-      this.bankStatus = {
-        ...this.bankStatus,
-        ready: false,
-        builtAt: null,
-        version: null,
-        modelCount: 0,
-        sdkVersion: SDK_VERSION,
-      };
+      this.bankStatus = { ...this.bankStatus, ready: false, builtAt: null, version: null, modelCount: 0, sdkVersion: SDK_VERSION };
       return null;
     }
     try {
@@ -602,12 +526,7 @@ export class LocalFingerprintDetector {
       return m;
     } catch (err) {
       this.bankMeta = null;
-      this.bankStatus = {
-        ...this.bankStatus,
-        ready: false,
-        error: err?.message || String(err),
-        sdkVersion: SDK_VERSION,
-      };
+      this.bankStatus = { ...this.bankStatus, ready: false, error: err?.message || String(err), sdkVersion: SDK_VERSION };
       return null;
     }
   }
@@ -624,9 +543,6 @@ export class LocalFingerprintDetector {
     throw new Error(`无法连接云端指纹库：${errors.join("；")}`);
   }
 
-  /**
-   * Check remote reference bank sources and atomically download+verify if newer or missing.
-   */
   async checkBankUpdate({ apply = true, forceDownload = false } = {}) {
     if (this.bankUpdatePromise) return this.bankUpdatePromise;
 
@@ -635,6 +551,7 @@ export class LocalFingerprintDetector {
       if (localDir) {
         const det = await this.loadDetector({ source: localDir });
         this.detector = det;
+        this.lastBankSourceKey = this.getBankSourceKey();
         this.bankStatus = {
           ...this.bankStatus,
           ready: true,
@@ -654,13 +571,10 @@ export class LocalFingerprintDetector {
         const remote = await this.probeSources(urls);
         const nowIso = new Date().toISOString();
 
-        const isSame = Boolean(local && local.version && local.version === remote.version);
-        if (isSame && !forceDownload) {
+        if (local?.version && local.version === remote.version && !forceDownload) {
           const now = new Date();
           await fsp.utimes(this.cachePath, now, now).catch(() => {});
-          if (this.bankMeta) {
-            this.bankMeta.checkedAtMs = now.getTime();
-          }
+          if (this.bankMeta) this.bankMeta.checkedAtMs = now.getTime();
           this.bankStatus = {
             ...this.bankStatus,
             ready: true,
@@ -674,14 +588,7 @@ export class LocalFingerprintDetector {
             remoteBuiltAt: remote.builtAt,
             error: null,
           };
-          return {
-            ok: true,
-            updated: false,
-            upToDate: true,
-            builtAt: local.builtAt,
-            modelCount: local.modelCount,
-            source: remote.source,
-          };
+          return { ok: true, updated: false, upToDate: true, builtAt: local.builtAt, modelCount: local.modelCount, source: remote.source };
         }
 
         if (!apply) {
@@ -709,7 +616,6 @@ export class LocalFingerprintDetector {
         await fsp.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
         const stagingPath = path.join(this.dataDir, `reference.staging-${crypto.randomBytes(6).toString("hex")}.bin`);
         try {
-          // Using a fresh staging path forces lmfpd-sdk to synchronously download, decompress, verify schema, and write cache
           const det = await this.loadDetector({
             source: [remote.source, ...urls.filter((u) => u !== remote.source)],
             cache: stagingPath,
@@ -718,9 +624,9 @@ export class LocalFingerprintDetector {
           const verified = await verifyBankFileChecksum(stagingPath, remote.version);
           await fsp.rename(stagingPath, this.cachePath);
 
-          const previousBuiltAt = local?.builtAt || null;
           this.detector = det;
           this.bankMeta = verified;
+          this.lastBankSourceKey = this.getBankSourceKey();
           this.bankStatus = {
             ...this.bankStatus,
             ready: true,
@@ -740,7 +646,7 @@ export class LocalFingerprintDetector {
             ok: true,
             updated: true,
             upToDate: true,
-            previousBuiltAt,
+            previousBuiltAt: local?.builtAt || null,
             builtAt: this.bankStatus.builtAt,
             modelCount: verified.modelCount,
             source: remote.source,
@@ -750,12 +656,7 @@ export class LocalFingerprintDetector {
           throw err;
         }
       } catch (err) {
-        const msg = err?.message || String(err);
-        this.bankStatus = {
-          ...this.bankStatus,
-          updating: false,
-          error: msg,
-        };
+        this.bankStatus = { ...this.bankStatus, updating: false, error: err?.message || String(err) };
         throw err;
       } finally {
         this.bankUpdatePromise = null;
@@ -766,13 +667,8 @@ export class LocalFingerprintDetector {
     return task;
   }
 
-  /**
-   * Ensure the in-memory Detector is ready. Uses cached reference.bin immediately if present,
-   * and kicks off a non-blocking background update if > 24h stale (when autoCheck is enabled).
-   */
   async ensureDetector() {
-    const cfg = this.getConfig?.();
-    const autoCheck = cfg?.bank?.autoCheck !== false;
+    const autoCheck = this.getConfig?.()?.bank?.autoCheck !== false;
     const { localDir, urls } = this.getBankSources();
     const sourceKey = this.getBankSourceKey();
 
@@ -784,13 +680,7 @@ export class LocalFingerprintDetector {
       if (!this.detector) {
         this.detector = await this.loadDetector({ source: localDir });
         this.lastBankSourceKey = sourceKey;
-        this.bankStatus = {
-          ...this.bankStatus,
-          ready: true,
-          builtAt: this.detector.builtAt || null,
-          source: localDir,
-          error: null,
-        };
+        this.bankStatus = { ...this.bankStatus, ready: true, builtAt: this.detector.builtAt || null, source: localDir, error: null };
       }
       return this.detector;
     }
@@ -805,12 +695,7 @@ export class LocalFingerprintDetector {
     const meta = await this.refreshLocalBankMeta();
     if (meta && fs.existsSync(this.cachePath)) {
       try {
-        // Huge TTL so lmfpd-sdk doesn't race with our atomic updater
-        this.detector = await this.loadDetector({
-          source: urls,
-          cache: this.cachePath,
-          ttl: 365 * 86400,
-        });
+        this.detector = await this.loadDetector({ source: urls, cache: this.cachePath, ttl: 365 * 86400 });
         this.lastBankSourceKey = sourceKey;
         this.bankStatus = {
           ...this.bankStatus,
@@ -825,30 +710,21 @@ export class LocalFingerprintDetector {
         }
         return this.detector;
       } catch {
-        // Cache corrupted -> re-download cleanly
+        // cache corrupted -> fall through to re-download
       }
     }
 
     await this.checkBankUpdate({ apply: true, forceDownload: true });
     this.lastBankSourceKey = sourceKey;
-    if (!this.detector) {
-      throw new Error("指纹参考库初始化失败，请检查网络连接后点击更新指纹库");
-    }
+    if (!this.detector) throw new Error("指纹参考库初始化失败，请检查网络连接后点击检查并更新");
     return this.detector;
   }
 
-  /**
-   * Non-blocking startup warm-up: inspects local cache metadata and triggers
-   * download/refresh in background if missing or older than 24h.
-   */
   ensureBankFreshInBackground() {
-    const cfg = this.getConfig?.();
-    const autoCheck = cfg?.bank?.autoCheck !== false;
+    const autoCheck = this.getConfig?.()?.bank?.autoCheck !== false;
     this.refreshLocalBankMeta()
       .then((meta) => {
-        if (!meta) {
-          return this.checkBankUpdate({ apply: true, forceDownload: true });
-        }
+        if (!meta) return this.checkBankUpdate({ apply: true, forceDownload: true });
         if (autoCheck && Date.now() - (meta.checkedAtMs || 0) >= BANK_CHECK_INTERVAL_MS) {
           return this.checkBankUpdate({ apply: true });
         }
@@ -874,13 +750,9 @@ export class LocalFingerprintDetector {
         signal: AbortSignal.timeout(4000),
         redirect: "error",
       });
-      if (res.ok) {
-        gatewayReachable = true;
-        await res.body?.cancel?.().catch(() => {});
-      } else {
-        gatewayError = `HTTP ${res.status}`;
-        await res.body?.cancel?.().catch(() => {});
-      }
+      gatewayReachable = res.ok;
+      if (!res.ok) gatewayError = `HTTP ${res.status}`;
+      await res.body?.cancel?.().catch(() => {});
     } catch (err) {
       gatewayError = err?.message || String(err);
     }
@@ -920,8 +792,7 @@ export class LocalFingerprintDetector {
       await res.body?.cancel?.().catch(() => {});
       throw new Error(`Magpie 网关模型目录返回 HTTP ${res.status}`);
     }
-    const data = await res.json();
-    const models = filterCatalogModels(data?.data);
+    const models = filterCatalogModels((await res.json())?.data);
 
     const accounts = [];
     try {
@@ -932,21 +803,15 @@ export class LocalFingerprintDetector {
         redirect: "error",
       });
       if (qRes.ok) {
-        const report = await qRes.json();
-        for (const item of report?.data || []) {
+        for (const item of (await qRes.json())?.data || []) {
           if (
             typeof item?.provider === "string" &&
             typeof item?.user === "string" &&
             item.user &&
-            (!item.kind || item.kind === "subscription")
+            (!item.kind || item.kind === "subscription") &&
+            !accounts.some((a) => a.provider === item.provider && a.id === item.user)
           ) {
-            if (!accounts.some((a) => a.provider === item.provider && a.id === item.user)) {
-              accounts.push({
-                id: item.user,
-                name: String(item.alias || item.user),
-                provider: item.provider,
-              });
-            }
+            accounts.push({ id: item.user, name: String(item.alias || item.user), provider: item.provider });
           }
         }
       } else {
@@ -963,15 +828,12 @@ export class LocalFingerprintDetector {
   async lookupRouteProvenance(provenance) {
     const { url } = this.getGatewayInfo();
     try {
-      const res = await this.fetch(
-        `${url}/v1/magpie/route?session=${encodeURIComponent(provenance.session)}`,
-        {
-          method: "GET",
-          headers: this.gatewayHeaders(),
-          signal: AbortSignal.timeout(2500),
-          redirect: "error",
-        },
-      );
+      const res = await this.fetch(`${url}/v1/magpie/route?session=${encodeURIComponent(provenance.session)}`, {
+        method: "GET",
+        headers: this.gatewayHeaders(),
+        signal: AbortSignal.timeout(2500),
+        redirect: "error",
+      });
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
         return;
@@ -979,34 +841,20 @@ export class LocalFingerprintDetector {
       const routeData = await res.json();
       provenance.route = routeData;
       const route = routeData?.route ?? routeData;
-      if (route?.model && typeof route.model === "string") {
+      if (typeof route?.model === "string" && route.model) {
         provenance.model ??= route.model;
-        if (route.model !== provenance.requestedModel) {
-          const reqBare = provenance.requestedModel.includes("/")
-            ? provenance.requestedModel.slice(provenance.requestedModel.indexOf("/") + 1)
-            : provenance.requestedModel;
-          if (route.model !== reqBare) {
-            provenance.mismatch = true;
-          }
+        const reqBare = provenance.requestedModel.includes("/")
+          ? provenance.requestedModel.slice(provenance.requestedModel.indexOf("/") + 1)
+          : provenance.requestedModel;
+        if (route.model !== provenance.requestedModel && route.model !== reqBare) {
+          provenance.mismatch = true;
         }
       }
     } catch {
-      // provenance route lookup is best-effort
+      // best-effort
     }
   }
 
-  /**
-   * Built-in no-op compatibility helper (standalone engine has no 200-job history cap).
-   */
-  async cleanupHistory() {
-    return { deleted: 0, total: 0 };
-  }
-
-  /**
-   * Run a complete 3-challenge fingerprint round directly against Magpie gateway using
-   * built-in lmfpd-sdk@0.4.0, with per-sample transient error retries so a single 502 EOF
-   * only re-samples that 1 challenge instead of wasting the whole round.
-   */
   async runSingleDetection(
     {
       model,
@@ -1027,10 +875,9 @@ export class LocalFingerprintDetector {
     let modelInfo = this.catalogCache.models.find((m) => m.id === model) || null;
     if (!modelInfo) {
       try {
-        const cat = await this.getModelsAndAccounts({ force: true });
-        modelInfo = cat.models.find((m) => m.id === model) || null;
+        modelInfo = (await this.getModelsAndAccounts({ force: true })).models.find((m) => m.id === model) || null;
       } catch {
-        // proceed with default API
+        // fallback to default protocol
       }
     }
 
@@ -1053,20 +900,13 @@ export class LocalFingerprintDetector {
       response_id: null,
       error: null,
     }));
-    const provenanceList = challenges.map(() => ({
-      session: "",
-      requestedModel: model,
-      mismatch: false,
-    }));
+    const provenanceList = challenges.map(() => ({ session: "", requestedModel: model, mismatch: false }));
 
     const deadlineController = new AbortController();
-    const remainingTotalMs = Math.max(1000, deadlineMs - Date.now());
-    const deadlineTimer = setTimeout(() => deadlineController.abort(new Error("检测超时")), remainingTotalMs);
+    const deadlineTimer = setTimeout(() => deadlineController.abort(new Error("检测超时")), Math.max(1000, deadlineMs - Date.now()));
     if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
 
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, deadlineController.signal])
-      : deadlineController.signal;
+    const combinedSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
 
     const runOneSample = async (idx) => {
       const ch = challenges[idx];
@@ -1074,11 +914,11 @@ export class LocalFingerprintDetector {
       let lastProv = provenanceList[idx];
 
       for (let attempt = 0; attempt <= perSampleMaxRetries; attempt++) {
-        if (combinedSignal.aborted) {
+        if (combinedSignal.aborted || Date.now() >= deadlineMs) {
           samples[idx] = {
             ...samples[idx],
             state: "cancelled",
-            error: deadlineController.signal.aborted ? "检测超过设定时限" : "已取消",
+            error: deadlineController.signal.aborted || Date.now() >= deadlineMs ? "检测超过设定时限" : "已取消",
           };
           return;
         }
@@ -1092,14 +932,7 @@ export class LocalFingerprintDetector {
         }
 
         const session = `fp-guard-${crypto.randomUUID()}`;
-        const routeEntry = this.proxy.registerRoute({
-          model,
-          account,
-          session,
-          api: resolvedApi,
-          signal: combinedSignal,
-        });
-
+        const routeEntry = this.proxy.registerRoute({ model, account, session, api: resolvedApi, signal: combinedSignal });
         const remainSec = Math.max(10, Math.min(180, Math.floor((deadlineMs - Date.now()) / 1000)));
         try {
           const sample = await this.requestSample(
@@ -1121,9 +954,7 @@ export class LocalFingerprintDetector {
           await this.lookupRouteProvenance(routeEntry.provenance);
           lastSample = sample;
           lastProv = { ...routeEntry.provenance };
-
-          const acceptable = sample.state === "complete" || (!strict && sample.state === "truncated");
-          if (acceptable) break;
+          if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
         } catch (err) {
           lastSample = {
             state: combinedSignal.aborted ? "cancelled" : "failed",
@@ -1173,20 +1004,14 @@ export class LocalFingerprintDetector {
         scoreable.map((s) => ({ text: s.text, expected_count: s.expected_count })),
         { strict: Boolean(strict) },
       );
-    } else if (cancelled) {
-      targetError = "检测已取消";
-    } else if (timedOut) {
-      targetError = "检测超过设定时限";
-    } else if (mismatch) {
-      targetError = "网关返回模型与请求目标不一致，未纳入评分";
-    } else if (strictInvalid) {
-      targetError = "严格模式要求 3 条样本全部完整无截断";
-    }
+    } else if (cancelled) targetError = "检测已取消";
+    else if (timedOut) targetError = "检测超过设定时限";
+    else if (mismatch) targetError = "网关返回模型与请求目标不一致，未纳入评分";
+    else if (strictInvalid) targetError = "严格模式要求 3 条样本全部完整无截断";
 
-    const hasFailed = samples.some((s) => s.state === "failed");
     const targetState = cancelled
       ? "cancelled"
-      : timedOut || mismatch || hasFailed || strictInvalid
+      : timedOut || mismatch || samples.some((s) => s.state === "failed") || strictInvalid
         ? "failed"
         : "completed";
 
@@ -1195,22 +1020,17 @@ export class LocalFingerprintDetector {
       createdAt,
       finishedAt: new Date().toISOString(),
       state: targetState,
-      bank: {
-        builtAt: this.bankStatus.builtAt || detector.builtAt || null,
-        sdk: SDK_VERSION,
-      },
-      results: [
-        {
-          id: `target-1-${jobId}`,
-          target: account ? { model, account } : { model },
-          api: resolvedApi,
-          state: targetState,
-          samples,
-          provenance: provenanceList,
-          analysis,
-          error: targetError,
-        },
-      ],
+      bank: { builtAt: this.bankStatus.builtAt || detector.builtAt || null, sdk: SDK_VERSION },
+      results: [{
+        id: `target-1-${jobId}`,
+        target: account ? { model, account } : { model },
+        api: resolvedApi,
+        state: targetState,
+        samples,
+        provenance: provenanceList,
+        analysis,
+        error: targetError,
+      }],
     };
   }
 

@@ -3,8 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 export function defaultUsageLogPath() {
-  if (process.env.MAGPIE_USAGE_LOG) return process.env.MAGPIE_USAGE_LOG;
-  return path.join(os.homedir(), ".config", "magpie", "usage.jsonl");
+  return process.env.MAGPIE_USAGE_LOG || path.join(os.homedir(), ".config", "magpie", "usage.jsonl");
 }
 
 export function median(values) {
@@ -14,9 +13,6 @@ export function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-/**
- * 仅读取 usage.jsonl 尾部最多 maxBytes 字节，毫秒级零压力。
- */
 export function readTailLines(filePath, maxBytes = 4 * 1024 * 1024) {
   try {
     if (!fs.existsSync(filePath)) return [];
@@ -31,9 +27,7 @@ export function readTailLines(filePath, maxBytes = 4 * 1024 * 1024) {
     } finally {
       fs.closeSync(fd);
     }
-    const text = buf.toString("utf8");
-    const lines = text.split("\n");
-    // 如果从文件中间截断读取，丢弃首行残缺 JSON
+    const lines = buf.toString("utf8").split("\n");
     if (start > 0 && lines.length > 0) lines.shift();
     return lines.filter((l) => l.trim().length > 0);
   } catch {
@@ -47,12 +41,6 @@ function stripModelPrefix(s) {
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
-/**
- * 零额度分析 Magpie 近期真实请求的吐字速度（tok/s）和后端模型漂移（served !== req）。
- * 返回：
- * - metrics: Map<`${provider}::${account}::${modelBase}`, MetricSummary>
- * - anomalies: 命中飙升或模型漂移的目标数组
- */
 export function analyzeUsageTail(
   lines,
   {
@@ -65,10 +53,7 @@ export function analyzeUsageTail(
 ) {
   const recentCutoff = nowMs - recentWindowMs;
   const baselineCutoff = nowMs - baselineWindowMs;
-
-  // key = `${provider}::${accountLower}::${modelBaseLower}`
   const buckets = new Map();
-  // peerPool = `${provider}::${modelBaseLower}` -> Map<accountLower, number[]>
   const peerRecent = new Map();
 
   for (const line of lines || []) {
@@ -112,7 +97,6 @@ export function analyzeUsageTail(
       b.movedTo = served;
     }
 
-    // 计算有效吐字速度（过滤极短回复，避免网络抖动误判）
     const outTokens = Number(rec.out || 0);
     const flowMs = Number(rec.flow_ms || 0) || Math.max(0, Number(rec.ms || 0) - Number(rec.ttft_ms || 0));
     if (outTokens >= 40 && flowMs >= 300) {
@@ -139,10 +123,8 @@ export function analyzeUsageTail(
     const recentMed = median(b.recentTps);
     const ownBaseMed = b.baselineTps.length >= minRecentSamples ? median(b.baselineTps) : null;
 
-    // 同步计算同供应商同模型其他账号的近期中位速度作为横向参考基线
-    const pk = `${b.provider}::${b.modelBase.toLowerCase()}`;
     const peerValues = [];
-    const accMap = peerRecent.get(pk);
+    const accMap = peerRecent.get(`${b.provider}::${b.modelBase.toLowerCase()}`);
     if (accMap) {
       for (const [otherAcc, arr] of accMap.entries()) {
         if (otherAcc !== b.account.toLowerCase()) peerValues.push(...arr);
@@ -151,22 +133,14 @@ export function analyzeUsageTail(
     const peerBaseMed = peerValues.length >= minRecentSamples ? median(peerValues) : null;
     const baselineMed = ownBaseMed ?? peerBaseMed;
     const baselineSource = ownBaseMed !== null ? "self_24h" : peerBaseMed !== null ? "peers" : null;
-
-    let spikePct = null;
-    if (recentMed !== null && baselineMed !== null && baselineMed > 0) {
-      spikePct = ((recentMed - baselineMed) / baselineMed) * 100;
-    }
+    const spikePct = recentMed !== null && baselineMed > 0 ? ((recentMed - baselineMed) / baselineMed) * 100 : null;
 
     let anomaly = null;
     let reason = "";
     if (b.recentMoved >= 2) {
       anomaly = "model_moved";
       reason = `近期 ${b.recentMoved} 次请求的后端实际模型漂移为 ${b.movedTo}`;
-    } else if (
-      b.recentTps.length >= minRecentSamples &&
-      spikePct !== null &&
-      spikePct >= spikePercent
-    ) {
+    } else if (b.recentTps.length >= minRecentSamples && spikePct !== null && spikePct >= spikePercent) {
       anomaly = "speed_spike";
       const srcLabel = baselineSource === "self_24h" ? "自身 24h 基线" : "同池账号基线";
       reason = `近期吐字速度 ${recentMed.toFixed(1)} tok/s（较${srcLabel} ${baselineMed.toFixed(1)} tok/s 飙升 +${spikePct.toFixed(1)}% >= ${spikePercent}%）`;
@@ -198,6 +172,5 @@ export function analyzeUsageTail(
 
 export function scanUsageSpeed(options = {}) {
   const filePath = options.usageLogPath || defaultUsageLogPath();
-  const lines = readTailLines(filePath, options.maxBytes);
-  return analyzeUsageTail(lines, options);
+  return analyzeUsageTail(readTailLines(filePath, options.maxBytes), options);
 }

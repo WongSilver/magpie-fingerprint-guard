@@ -99,7 +99,6 @@
       if (theme.lang) url.searchParams.set('lang', String(theme.lang));
     }
 
-    // 避免在沙箱页内 fetch（受 CSP 拦截会导致 7 秒空转等待），直接导航秒开服务页
     if (localFallback) {
       const showFallback = () => {
         status.textContent = text.fallback;
