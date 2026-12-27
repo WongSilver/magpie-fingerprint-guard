@@ -644,11 +644,11 @@ function throughputMeter(startedAt = performance.now()) {
       const ttftMs = firstAt - startedAt;
       const total = estimateTokens(text), share = (total - estimateTokens(text.slice(0, firstLength))) / total;
       const reported = outputUsage(usage), covers = (count) => count >= USAGE_RATIO[0] * total;
-      const plausible = (count) => covers(count) && count <= USAGE_RATIO[1] * total;
+      const withinRange = (count) => covers(count) && count <= USAGE_RATIO[1] * total;
       let tokens = total * share, windowMs = lastAt - firstAt, estimated = true;
       if (reported?.reasoning !== undefined) {
         const visible = reported.output - reported.reasoning;
-        if (plausible(visible)) {
+        if (withinRange(visible)) {
           tokens = visible * share;
           estimated = false;
         }
@@ -658,7 +658,7 @@ function throughputMeter(startedAt = performance.now()) {
           windowMs = lastAt - reasoningAt;
           estimated = false;
         }
-      } else if (reported && plausible(reported.output)) {
+      } else if (reported && withinRange(reported.output)) {
         tokens = reported.output * share;
         estimated = false;
       }

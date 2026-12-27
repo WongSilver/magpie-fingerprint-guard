@@ -20,13 +20,14 @@ jobs:
         id: check
         shell: bash
         run: |
-          CURRENT_SDK=$(node -p 'require("./vendor/lmfpd-sdk/package.json").version')
-          LATEST_SDK=$(curl -fsSL https://registry.npmjs.org/lmfpd-sdk/latest | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.version || "")')
+          CURRENT_SDK=$(jq -r '.version // ""' vendor/lmfpd-sdk/package.json)
+          SDK_META=$(curl -fsSL https://registry.npmjs.org/lmfpd-sdk/latest)
+          LATEST_SDK=$(jq -r '.version // ""' <<< "$SDK_META")
           BUNDLE=$(curl -fsSL https://lm.ikale.io/data/bundle.json)
-          DATA_SCHEMA=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.schema || "")')
-          DETECTOR_SCHEMA=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.detector_schema || "")')
-          BUILT_AT=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.built_at || "")')
-          MODEL_COUNT=$(echo "$BUNDLE" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.models || []).length)')
+          DATA_SCHEMA=$(jq -r '.schema // ""' <<< "$BUNDLE")
+          DETECTOR_SCHEMA=$(jq -r '.detector_schema // ""' <<< "$BUNDLE")
+          BUILT_AT=$(jq -r '.built_at // ""' <<< "$BUNDLE")
+          MODEL_COUNT=$(jq -r '(.models // []) | length' <<< "$BUNDLE")
 
           echo "current_sdk=$CURRENT_SDK" >> "$GITHUB_OUTPUT"
           echo "latest_sdk=$LATEST_SDK" >> "$GITHUB_OUTPUT"
