@@ -1619,9 +1619,56 @@ describe("Schedule window, HTTP server, and persistence", () => {
         expect(sent[0].poolSummary).toBe("剩 1 个可用");
 
         const rendered = buildNotificationContent(sent[0]);
-        expect(rendered.markdown).toContain("**1. bad1@example.com**");
-        expect(rendered.markdown).toContain("**2. bad2@example.com**");
-        expect(rendered.markdown).toContain("**池内**：剩 1 个可用");
+        expect(rendered.markdown).toContain("**模型**：gpt-6.3-astra → **gpt-5.6-luna**");
+        expect(rendered.markdown).toContain("**处置**：已停用（剩 1 个可用）");
+        expect(rendered.markdown).toContain("1. bad1@example.com · 99.9%");
+        expect(rendered.markdown).toContain("2. bad2@example.com · 99.9%");
+
+        // Large batch (>10 items) caps display at 10 + overflow hint, and channel senders enforce byte/char limits
+        const bigBatch = buildNotificationContent({
+          type: "confirmed_degraded",
+          level: "critical",
+          at: new Date().toISOString(),
+          title: "🚨 本轮 15 个账号降智已熔断",
+          poolSummary: "剩 1 个可用",
+          batchItems: Array.from({ length: 15 }, (_, i) => ({
+            account: `user${i + 1}@example.com`,
+            model: "codex/gpt-6.3-astra",
+            prediction: "gpt-5.6-luna",
+            probability: 0.999,
+            fuseAction: "fused",
+            shortAction: "已停用",
+          })),
+        });
+        expect(bigBatch.markdown).toContain("10. user10@example.com · 99.9%");
+        expect(bigBatch.markdown).not.toContain("11. user11@example.com");
+        expect(bigBatch.markdown).toContain("其余 5 个账号请查看面板");
+
+        // Oversized custom content is safely clipped under WeCom (4096 bytes) & Bark (APNs) limits
+        const payloads = [];
+        await dispatchNotifications(
+          {
+            wecom: { enabled: true, webhook: "https://wc.example/send" },
+            bark: { enabled: true, server: "https://bark.example", deviceKey: "k1" },
+          },
+          {
+            type: "daily_digest",
+            level: "info",
+            at: new Date().toISOString(),
+            title: "📊 超长简报测试",
+            customLines: Array.from({ length: 80 }, (_, i) => `**条目 ${i + 1}**：${"测试内容数据".repeat(12)}`),
+          },
+          async (url, init) => {
+            payloads.push({ url, body: JSON.parse(init.body) });
+            return new Response(JSON.stringify({ errcode: 0, code: 200 }), { status: 200 });
+          },
+        );
+        const wcText = payloads.find((p) => p.url.includes("wc.example"))?.body?.markdown?.content || "";
+        const bkText = payloads.find((p) => p.url.includes("bark.example"))?.body?.body || "";
+        expect(Buffer.byteLength(wcText, "utf8")).toBeLessThanOrEqual(3800);
+        expect(bkText.length).toBeLessThanOrEqual(1200);
+        expect(wcText).toContain("内容过长已省略");
+        expect(bkText).toContain("内容过长已省略");
       } finally {
         eng.stop();
       }

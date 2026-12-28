@@ -106,7 +106,41 @@ async function postJson(url, payload, { headers = {}, fetchImpl = globalThis.fet
 }
 
 function renderMarkdown(title, lines) {
-  return `#### ${title}\n\n${lines.join("  \n")}`;
+  const body = lines.map((l, i) => (l === "" ? "" : i < lines.length - 1 && lines[i + 1] !== "" ? `${l}  ` : l)).join("\n");
+  return `#### ${title}\n\n${body}`;
+}
+
+const MAX_BATCH_DISPLAY_ITEMS = 10;
+
+function clipText(str, maxChars, suffix = "…") {
+  const s = String(str ?? "").replace(/\s+/g, " ").trim();
+  if (s.length <= maxChars) return s;
+  return s.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd() + suffix;
+}
+
+function clipChannelText(str, { maxChars = Infinity, maxBytes = Infinity, suffix = "\n…（内容过长已省略，详见面板）" } = {}) {
+  let out = String(str ?? "");
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (out.length <= maxChars && Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+
+  if (Number.isFinite(maxChars) && out.length > maxChars - suffix.length) {
+    out = out.slice(0, Math.max(0, maxChars - suffix.length));
+  }
+  if (Number.isFinite(maxBytes)) {
+    const budget = Math.max(0, maxBytes - suffixBytes);
+    while (out.length > 0 && Buffer.byteLength(out, "utf8") > budget) {
+      const over = Buffer.byteLength(out, "utf8") - budget;
+      out = out.slice(0, Math.max(0, out.length - Math.max(1, Math.ceil(over / 3))));
+    }
+  }
+  const lastNl = out.lastIndexOf("\n");
+  if (lastNl > out.length * 0.5) out = out.slice(0, lastNl);
+  return out.trimEnd() + suffix;
+}
+
+function conciseActionLabel(it) {
+  if (it.fuseAction === "protected_last_account") return "保底未停";
+  return String(it.shortAction || "").replace(/\s*·\s*剩\s*\d+\s*个可用$/, "").trim();
 }
 
 export function buildNotificationContent(event) {
@@ -128,30 +162,70 @@ export function buildNotificationContent(event) {
   if (Array.isArray(event.batchItems) && event.batchItems.length > 0) {
     const icon = level === "critical" ? "🚨" : level === "warning" ? "⚠️" : level === "success" ? "✅" : "ℹ️";
     const title = event.title || `${icon} 本轮巡检告警汇总`;
+    const allItems = event.batchItems;
+    const shown = allItems.slice(0, MAX_BATCH_DISPLAY_ITEMS);
+    const hiddenCount = allItems.length - shown.length;
+
+    const expectedList = [...new Set(allItems.map((it) => stripProviderPrefix(it.model)).filter(Boolean))];
+    const predList = [...new Set(allItems.map((it) => String(it.prediction || "").trim()).filter(Boolean))];
+    const actionList = [...new Set(allItems.map(conciseActionLabel).filter(Boolean))];
+
+    const commonExpected = expectedList.length === 1 ? expectedList[0] : "";
+    const commonPred = predList.length === 1 && allItems.every((it) => Boolean(it.prediction)) ? predList[0] : "";
+    const commonAction = actionList.length === 1 && allItems.every((it) => Boolean(conciseActionLabel(it))) ? actionList[0] : "";
+    const isRecoveredBatch = allItems.every((it) => it.type === "recheck_recovered" || it.type === "cooldown_recovered");
+
     const lines = [];
-    event.batchItems.forEach((it, idx) => {
+    if (commonExpected && commonPred) {
+      lines.push(
+        isRecoveredBatch
+          ? `**模型**：${commonExpected}（已恢复真模型）`
+          : `**模型**：${commonExpected} → **${commonPred}**`,
+      );
+    } else if (commonExpected) {
+      lines.push(`**模型**：${commonExpected}`);
+    }
+
+    if (commonAction && event.type !== "check_error") {
+      lines.push(`**处置**：${commonAction}${event.poolSummary ? `（${event.poolSummary}）` : ""}`);
+    } else if (event.poolSummary) {
+      lines.push(`**池内**：${event.poolSummary}`);
+    }
+
+    if (lines.length > 0) lines.push("");
+
+    shown.forEach((it, idx) => {
       const who = it.account || it.providerName || it.provider || "-";
       const expected = stripProviderPrefix(it.model);
-      lines.push(`**${idx + 1}. ${who}**`);
-      if (it.prediction) {
+      const act = conciseActionLabel(it);
+      const pct = fmtPct(it.probability);
+
+      if (commonExpected && commonPred) {
+        const tail = commonAction ? pct : act ? `${pct} · ${act}` : pct;
+        lines.push(`${idx + 1}. ${who} · ${tail}`);
+      } else if (it.prediction) {
+        lines.push(`${idx + 1}. **${who}**`);
         if (it.type === "recheck_recovered" || it.type === "cooldown_recovered") {
-          lines.push(`${expected}（一致 ${fmtPct(it.probability)}）`);
+          lines.push(`恢复 ${expected} (${pct})`);
         } else {
-          const conf =
-            it.firstCheck && it.secondCheck
-              ? `${fmtPct(it.firstCheck.probability)}/${fmtPct(it.secondCheck.probability)}`
-              : fmtPct(it.probability);
-          const act = it.shortAction ? ` · ${it.shortAction}` : "";
-          lines.push(`${expected} → **${it.prediction}** (${conf})${act}`);
+          const modelPart = commonExpected ? `→ **${it.prediction}**` : `${expected} → **${it.prediction}**`;
+          lines.push(`${modelPart} (${pct})${!commonAction && act ? ` · ${act}` : ""}`);
         }
       } else {
-        const reason = it.shortAction || it.detail || "";
-        lines.push(`${expected}${reason ? ` · ${reason}` : ""}`);
+        const reason = clipText(it.shortAction || it.detail || "采样失败", 42);
+        lines.push(`${idx + 1}. **${who}**`);
+        lines.push(reason);
       }
     });
-    if (event.poolSummary) lines.push(`**池内**：${event.poolSummary}`);
+
+    if (hiddenCount > 0) {
+      lines.push(`… 其余 ${hiddenCount} 个账号请查看面板`);
+    }
+
+    lines.push("");
     if (event.proxyRiskHint) lines.push(`**风控**：${event.proxyRiskHint}`);
     lines.push(`**时间**：${timeStr}`);
+
     return {
       title,
       level,
@@ -184,9 +258,9 @@ export function buildNotificationContent(event) {
     lines.push(`**模型**：${expected}`);
   }
 
-  if (event.shortAction) lines.push(`**处置**：${event.shortAction}`);
-  else if (event.fuseSummary) lines.push(`**处置**：${event.fuseSummary}`);
-  else if (event.detail) lines.push(`**说明**：${event.detail}`);
+  if (event.shortAction) lines.push(`**处置**：${clipText(event.shortAction, 90)}`);
+  else if (event.fuseSummary) lines.push(`**处置**：${clipText(event.fuseSummary, 90)}`);
+  else if (event.detail) lines.push(`**说明**：${clipText(event.detail, 90)}`);
 
   if (event.proxyRiskHint) lines.push(`**风控**：${event.proxyRiskHint}`);
   lines.push(`**时间**：${timeStr}`);
@@ -210,12 +284,13 @@ export async function sendDingTalk(cfg, event, fetchImpl = globalThis.fetch) {
   const content = buildNotificationContent(event);
   const mobiles = String(cfg.atMobiles || "").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
   const atText = mobiles.length ? `\n\n${mobiles.map((m) => `@${m}`).join(" ")}` : "";
+  const bodyText = clipChannelText(content.markdown, { maxBytes: 12000 - Buffer.byteLength(atText, "utf8") }) + atText;
 
   const { res, data } = await postJson(
     url,
     {
       msgtype: "markdown",
-      markdown: { title: content.title, text: `${content.markdown}${atText}` },
+      markdown: { title: clipText(content.title, 80), text: bodyText },
       at: { isAtAll: Boolean(cfg.atAll), atMobiles: mobiles },
     },
     { fetchImpl },
@@ -230,7 +305,8 @@ export async function sendWeCom(cfg, event, fetchImpl = globalThis.fetch) {
   const url = assertHttpUrl(cfg?.webhook, "企业微信 Webhook URL");
   const content = buildNotificationContent(event);
   const colorTag = content.level === "critical" ? "warning" : content.level === "success" ? "info" : "comment";
-  const text = `<font color="${colorTag}">**${content.title}**</font>\n${content.lines.map((l) => `> ${l}`).join("\n")}`;
+  const rawText = `<font color="${colorTag}">**${content.title}**</font>\n${content.lines.map((l) => (l ? `> ${l}` : "")).join("\n")}`;
+  const text = clipChannelText(rawText, { maxBytes: 3800 });
 
   const { res, data } = await postJson(url, { msgtype: "markdown", markdown: { content: text } }, { fetchImpl });
   if (!res.ok || (data.errcode !== undefined && data.errcode !== 0)) {
@@ -248,8 +324,8 @@ export async function sendFeishu(cfg, event, fetchImpl = globalThis.fetch) {
   const payload = {
     msg_type: "interactive",
     card: {
-      header: { template, title: { tag: "plain_text", content: content.title } },
-      elements: [{ tag: "markdown", content: content.lines.join("\n") }],
+      header: { template, title: { tag: "plain_text", content: clipText(content.title, 80) } },
+      elements: [{ tag: "markdown", content: clipChannelText(content.lines.join("\n"), { maxBytes: 12000 }) }],
     },
   };
   if (cfg.secret) {
@@ -269,13 +345,18 @@ export async function sendTelegram(cfg, event, fetchImpl = globalThis.fetch) {
   const apiBase = assertHttpUrl(cfg.apiBase || "https://api.telegram.org", "Telegram API 地址").replace(/\/+$/, "");
   const url = `${apiBase}/bot${encodeURIComponent(cfg.botToken.trim())}/sendMessage`;
   const content = buildNotificationContent(event);
-  const htmlLines = content.lines.map((l) => "• " + escapeHtml(l).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"));
+  const htmlLines = content.lines.map((l) => {
+    if (!l) return "";
+    const prefix = /^\d+\.\s|^…/.test(l) ? "" : "• ";
+    return prefix + escapeHtml(l).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  });
+  const text = clipChannelText(`<b>${escapeHtml(content.title)}</b>\n\n${htmlLines.join("\n")}`, { maxChars: 3800 });
 
   const { res, data } = await postJson(
     url,
     {
       chat_id: cfg.chatId.trim(),
-      text: `<b>${escapeHtml(content.title)}</b>\n\n${htmlLines.join("\n")}`,
+      text,
       parse_mode: "HTML",
       disable_web_page_preview: true,
     },
@@ -297,8 +378,8 @@ export async function sendDiscord(cfg, event, fetchImpl = globalThis.fetch) {
     {
       username: "Fingerprint Guard",
       embeds: [{
-        title: content.title,
-        description: content.lines.join("\n"),
+        title: clipText(content.title, 200),
+        description: clipChannelText(content.lines.join("\n"), { maxChars: 3800 }),
         color: colorMap[content.level] ?? 0x16877d,
         timestamp: new Date(event.at || Date.now()).toISOString(),
       }],
@@ -320,8 +401,8 @@ export async function sendBark(cfg, event, fetchImpl = globalThis.fetch) {
     `${server}/push`,
     {
       device_key: cfg.deviceKey.trim(),
-      title: content.title,
-      body: content.plainLines.join("\n"),
+      title: clipText(content.title, 80),
+      body: clipChannelText(content.plainLines.join("\n"), { maxChars: 1200 }),
       group: cfg.group || "FingerprintGuard",
       level: content.level === "critical" ? "timeSensitive" : "active",
     },
