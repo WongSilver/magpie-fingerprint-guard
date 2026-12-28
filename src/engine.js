@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { stripProviderPrefix } from "./config.js";
 import { sleepAbortable } from "./local-detector.js";
+import { isQuotaExhausted } from "./magpie-client.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { scanUsageSpeed } from "./speed-watch.js";
 
@@ -439,7 +440,7 @@ export class GuardEngine extends EventEmitter {
     const enabledAccountSet = new Set();
     for (const p of subProviders) {
       for (const a of p.accounts || []) {
-        if (a.enabled) enabledAccountSet.add(`${p.id}::${norm(a.user)}`);
+        if (a.enabled && !isQuotaExhausted(a)) enabledAccountSet.add(`${p.id}::${norm(a.user)}`);
       }
     }
 
@@ -457,7 +458,7 @@ export class GuardEngine extends EventEmitter {
       }
 
       const key = stateKey(anom.provider, anom.account, rule.model);
-      if (this.pendingRechecks.has(key)) continue;
+      if (this.pendingRechecks.has(key) || this.stateStore.state.accountStates[key]?.status === "degraded") continue;
 
       const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
       if (Date.now() - lastTrig < cooldownMs) continue;
@@ -513,6 +514,7 @@ export class GuardEngine extends EventEmitter {
           this.stateStore.save();
           continue;
         }
+        if (isQuotaExhausted(accInfo)) continue;
 
         const lastTs = Date.parse(rec.lastCooldownCheckAt || rec.fusedAt || "");
         if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
@@ -867,7 +869,7 @@ export class GuardEngine extends EventEmitter {
           const wanted = new Set(rule.accounts.map(norm));
           candidates = candidates.filter((a) => wanted.has(norm(a.user)));
         }
-        candidates = candidates.filter((a) => a.enabled);
+        candidates = candidates.filter((a) => a.enabled && !isQuotaExhausted(a));
         for (const acc of candidates) {
           items.push({
             rule,
@@ -1250,9 +1252,12 @@ export class GuardEngine extends EventEmitter {
           let accountEnabled = true;
           if (entry.account && typeof this.magpieClient?.getSubscriptionProviders === "function") {
             const subs = await this.magpieClient.getSubscriptionProviders().catch(() => []);
-            const pInfo = subs.find((p) => p.id === entry.provider);
-            const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(entry.account));
-            if (accInfo) accountEnabled = Boolean(accInfo.enabled);
+            if (subs.length > 0) {
+              const pInfo = subs.find((p) => p.id === entry.provider);
+              const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(entry.account));
+              if (!accInfo || !accInfo.enabled || isQuotaExhausted(accInfo)) return;
+              accountEnabled = true;
+            }
           }
           outcome = await this.executeCheck(
             {
@@ -1624,7 +1629,9 @@ export class GuardEngine extends EventEmitter {
         return { action: "already_disabled", shortSummary: "账号已处于停用状态", summary: "该账号已处于停用/暂停状态，无需重复熔断" };
       }
 
-      const enabledOthers = pInfo.accounts.filter((a) => a.enabled && norm(a.user) !== norm(item.account));
+      const enabledOthers = pInfo.accounts.filter(
+        (a) => a.enabled && !isQuotaExhausted(a) && norm(a.user) !== norm(item.account),
+      );
       const minKeep = cfg.fuse.minActiveAccounts;
       if (enabledOthers.length < minKeep) {
         return {

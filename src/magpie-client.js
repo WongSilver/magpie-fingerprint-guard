@@ -46,6 +46,16 @@ export function isLoginEnabled(login, offPickSet = new Set()) {
   return !offPickSet.has(String(login.user || "").toLowerCase());
 }
 
+export function isQuotaExhausted(account, nowMs = Date.now()) {
+  for (const w of account?.quotas || []) {
+    if (w?.remaining === null || w?.remaining === undefined || !Number.isFinite(Number(w.remaining))) continue;
+    if (Number(w.remaining) > 0) continue;
+    const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    if (!Number.isFinite(resetMs) || resetMs > nowMs) return true;
+  }
+  return false;
+}
+
 export class MagpieClient {
   constructor({ getConfig, fetchImpl = globalThis.fetch, quotaCacheTtlMs = 15000 } = {}) {
     this.getConfig = getConfig;

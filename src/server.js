@@ -427,7 +427,7 @@ export async function startGuardServer({
           if (typeof engine.resolvePatrolItems === "function") {
             const items = await engine.resolvePatrolItems(cfg);
             if (items.length === 0) {
-              sendJson(res, 400, { error: "当前监控规则下暂无「启用中」的在线账号可巡检（已熔断账号由冷却复测跟踪）" }, corsHeaders);
+              sendJson(res, 400, { error: "当前监控规则下暂无可用在线账号（已熔断或额度耗尽账号会自动跳过）" }, corsHeaders);
               return;
             }
           }

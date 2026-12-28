@@ -18,6 +18,12 @@ const MANIFEST_LIMIT = 1024 * 1024;
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const VALID_APIS = ["responses", "chat_completions", "messages"];
 
+export function isNonRetryableSampleError(error) {
+  return /\b(401|403|404|429)\b|usage_limit|insufficient_quota|quota.*exceeded|rate.?limit|invalid_api_key|token.*expired|model_not_found|unknown model/i.test(
+    String(error || ""),
+  );
+}
+
 export function sleepAbortable(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("Aborted"));
@@ -997,6 +1003,7 @@ export class LocalFingerprintDetector {
 
     const combinedSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
     let completedSamples = 0;
+    let fatalError = null;
 
     const emitProgress = (sampleIndex, attempt, state) => {
       onProgress?.({
@@ -1015,6 +1022,10 @@ export class LocalFingerprintDetector {
       let lastProv = provenanceList[idx];
 
       for (let attempt = 0; attempt <= perSampleMaxRetries; attempt++) {
+        if (fatalError) {
+          samples[idx] = { ...samples[idx], state: "failed", error: fatalError };
+          return;
+        }
         if (combinedSignal.aborted || Date.now() >= deadlineMs) {
           const isUserCancel = Boolean(signal?.aborted);
           samples[idx] = {
@@ -1035,6 +1046,10 @@ export class LocalFingerprintDetector {
               state: isUserCancel ? "cancelled" : "failed",
               error: isUserCancel ? "已取消" : "检测超过设定时限",
             };
+            return;
+          }
+          if (fatalError) {
+            samples[idx] = { ...samples[idx], state: "failed", error: fatalError };
             return;
           }
         }
@@ -1064,9 +1079,14 @@ export class LocalFingerprintDetector {
           lastSample = sample;
           lastProv = { ...routeEntry.provenance };
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
+          if (sample.error && isNonRetryableSampleError(sample.error)) {
+            fatalError = sample.error;
+            break;
+          }
         } catch (err) {
           const isUserCancel = Boolean(signal?.aborted);
           const isTimeout = !isUserCancel && (deadlineController.signal.aborted || Date.now() >= deadlineMs);
+          const errMsg = isUserCancel ? "已取消" : isTimeout ? "检测超过设定时限" : err?.message || String(err);
           lastSample = {
             state: isUserCancel ? "cancelled" : "failed",
             text: "",
@@ -1076,9 +1096,13 @@ export class LocalFingerprintDetector {
             first_byte_ms: null,
             response_model: null,
             response_id: null,
-            error: isUserCancel ? "已取消" : isTimeout ? "检测超过设定时限" : err?.message || String(err),
+            error: errMsg,
           };
           lastProv = { ...routeEntry.provenance };
+          if (!isUserCancel && !isTimeout && isNonRetryableSampleError(errMsg)) {
+            fatalError = errMsg;
+            break;
+          }
         } finally {
           this.proxy.unregisterRoute(routeEntry.token);
         }

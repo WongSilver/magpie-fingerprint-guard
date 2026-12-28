@@ -633,6 +633,17 @@
     });
   }
 
+  function isAccountQuotaExhausted(acc) {
+    const nowMs = Date.now();
+    for (const w of acc?.quotas || []) {
+      if (w?.remaining === null || w?.remaining === undefined || !Number.isFinite(Number(w.remaining))) continue;
+      if (Number(w.remaining) > 0) continue;
+      const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+      if (!Number.isFinite(resetMs) || resetMs > nowMs) return true;
+    }
+    return false;
+  }
+
   function renderAccounts() {
     if (isDraggingAccounts) {
       pendingAccountsRender = true;
@@ -661,6 +672,7 @@
         const fuseInfo = fusedMap[`${p.id}::${acc.user}`];
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
         const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
+        const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
 
         let primaryBadge = "";
         if (isRecoveredReady) {
@@ -676,6 +688,8 @@
         } else if (!acc.enabled) {
           const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
           primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
+        } else if (isQuotaZero) {
+          primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
         } else if (!latest) {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
         } else if (latest.status === "healthy" || latest.status === "recovered_ready") {

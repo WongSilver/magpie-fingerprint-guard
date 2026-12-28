@@ -13,10 +13,11 @@ import {
   discoverGatewayUrl,
   encodeAccountHeader,
   filterCatalogModels,
+  isNonRetryableSampleError,
   readBankManifest,
   verifyBankFileChecksum,
 } from "../src/local-detector.js";
-import { MagpieClient } from "../src/magpie-client.js";
+import { MagpieClient, isQuotaExhausted } from "../src/magpie-client.js";
 import { buildNotificationContent, dispatchNotifications, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
 import { analyzeUsageTail } from "../src/speed-watch.js";
@@ -1156,6 +1157,87 @@ describe("Schedule window, HTTP server, and persistence", () => {
         cEng.stop();
       } finally {
         fs.rmSync(cancelDir, { recursive: true, force: true });
+      }
+
+      // 9. Quota-exhausted accounts are skipped by patrol & cooldown, and never count as healthy backups for safety floor
+      const futureIso = new Date(Date.now() + 3600 * 1000).toISOString();
+      const pastIso = new Date(Date.now() - 3600 * 1000).toISOString();
+      expect(isQuotaExhausted({ quotas: [{ name: "5 hours", remaining: 0, resetsAt: futureIso }] })).toBe(true);
+      expect(isQuotaExhausted({ quotas: [{ name: "5 hours", remaining: 0, resetsAt: pastIso }] })).toBe(false);
+      expect(isQuotaExhausted({ quotas: [{ name: "5 hours", remaining: 12, resetsAt: futureIso }] })).toBe(false);
+
+      const qDir = makeTmpDir();
+      try {
+        const qcs = new ConfigStore(qDir);
+        qcs.save({
+          schedule: { enabled: false },
+          recheck: { enabled: false },
+          fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0 },
+          targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+        });
+        const qss = new StateStore(qDir);
+        let qDisabled = 0;
+        const qEng = new GuardEngine({
+          configStore: qcs,
+          stateStore: qss,
+          fpClient: {
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async () => makeJob({ id: "j-q", prediction: "gpt-5.6-luna", probability: 0.99 }),
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{
+              id: "codex",
+              name: "ChatGPT",
+              agent: "codex",
+              accounts: [
+                { user: "active@example.com", enabled: true, quotas: [{ name: "5 hours", remaining: 50, resetsAt: futureIso }] },
+                { user: "zero@example.com", enabled: true, quotas: [{ name: "5 hours", remaining: 0, resetsAt: futureIso }] },
+              ],
+            }],
+            disableAccount: async () => { qDisabled++; },
+          },
+          notifyFn: async () => [],
+        });
+        const items = await qEng.resolvePatrolItems(qcs.get());
+        expect(items.map((i) => i.account)).toEqual(["active@example.com"]);
+        const fuseCheck = await qEng.executeCheck(items[0], { phase: "primary", trigger: "manual" });
+        expect(fuseCheck.fuseResult.action).toBe("protected_last_account");
+        expect(qDisabled).toBe(0);
+        qEng.stop();
+      } finally {
+        fs.rmSync(qDir, { recursive: true, force: true });
+      }
+
+      // 10. Non-retryable 429/401 errors short-circuit immediately without wasting retries or extra samples
+      expect(isNonRetryableSampleError("HTTP 429: usage_limit_reached")).toBe(true);
+      expect(isNonRetryableSampleError("HTTP 401 Unauthorized")).toBe(true);
+      expect(isNonRetryableSampleError("Post .../responses: EOF (502)")).toBe(false);
+      let fatalCalls = 0;
+      const fatalDet = new LocalFingerprintDetector({
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        dataDir: dir,
+        generateChallengesImpl: () => [
+          { id: "c1", expected_count: 300, prompt: "p1" },
+          { id: "c2", expected_count: 300, prompt: "p2" },
+          { id: "c3", expected_count: 300, prompt: "p3" },
+        ],
+        requestSampleImpl: async () => {
+          fatalCalls++;
+          return { state: "failed", text: "", raw_text: "", count: 0, expected_count: 300, error: "HTTP 429 usage_limit_reached" };
+        },
+      });
+      fatalDet.detector = { builtAt: "2026-12-22T00:00:00Z", analyze: () => ({ decision: "scored", results: [] }) };
+      fatalDet.bankMeta = { builtAt: "2026-12-22T00:00:00Z", checkedAtMs: Date.now(), modelCount: 89, version: "a".repeat(64) };
+      fatalDet.catalogCache = { at: Date.now(), url: "http://127.0.0.1:20801", apiKey: "", models: [{ id: "codex/gpt-6.3-astra", nativeEndpoints: ["/v1/responses"] }], accounts: [] };
+      try {
+        const fJob = await fatalDet.runSingleDetection(
+          { model: "codex/gpt-6.3-astra", sampleParallel: 1, retryOnError: 2 },
+          { sampleRetryDelayMs: 5 },
+        );
+        expect(fJob.state).toBe("failed");
+        expect(fatalCalls).toBe(1);
+      } finally {
+        await fatalDet.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
