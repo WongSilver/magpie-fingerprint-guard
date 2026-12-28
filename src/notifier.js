@@ -125,6 +125,42 @@ export function buildNotificationContent(event) {
     return { title, level: event.level || "info", lines, plainLines: lines.map(stripMdBold), markdown: renderMarkdown(title, lines) };
   }
 
+  if (Array.isArray(event.batchItems) && event.batchItems.length > 0) {
+    const icon = level === "critical" ? "🚨" : level === "warning" ? "⚠️" : level === "success" ? "✅" : "ℹ️";
+    const title = event.title || `${icon} 本轮巡检告警汇总`;
+    const lines = [];
+    event.batchItems.forEach((it, idx) => {
+      const who = it.account || it.providerName || it.provider || "-";
+      const expected = stripProviderPrefix(it.model);
+      lines.push(`**${idx + 1}. ${who}**`);
+      if (it.prediction) {
+        if (it.type === "recheck_recovered" || it.type === "cooldown_recovered") {
+          lines.push(`${expected}（一致 ${fmtPct(it.probability)}）`);
+        } else {
+          const conf =
+            it.firstCheck && it.secondCheck
+              ? `${fmtPct(it.firstCheck.probability)}/${fmtPct(it.secondCheck.probability)}`
+              : fmtPct(it.probability);
+          const act = it.shortAction ? ` · ${it.shortAction}` : "";
+          lines.push(`${expected} → **${it.prediction}** (${conf})${act}`);
+        }
+      } else {
+        const reason = it.shortAction || it.detail || "";
+        lines.push(`${expected}${reason ? ` · ${reason}` : ""}`);
+      }
+    });
+    if (event.poolSummary) lines.push(`**池内**：${event.poolSummary}`);
+    if (event.proxyRiskHint) lines.push(`**风控**：${event.proxyRiskHint}`);
+    lines.push(`**时间**：${timeStr}`);
+    return {
+      title,
+      level,
+      lines,
+      plainLines: lines.map(stripMdBold),
+      markdown: renderMarkdown(title, lines),
+    };
+  }
+
   const icon = level === "critical" ? "🚨" : level === "warning" ? "⚠️" : level === "success" ? "✅" : "ℹ️";
   const title = event.title || `${icon} 模型指纹异常`;
   const lines = [];

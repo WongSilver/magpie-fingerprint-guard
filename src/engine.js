@@ -135,6 +135,56 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
   };
 }
 
+function buildJobDetailRecord(job, evaluation, meta = {}) {
+  const id = String(meta.id || evaluation?.jobId || job?.id || "").trim();
+  if (!id) return null;
+  const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
+  const challenges = Array.isArray(targetRes?.challenges) ? targetRes.challenges : [];
+  const rawSamples = Array.isArray(targetRes?.samples) ? targetRes.samples : [];
+  const samples = rawSamples.map((s, idx) => ({
+    index: idx + 1,
+    state: s?.state || "unknown",
+    prompt: typeof s?.prompt === "string" && s.prompt ? s.prompt : String(challenges[idx]?.prompt || ""),
+    rawText: typeof s?.raw_text === "string" ? s.raw_text : typeof s?.rawText === "string" ? s.rawText : "",
+    text: typeof s?.text === "string" ? s.text : "",
+    count: Number.isFinite(Number(s?.count)) ? Number(s.count) : 0,
+    expected: Number.isFinite(Number(s?.expected_count ?? s?.expected)) ? Number(s.expected_count ?? s.expected) : 0,
+    firstByteMs: s?.first_byte_ms ?? s?.firstByteMs ?? null,
+    responseModel: s?.response_model || s?.responseModel || null,
+    responseId: s?.response_id || s?.responseId || null,
+    error: s?.error || null,
+  }));
+
+  const createdMs = Date.parse(job?.createdAt || "");
+  const finishedMs = Date.parse(job?.finishedAt || "");
+  const durationMs = Number.isFinite(meta.durationMs)
+    ? meta.durationMs
+    : Number.isFinite(createdMs) && Number.isFinite(finishedMs) && finishedMs >= createdMs
+      ? finishedMs - createdMs
+      : null;
+
+  return {
+    id,
+    at: meta.at || job?.finishedAt || new Date().toISOString(),
+    startedAt: job?.createdAt || null,
+    durationMs,
+    kind: meta.kind || "check",
+    provider: meta.provider || "",
+    account: meta.account || "",
+    model: meta.model || evaluation?.expectedModel || "",
+    api: targetRes?.api || meta.api || "auto",
+    bankBuiltAt: job?.bank?.builtAt || null,
+    sdkVersion: job?.bank?.sdk || null,
+    verdict: meta.verdict || evaluation?.verdict || "error",
+    prediction: evaluation?.prediction || null,
+    predictionName: evaluation?.predictionName || null,
+    probability: evaluation?.probability ?? null,
+    reason: meta.reason || evaluation?.reason || "",
+    topCandidates: Array.isArray(evaluation?.topCandidates) ? evaluation.topCandidates : [],
+    samples,
+  };
+}
+
 function getZonedDayAndHour(now = new Date()) {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
@@ -244,6 +294,7 @@ export class GuardEngine extends EventEmitter {
     this.lastCompletion = null;
     this.cooldownScanInFlight = false;
     this.pendingRechecks = new Map();
+    this.notificationBatches = new Map();
     this.runningTask = null;
     this.pendingTaskCount = 0;
     this.queue = Promise.resolve();
@@ -394,8 +445,11 @@ export class GuardEngine extends EventEmitter {
     }
     this.clearAuxTimers();
     this.nextPatrolAt = null;
-    for (const item of this.pendingRechecks.values()) clearTimeout(item.timer);
+    for (const item of this.pendingRechecks.values()) {
+      if (item.timer) clearTimeout(item.timer);
+    }
     this.pendingRechecks.clear();
+    this.notificationBatches.clear();
     this.runningTask?.abortController?.abort();
   }
 
@@ -644,11 +698,13 @@ export class GuardEngine extends EventEmitter {
     }
   }
 
-  async detectAndEvaluateWithRetry(item, { signal, retryDelayMs = 8000 } = {}) {
+  async detectAndEvaluateWithRetry(item, { signal, retryDelayMs = 8000, kind = "patrol" } = {}) {
     const cfg = this.configStore.get();
     const configuredRetries = Math.max(0, Math.min(3, Number(cfg.detection?.retryOnError ?? 1)));
     const outerRetries = this.fpClient?.handlesSampleRetries ? 0 : configuredRetries;
     let lastEval = null;
+    let lastJob = null;
+    let lastDurationMs = null;
 
     const onProgress = (progress) => {
       if (this.runningTask) {
@@ -657,10 +713,24 @@ export class GuardEngine extends EventEmitter {
       }
     };
 
+    const persistLastJob = () => {
+      if (!lastJob || !lastEval?.jobId || typeof this.stateStore?.saveJobDetail !== "function") return;
+      const detail = buildJobDetailRecord(lastJob, lastEval, {
+        kind,
+        provider: item.provider || "",
+        account: item.account || "",
+        model: item.model,
+        api: cfg.detection.api || "auto",
+        durationMs: lastDurationMs,
+      });
+      if (detail) this.stateStore.saveJobDetail(detail);
+    };
+
     for (let attempt = 0; attempt <= outerRetries; attempt++) {
       if (signal?.aborted) throw new Error("Aborted");
       if (attempt > 0 && retryDelayMs > 0) await sleepAbortable(retryDelayMs, signal);
 
+      const attemptStartedAt = Date.now();
       try {
         const job = await this.fpClient.runSingleDetection(
           {
@@ -681,13 +751,21 @@ export class GuardEngine extends EventEmitter {
           allowedPredictions: item.rule?.allowedPredictions || [],
         });
         lastEval = evaluation;
-        if (evaluation.verdict !== "error") return evaluation;
+        lastJob = job;
+        lastDurationMs = Date.now() - attemptStartedAt;
+        if (evaluation.verdict !== "error") {
+          persistLastJob();
+          return evaluation;
+        }
       } catch (err) {
         if (signal?.aborted) throw err;
         lastEval = makeErrorEvaluation(item.model, err?.message || String(err));
+        lastJob = null;
+        lastDurationMs = Date.now() - attemptStartedAt;
       }
     }
 
+    persistLastJob();
     return lastEval;
   }
 
@@ -698,7 +776,7 @@ export class GuardEngine extends EventEmitter {
 
     let evaluation;
     try {
-      evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
+      evaluation = await this.detectAndEvaluateWithRetry(item, { signal, kind: "cooldown" });
     } catch (err) {
       if (signal?.aborted) return { status: "cancelled" };
       rec.lastCooldownCheckAt = new Date().toISOString();
@@ -1055,6 +1133,8 @@ export class GuardEngine extends EventEmitter {
         return summary;
       }
 
+      const batchId = `patrol-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const primaryBatchKey = `primary:${batchId}`;
       const abortController = new AbortController();
       this.runningTask = {
         type: trigger === "schedule" ? "scheduled_patrol" : "manual_patrol",
@@ -1082,7 +1162,13 @@ export class GuardEngine extends EventEmitter {
           this.runningTask.sampleProgress = null;
           this.emitUpdate("patrol_progress");
 
-          const outcome = await this.executeCheck(item, { phase: "primary", trigger, signal: abortController.signal });
+          const outcome = await this.executeCheck(item, {
+            phase: "primary",
+            trigger,
+            batchId,
+            notifyBatchKey: primaryBatchKey,
+            signal: abortController.signal,
+          });
           if (outcome.status === "cancelled" || abortController.signal.aborted) break;
           if (outcome.status in summary) summary[outcome.status]++;
           else summary.error++;
@@ -1096,6 +1182,7 @@ export class GuardEngine extends EventEmitter {
           }
         }
       } finally {
+        await this.flushNotificationBatch(primaryBatchKey);
         const wasCancelled = abortController.signal.aborted;
         const completedCount = summary.ok + summary.suspect + summary.degraded + summary.uncertain + summary.error;
         this.runningTask = null;
@@ -1270,6 +1357,21 @@ export class GuardEngine extends EventEmitter {
             error: s.error || null,
           })),
         };
+        if (!wasCancelled && typeof this.stateStore?.saveJobDetail === "function") {
+          const detail = buildJobDetailRecord(job, evaluation, {
+            id: probe.id,
+            at: probe.at,
+            durationMs: probe.durationMs,
+            kind: "probe",
+            provider,
+            account: account || "",
+            model,
+            api: probe.api,
+            verdict: probe.verdict,
+            reason: probe.reason,
+          });
+          if (detail) this.stateStore.saveJobDetail(detail);
+        }
         this.saveProbeResult(probe);
         finalProbe = probe;
         return probe;
@@ -1338,20 +1440,135 @@ export class GuardEngine extends EventEmitter {
     return true;
   }
 
+  hasPendingRechecksForBatch(batchId) {
+    if (!batchId) return false;
+    for (const item of this.pendingRechecks.values()) {
+      if (item.batchId === batchId) return true;
+    }
+    return false;
+  }
+
+  async sendOrBufferNotification(cfg, alertEvent, notifyBatchKey = null) {
+    if (!notifyBatchKey) {
+      return this.notifyFn(cfg.notifications, alertEvent).catch((e) => [
+        { channel: "dispatch", ok: false, error: e?.message || String(e) },
+      ]);
+    }
+    const list = this.notificationBatches.get(notifyBatchKey) || [];
+    list.push(alertEvent);
+    this.notificationBatches.set(notifyBatchKey, list);
+    return [];
+  }
+
+  async flushNotificationBatch(notifyBatchKey) {
+    if (!notifyBatchKey) return [];
+    const items = this.notificationBatches.get(notifyBatchKey);
+    this.notificationBatches.delete(notifyBatchKey);
+    if (!items || items.length === 0) return [];
+
+    const cfg = this.configStore.get();
+    const groups = new Map();
+    for (const ev of items) {
+      const k = ev.type || "alert";
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(ev);
+    }
+
+    const allResults = [];
+    for (const [type, group] of groups.entries()) {
+      let payload;
+      if (group.length === 1) {
+        payload = group[0];
+      } else {
+        const n = group.length;
+        const last = group[group.length - 1];
+        const fusedCount = group.filter((x) => x.fuseAction === "fused").length;
+        let title;
+        let level = last.level || "warning";
+        if (type === "confirmed_degraded") {
+          level = "critical";
+          title =
+            fusedCount === n
+              ? `🚨 本轮 ${n} 个账号降智已熔断`
+              : fusedCount > 0
+                ? `🚨 本轮 ${n} 个账号降智（${fusedCount} 已熔断）`
+                : `🚨 本轮 ${n} 个账号确认降智`;
+        } else if (type === "suspect_degraded") {
+          title = `⚠️ 本轮 ${n} 个账号疑似降智`;
+        } else if (type === "recheck_recovered") {
+          level = "success";
+          title = `✅ 本轮 ${n} 个账号复测恢复`;
+        } else if (type === "check_error") {
+          title = `⚠️ 本轮 ${n} 个账号巡检出错`;
+        } else {
+          title = last.title || `ℹ️ 本轮巡检通知（${n} 项）`;
+        }
+
+        const lastRemaining = [...group].reverse().find((x) => Number.isFinite(x.remainingActive))?.remainingActive;
+        const proxyRiskHint = [...group].reverse().find((x) => x.proxyRiskHint)?.proxyRiskHint || null;
+        const batchItems = group.map((x) => ({
+          ...x,
+          shortAction:
+            x.fuseAction === "fused" && x.shortAction
+              ? x.shortAction.replace(/\s*·\s*剩\s*\d+\s*个可用$/, "")
+              : x.shortAction,
+        }));
+        payload = {
+          type,
+          level,
+          at: last.at || new Date().toISOString(),
+          title,
+          batchItems,
+          poolSummary: Number.isFinite(lastRemaining) ? `剩 ${lastRemaining} 个可用` : null,
+          proxyRiskHint,
+        };
+      }
+      const res = await this.notifyFn(cfg.notifications, payload).catch((e) => [
+        { channel: "dispatch", ok: false, error: e?.message || String(e) },
+      ]);
+      if (Array.isArray(res)) allResults.push(...res);
+    }
+
+    if (allResults.length > 0 && items.length > 1) {
+      const latestEvt = this.stateStore.state.events[0];
+      if (latestEvt && (!latestEvt.notifyResults || latestEvt.notifyResults.length === 0)) {
+        latestEvt.notifyResults = allResults;
+        this.stateStore.save();
+      }
+    }
+    return allResults;
+  }
+
   armRecheckTimer(key, entry, delayMs) {
     if (this.pendingRechecks.has(key)) {
-      clearTimeout(this.pendingRechecks.get(key).timer);
+      const prev = this.pendingRechecks.get(key);
+      if (prev.timer) clearTimeout(prev.timer);
       this.pendingRechecks.delete(key);
     }
 
+    const batchId = entry.batchId || null;
+    const recheckBatchKey = batchId ? `recheck:${batchId}` : null;
+
     const timer = setTimeout(() => {
-      this.pendingRechecks.delete(key);
-      if (this.stateStore.state.pendingRechecks?.[key]) {
-        delete this.stateStore.state.pendingRechecks[key];
-        this.stateStore.save();
-      }
-      if (this.stopped) return;
+      const cur = this.pendingRechecks.get(key);
+      if (!cur || this.stopped) return;
+      cur.timer = null;
+      cur.queued = true;
+      this.emitUpdate("recheck_queued");
+
       this.enqueue(async () => {
+        if (this.stopped || !this.pendingRechecks.has(key)) {
+          if (recheckBatchKey && !this.hasPendingRechecksForBatch(batchId)) {
+            await this.flushNotificationBatch(recheckBatchKey);
+          }
+          return;
+        }
+        this.pendingRechecks.delete(key);
+        if (this.stateStore.state.pendingRechecks?.[key]) {
+          delete this.stateStore.state.pendingRechecks[key];
+          this.stateStore.save();
+        }
+
         const abortController = new AbortController();
         this.runningTask = {
           type: "recheck",
@@ -1397,11 +1614,16 @@ export class GuardEngine extends EventEmitter {
             {
               phase: "recheck",
               trigger: "recheck",
+              batchId,
+              notifyBatchKey: recheckBatchKey,
               firstCheck: { at: entry.firstEval?.at || new Date().toISOString(), ...(entry.firstEval || {}) },
               signal: abortController.signal,
             },
           );
         } finally {
+          if (recheckBatchKey && !this.hasPendingRechecksForBatch(batchId)) {
+            await this.flushNotificationBatch(recheckBatchKey);
+          }
           this.runningTask = null;
           if (outcome) {
             const label = entry.account || entry.model;
@@ -1419,6 +1641,8 @@ export class GuardEngine extends EventEmitter {
     if (typeof timer.unref === "function") timer.unref();
     this.pendingRechecks.set(key, {
       timer,
+      queued: false,
+      batchId,
       dueAt: entry.dueAt,
       provider: entry.provider,
       account: entry.account,
@@ -1427,7 +1651,7 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  scheduleRecheck(item, firstEval) {
+  scheduleRecheck(item, firstEval, { batchId = null } = {}) {
     const cfg = this.configStore.get();
     const key = stateKey(item.provider, item.account, item.model);
     const delayMs = Math.max(1000, Math.round(cfg.recheck.delayMinutes * 60 * 1000));
@@ -1435,6 +1659,7 @@ export class GuardEngine extends EventEmitter {
 
     const entry = {
       dueAt,
+      batchId,
       provider: item.provider,
       providerName: item.providerName,
       agent: item.agent,
@@ -1458,13 +1683,24 @@ export class GuardEngine extends EventEmitter {
     return dueAt;
   }
 
-  async executeCheck(item, { phase = "primary", trigger = "manual", firstCheck = null, allowFuse = true, signal } = {}) {
+  async executeCheck(
+    item,
+    { phase = "primary", trigger = "manual", batchId = null, notifyBatchKey = null, firstCheck = null, allowFuse = true, signal } = {},
+  ) {
     const cfg = this.configStore.get();
     const key = this.resolveStateKey(item.provider, item.account, item.model);
 
     let evaluation;
+    const checkKind =
+      phase === "recheck"
+        ? "recheck"
+        : trigger === "manual_single"
+          ? "single_check"
+          : trigger === "speed_watch"
+            ? "speed_check"
+            : "patrol";
     try {
-      evaluation = await this.detectAndEvaluateWithRetry(item, { signal });
+      evaluation = await this.detectAndEvaluateWithRetry(item, { signal, kind: checkKind });
     } catch (err) {
       if (signal?.aborted) return { status: "cancelled" };
       evaluation = makeErrorEvaluation(item.model, err?.message || String(err));
@@ -1513,20 +1749,24 @@ export class GuardEngine extends EventEmitter {
       });
 
       if (wasSuspect && cfg.notifications.notifyOnFalsePositive) {
-        await this.notifyFn(cfg.notifications, {
-          type: "recheck_recovered",
-          level: "success",
-          at: nowIso,
-          provider: item.provider,
-          providerName: item.providerName,
-          account: item.account,
-          model: item.model,
-          prediction: evaluation.prediction,
-          probability: evaluation.probability,
-          jobId: evaluation.jobId,
-          title: "✅ 复测恢复正常",
-          shortAction: "已解除预警",
-        }).catch(() => {});
+        await this.sendOrBufferNotification(
+          cfg,
+          {
+            type: "recheck_recovered",
+            level: "success",
+            at: nowIso,
+            provider: item.provider,
+            providerName: item.providerName,
+            account: item.account,
+            model: item.model,
+            prediction: evaluation.prediction,
+            probability: evaluation.probability,
+            jobId: evaluation.jobId,
+            title: "✅ 复测恢复正常",
+            shortAction: "已解除预警",
+          },
+          notifyBatchKey,
+        );
       }
       return { status: "ok", evaluation };
     }
@@ -1568,17 +1808,21 @@ export class GuardEngine extends EventEmitter {
       });
 
       if (evaluation.verdict === "error" && cfg.notifications.notifyOnError) {
-        await this.notifyFn(cfg.notifications, {
-          type: "check_error",
-          level: "warning",
-          at: nowIso,
-          provider: item.provider,
-          providerName: item.providerName,
-          account: item.account,
-          model: item.model,
-          title: "⚠️ 指纹巡检出错",
-          shortAction: evaluation.reason,
-        }).catch(() => {});
+        await this.sendOrBufferNotification(
+          cfg,
+          {
+            type: "check_error",
+            level: "warning",
+            at: nowIso,
+            provider: item.provider,
+            providerName: item.providerName,
+            account: item.account,
+            model: item.model,
+            title: "⚠️ 指纹巡检出错",
+            shortAction: evaluation.reason,
+          },
+          notifyBatchKey,
+        );
       }
       return { status: evaluation.verdict, evaluation };
     }
@@ -1622,7 +1866,7 @@ export class GuardEngine extends EventEmitter {
     }
 
     if (phase === "primary" && cfg.recheck.enabled) {
-      const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso });
+      const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso }, { batchId });
       this.updateAccountState(key, item, {
         status: "suspect",
         lastCheckedAt: nowIso,
@@ -1652,21 +1896,25 @@ export class GuardEngine extends EventEmitter {
       });
 
       if (cfg.notifications.notifyOnSuspect) {
-        await this.notifyFn(cfg.notifications, {
-          type: "suspect_degraded",
-          level: "warning",
-          at: nowIso,
-          provider: item.provider,
-          providerName: item.providerName,
-          account: item.account,
-          model: item.model,
-          prediction: evaluation.prediction,
-          probability: evaluation.probability,
-          jobId: evaluation.jobId,
-          title: "⚠️ 疑似降智（待复测）",
-          shortAction: `${cfg.recheck.delayMinutes} 分钟后复测，暂未停用`,
-          proxyRiskHint: proxyRisk?.hint || null,
-        }).catch(() => {});
+        await this.sendOrBufferNotification(
+          cfg,
+          {
+            type: "suspect_degraded",
+            level: "warning",
+            at: nowIso,
+            provider: item.provider,
+            providerName: item.providerName,
+            account: item.account,
+            model: item.model,
+            prediction: evaluation.prediction,
+            probability: evaluation.probability,
+            jobId: evaluation.jobId,
+            title: "⚠️ 疑似降智（待复测）",
+            shortAction: `${cfg.recheck.delayMinutes} 分钟后复测，暂未停用`,
+            proxyRiskHint: proxyRisk?.hint || null,
+          },
+          notifyBatchKey,
+        );
       }
       return { status: "suspect", evaluation, recheckDueAt: dueAt, proxyRisk };
     }
@@ -1689,25 +1937,31 @@ export class GuardEngine extends EventEmitter {
             ? "🚨 账号降智（保底未停）"
             : "🚨 账号确认降智";
 
-      notifyResults = await this.notifyFn(cfg.notifications, {
-        type: "confirmed_degraded",
-        level: "critical",
-        at: nowIso,
-        provider: item.provider,
-        providerName: item.providerName,
-        account: item.account,
-        model: item.model,
-        prediction: evaluation.prediction,
-        probability: evaluation.probability,
-        firstCheck: firstCheck ? { prediction: firstCheck.prediction, probability: firstCheck.probability, at: firstCheck.at } : null,
-        secondCheck: phase === "recheck" ? { prediction: evaluation.prediction, probability: evaluation.probability, at: nowIso } : null,
-        shortAction: fuseResult.shortSummary || fuseResult.summary,
-        fuseSummary: fuseResult.summary,
-        proxyRiskHint: proxyRisk?.hint || null,
-        jobId: evaluation.jobId,
-        title: alertTitle,
-        detail: evaluation.reason,
-      }).catch((e) => [{ channel: "dispatch", ok: false, error: e?.message || String(e) }]);
+      notifyResults = await this.sendOrBufferNotification(
+        cfg,
+        {
+          type: "confirmed_degraded",
+          level: "critical",
+          at: nowIso,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          prediction: evaluation.prediction,
+          probability: evaluation.probability,
+          firstCheck: firstCheck ? { prediction: firstCheck.prediction, probability: firstCheck.probability, at: firstCheck.at } : null,
+          secondCheck: phase === "recheck" ? { prediction: evaluation.prediction, probability: evaluation.probability, at: nowIso } : null,
+          fuseAction: fuseResult.action,
+          remainingActive: fuseResult.remainingActive,
+          shortAction: fuseResult.shortSummary || fuseResult.summary,
+          fuseSummary: fuseResult.summary,
+          proxyRiskHint: proxyRisk?.hint || null,
+          jobId: evaluation.jobId,
+          title: alertTitle,
+          detail: evaluation.reason,
+        },
+        notifyBatchKey,
+      );
     }
 
     this.updateAccountState(key, item, {
@@ -1816,6 +2070,7 @@ export class GuardEngine extends EventEmitter {
 
       return {
         action: "fused",
+        remainingActive: enabledOthers.length,
         shortSummary: shortAction,
         summary: `已自动熔断停用账号 ${targetAcc.user}（${durationText}，池内仍保留 ${enabledOthers.length} 个正常可用账号）`,
       };
@@ -1826,10 +2081,12 @@ export class GuardEngine extends EventEmitter {
 
   cancelPendingRechecksForAccount(provider, account) {
     const targetAcc = norm(account);
+    const affectedBatches = new Set();
     let changed = false;
     for (const [key, item] of this.pendingRechecks.entries()) {
       if (item.provider === provider && norm(item.account) === targetAcc) {
-        clearTimeout(item.timer);
+        if (item.timer) clearTimeout(item.timer);
+        if (item.batchId) affectedBatches.add(item.batchId);
         this.pendingRechecks.delete(key);
         changed = true;
       }
@@ -1841,6 +2098,11 @@ export class GuardEngine extends EventEmitter {
       }
     }
     if (changed) this.stateStore.save();
+    for (const bid of affectedBatches) {
+      if (!this.hasPendingRechecksForBatch(bid)) {
+        this.flushNotificationBatch(`recheck:${bid}`).catch(() => {});
+      }
+    }
   }
 
   async restoreAccount({ provider, agent, account }) {
@@ -1927,6 +2189,7 @@ export class GuardEngine extends EventEmitter {
       account: item.account,
       model: item.model,
       dueAt: item.dueAt,
+      queued: Boolean(item.queued),
       firstPrediction: item.firstEval?.prediction || null,
       firstProbability: item.firstEval?.probability ?? null,
     }));

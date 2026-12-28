@@ -21,7 +21,7 @@ import { MagpieClient, isQuotaExhausted } from "../src/magpie-client.js";
 import { buildNotificationContent, dispatchNotifications, fmtBeijingTime, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
 import { analyzeUsageTail, scanUsageSpeedAsync } from "../src/speed-watch.js";
-import { StateStore } from "../src/storage.js";
+import { StateStore, isValidJobId } from "../src/storage.js";
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "magpie-guard-test-"));
@@ -1399,6 +1399,231 @@ describe("Schedule window, HTTP server, and persistence", () => {
       } finally {
         eng.stop();
         await srv.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("job detail storage, detector prompts, engine persistence, and GET /api/jobs/:id", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. Storage validation, save/read, and maxJobFiles pruning
+      expect(isValidJobId("fg-1234_abc.0")).toBe(true);
+      expect(isValidJobId("../etc/passwd")).toBe(false);
+      expect(isValidJobId("a/b")).toBe(false);
+      expect(isValidJobId("..")).toBe(false);
+      expect(isValidJobId("")).toBe(false);
+
+      const ss = new StateStore(dir, { maxJobFiles: 3 });
+      expect(ss.saveJobDetail({ id: "../escape", samples: [] })).toBe(false);
+      for (let i = 1; i <= 5; i++) {
+        await new Promise((r) => setTimeout(r, 12));
+        expect(ss.saveJobDetail({ id: `fg-job-${i}`, model: "codex/gpt-6.3-astra", samples: [{ index: 1, prompt: `Q${i}`, rawText: `A${i}` }] })).toBe(true);
+      }
+      const files = fs.readdirSync(path.join(dir, "jobs")).filter((f) => f.endsWith(".json"));
+      expect(files.length).toBe(3);
+      expect(ss.getJobDetail("fg-job-5")?.samples?.[0]?.prompt).toBe("Q5");
+      expect(ss.getJobDetail("fg-job-1")).toBeNull();
+      expect(ss.getJobDetail("../state")).toBeNull();
+
+      // 2. LocalFingerprintDetector preserves prompt & raw_text on every sample
+      const det = new LocalFingerprintDetector({
+        dataDir: dir,
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:9", bankSource: dir }, bank: { autoCheck: false } }),
+        loadDetectorImpl: async () => ({
+          builtAt: "2026-12-28T00:00:00Z",
+          analyze: () => ({
+            decision: "scored",
+            prediction: "gpt-6.3-astra",
+            prediction_name: "GPT-6.3 Astra",
+            results: [{ model: "gpt-6.3-astra", display_name: "GPT-6.3 Astra", probability: 0.99, score: 4.2 }],
+          }),
+        }),
+        generateChallengesImpl: () => [
+          { id: "c1", expected_count: 300, prompt: "Prompt 1 text" },
+          { id: "c2", expected_count: 305, prompt: "Prompt 2 text" },
+          { id: "c3", expected_count: 310, prompt: "Prompt 3 text" },
+        ],
+        requestSampleImpl: async (_cfg, ch) => ({
+          state: "complete",
+          text: "12, 45, 78",
+          raw_text: "12, 45, 78 (raw)",
+          count: ch.expected_count,
+          expected_count: ch.expected_count,
+          first_byte_ms: 420,
+          response_model: "gpt-6.3-astra",
+          response_id: `resp-${ch.id}`,
+          error: null,
+        }),
+      });
+      det.proxy.ensureStarted = async () => 19999;
+      det.proxy.registerRoute = () => ({ token: "t", provenance: { session: "s", requestedModel: "codex/gpt-6.3-astra", mismatch: false } });
+      det.proxy.unregisterRoute = () => {};
+      det.lookupRouteProvenance = async () => {};
+      det.getModelsAndAccounts = async () => ({ models: [{ id: "codex/gpt-6.3-astra", nativeEndpoints: ["responses"] }], accounts: [] });
+
+      const detJob = await det.runSingleDetection({ model: "codex/gpt-6.3-astra", account: "alice@example.com" });
+      expect(detJob.results[0].samples.length).toBe(3);
+      expect(detJob.results[0].samples[0].prompt).toBe("Prompt 1 text");
+      expect(detJob.results[0].samples[1].prompt).toBe("Prompt 2 text");
+      expect(detJob.results[0].samples[2].raw_text).toBe("12, 45, 78 (raw)");
+
+      // 3. Engine persists full details for both runProbeOnly & executeCheck without bloating probeHistory
+      const cs = new ConfigStore(dir);
+      cs.save({ schedule: { enabled: false }, targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }] });
+      const ssFull = new StateStore(dir);
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ssFull,
+        fpClient: det,
+        magpieClient: {
+          checkHealth: async () => ({ ok: true }),
+          getSubscriptionProviders: async () => [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "alice@example.com", enabled: true }] }],
+        },
+        notifyFn: async () => [],
+      });
+
+      const probe = await eng.runProbeOnly({ model: "codex/gpt-6.3-astra", account: "alice@example.com", skipHealthCheck: true });
+      expect(probe.verdict).toBe("ok");
+      // probeHistory stays lean (no prompt/rawText)
+      expect(ssFull.state.probeHistory[0].samples[0].prompt).toBeUndefined();
+      // Full detail saved in jobs/<id>.json
+      const savedProbe = ssFull.getJobDetail(probe.id);
+      expect(savedProbe?.samples?.length).toBe(3);
+      expect(savedProbe?.samples?.[0]?.prompt).toBe("Prompt 1 text");
+      expect(savedProbe?.samples?.[0]?.rawText).toBe("12, 45, 78 (raw)");
+
+      const checkOut = await eng.executeCheck(
+        { rule: { allowedPredictions: [] }, provider: "codex", providerName: "ChatGPT", agent: "codex", account: "alice@example.com", accountEnabled: true, model: "codex/gpt-6.3-astra" },
+        { phase: "primary", trigger: "manual" },
+      );
+      expect(checkOut.status).toBe("ok");
+      const patrolJobId = checkOut.evaluation.jobId;
+      expect(ssFull.getJobDetail(patrolJobId)?.samples?.[2]?.prompt).toBe("Prompt 3 text");
+
+      // 4. Server GET /api/jobs/:id enforces auth, validation, 404, and returns 200 payload
+      const srv = await startGuardServer({
+        port: 0,
+        configStore: cs,
+        stateStore: ssFull,
+        fpClient: det,
+        magpieClient: eng.magpieClient,
+        engine: eng,
+      });
+      try {
+        const unauth = await fetch(`http://127.0.0.1:${srv.port}/api/jobs/${encodeURIComponent(probe.id)}`);
+        expect(unauth.status).toBe(401);
+
+        const authHeaders = { Authorization: `Bearer ${srv.token}` };
+        const bad = await fetch(`http://127.0.0.1:${srv.port}/api/jobs/${encodeURIComponent("..bad..id")}`, { headers: authHeaders });
+        expect(bad.status).toBe(400);
+
+        const missing = await fetch(`http://127.0.0.1:${srv.port}/api/jobs/fg-does-not-exist`, { headers: authHeaders });
+        expect(missing.status).toBe(404);
+
+        const okRes = await fetch(`http://127.0.0.1:${srv.port}/api/jobs/${encodeURIComponent(patrolJobId)}`, { headers: authHeaders });
+        expect(okRes.status).toBe(200);
+        const body = await okRes.json();
+        expect(body.ok).toBe(true);
+        expect(body.job.id).toBe(patrolJobId);
+        expect(body.job.samples[0].prompt).toBe("Prompt 1 text");
+        expect(body.job.samples[0].rawText).toBe("12, 45, 78 (raw)");
+        expect(body.job.samples[0].text).toBe("12, 45, 78");
+      } finally {
+        eng.stop();
+        await srv.close();
+        await det.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("queued rechecks stay visible until execution and same-patrol alerts merge into one notification", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      cs.save({
+        schedule: { enabled: false, delayBetweenTargetsSec: 0 },
+        recheck: { enabled: true, delayMinutes: 0.1 },
+        fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0 },
+        targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+      });
+      const ss = new StateStore(dir);
+      const disabled = new Set();
+      const sent = [];
+      let sawQueuedRecheck = false;
+
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: {
+          handlesSampleRetries: true,
+          checkHealth: async () => ({ ok: true }),
+          runSingleDetection: async ({ account }) => {
+            if (account === "ok@example.com") {
+              await new Promise((r) => setTimeout(r, 150));
+              const snap = eng.getRuntimeSnapshot();
+              if (snap.pendingRechecks.length === 2 && snap.pendingRechecks.every((p) => p.queued === true)) {
+                sawQueuedRecheck = true;
+              }
+              return makeJob({ id: "j-ok", prediction: "gpt-6.3-astra", probability: 0.99 });
+            }
+            return makeJob({ id: `j-${account}`, prediction: "gpt-5.6-luna", probability: 0.999 });
+          },
+        },
+        magpieClient: {
+          getSubscriptionProviders: async () => [{
+            id: "codex",
+            name: "ChatGPT",
+            agent: "codex",
+            accounts: [
+              { user: "bad1@example.com", enabled: !disabled.has("bad1@example.com") },
+              { user: "bad2@example.com", enabled: !disabled.has("bad2@example.com") },
+              { user: "ok@example.com", enabled: true },
+            ],
+          }],
+          disableAccount: async ({ user }) => {
+            disabled.add(user);
+          },
+        },
+        notifyFn: async (_cfg, event) => {
+          sent.push(event);
+          return [{ channel: "dingtalk", ok: true }];
+        },
+      });
+
+      try {
+        const origSchedule = eng.scheduleRecheck.bind(eng);
+        eng.scheduleRecheck = (item, ev, opts) => {
+          const due = origSchedule(item, ev, opts);
+          const key = `${item.provider}::${item.account}::${item.model}`;
+          const rec = ss.state.pendingRechecks[key];
+          eng.armRecheckTimer(key, rec, 40);
+          return due;
+        };
+
+        await eng.runPatrol({ trigger: "manual" });
+        for (let i = 0; i < 40 && (eng.isBusy() || eng.pendingRechecks.size > 0); i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await eng.queue;
+
+        expect(sawQueuedRecheck).toBe(true);
+        expect(disabled.has("bad1@example.com")).toBe(true);
+        expect(disabled.has("bad2@example.com")).toBe(true);
+        expect(sent.length).toBe(1);
+        expect(sent[0].title).toBe("🚨 本轮 2 个账号降智已熔断");
+        expect(sent[0].batchItems?.length).toBe(2);
+        expect(sent[0].poolSummary).toBe("剩 1 个可用");
+
+        const rendered = buildNotificationContent(sent[0]);
+        expect(rendered.markdown).toContain("**1. bad1@example.com**");
+        expect(rendered.markdown).toContain("**2. bad2@example.com**");
+        expect(rendered.markdown).toContain("**池内**：剩 1 个可用");
+      } finally {
+        eng.stop();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

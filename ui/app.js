@@ -33,6 +33,45 @@
   let pendingAccountsRender = false;
   let maskReqSeq = 0;
   let orderReqSeq = 0;
+  const jobDetailCache = new Map();
+  const MAX_JOB_DETAIL_CACHE = 30;
+  let jobDetailReqSeq = 0;
+  const jobDetailState = {
+    open: false,
+    jobId: "",
+    loading: false,
+    error: "",
+    job: null,
+    activeSampleIdx: 0,
+    viewMode: "raw",
+  };
+
+  async function copyToClipboard(text) {
+    const str = String(text ?? "");
+    if (!str) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(str);
+        return true;
+      }
+    } catch {
+      // fall through to textarea fallback for HTTP / iframe origins
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
 
   function loadProbePrefs() {
     try {
@@ -676,13 +715,13 @@
         <div class="item-row">
           <div class="item-main">
             <div class="item-title">
-              <span class="badge warn">${esc(tr("等待二次确认", "Pending Recheck"))}</span>
+              <span class="badge ${item.queued ? "info" : "warn"}">${esc(item.queued ? tr("排队复测中", "Queued") : tr("等待二次确认", "Pending Recheck"))}</span>
               <span>${esc(item.account ? maskAccount(item.account) : item.provider)}</span>
               <span class="mono muted">${esc(item.model)}</span>
             </div>
             <div class="item-meta">
               <span>${esc(tr("首次预测：", "First check: "))}<strong>${esc(item.firstPrediction || "-")}</strong> (${esc(fmtPct(item.firstProbability))})</span>
-              <span>${esc(tr("计划复测：", "Due: "))}${esc(fmtTime(item.dueAt))} (${esc(fmtCountdown(item.dueAt))})</span>
+              <span>${esc(item.queued ? tr("已到期，等待当前任务完成后立即执行", "Due — waiting for active task") : `${tr("计划复测：", "Due: ")}${fmtTime(item.dueAt)} (${fmtCountdown(item.dueAt)})`)}</span>
             </div>
           </div>
         </div>
@@ -865,7 +904,12 @@
         }
 
         if (latest?.lastCheckedAt) {
-          metrics.push(`<span>${esc(tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`))}</span>`);
+          const checkLabel = tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`);
+          metrics.push(
+            latest.lastJobId
+              ? `<button type="button" class="meta-link" data-open-job="${esc(latest.lastJobId)}" title="${esc(tr("查看最近一次检测的题目与回复", "View latest check prompt & response"))}">${esc(checkLabel)} ›</button>`
+              : `<span>${esc(checkLabel)}</span>`,
+          );
         }
         if (acc.offUntil) {
           metrics.push(`<span>${esc(tr(`自动恢复：${fmtTime(acc.offUntil)}`, `Auto-resume: ${fmtTime(acc.offUntil)}`))}</span>`);
@@ -935,7 +979,14 @@
       }
 
       const metrics = [`<span class="mono">${esc(r.provider || "api")}</span>`];
-      if (latest?.lastCheckedAt) metrics.push(`<span>${esc(tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`))}</span>`);
+      if (latest?.lastCheckedAt) {
+        const checkLabel = tr(`${fmtAgo(latest.lastCheckedAt)}巡检`, `checked ${fmtAgo(latest.lastCheckedAt)}`);
+        metrics.push(
+          latest.lastJobId
+            ? `<button type="button" class="meta-link" data-open-job="${esc(latest.lastJobId)}" title="${esc(tr("查看最近一次检测的题目与回复", "View latest check prompt & response"))}">${esc(checkLabel)} ›</button>`
+            : `<span>${esc(checkLabel)}</span>`,
+        );
+      }
       const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
       entries.push({
@@ -1179,7 +1230,7 @@
             <div class="item-meta">
               ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
               ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(maskAccount(e.account))}</span>` : ""}
-              ${e.jobId ? `<span class="mono">Job: ${esc(e.jobId.slice(0, 8))}</span>` : ""}
+              ${e.jobId ? `<button type="button" class="meta-link mono" data-open-job="${esc(e.jobId)}" title="${esc(tr("查看本次检测的题目与回复", "View prompt & response for this check"))}">Job: ${esc(e.jobId.slice(0, 8))} ›</button>` : ""}
             </div>
           </div>
         `;
@@ -1371,18 +1422,27 @@
     const samplesHtml = (probe.samples || []).length
       ? `<div class="probe-samples">
           ${probe.samples
-            .map((s) => {
+            .map((s, idx) => {
               const st = sampleStateMap[s.state] || { cls: "muted", text: s.state || "-" };
               const ttft = Number.isFinite(s.firstByteMs) ? `TTFT ${(s.firstByteMs / 1000).toFixed(1)}s` : "";
+              const clickable = Boolean(probe.id && probe.verdict !== "cancelled");
+              const openAttr = clickable
+                ? `data-open-job="${esc(probe.id)}" data-sample-idx="${idx}" title="${esc(tr("点击查看本题提问与模型回复", "Click to view prompt & response"))}"`
+                : "";
+              const tag = clickable ? "button" : "div";
+              const typeAttr = clickable ? ' type="button"' : "";
               return `
-                <div class="probe-sample">
+                <${tag}${typeAttr} class="probe-sample${clickable ? " is-clickable" : ""}" ${openAttr}>
                   <div class="probe-sample-head">
                     <span>${esc(tr(`样本 #${s.index}`, `Sample #${s.index}`))}</span>
-                    <span class="badge ${st.cls}">${esc(st.text)}</span>
+                    <span class="probe-sample-head-right">
+                      <span class="badge ${st.cls}">${esc(st.text)}</span>
+                      ${clickable ? '<span class="sample-chevron" aria-hidden="true">›</span>' : ""}
+                    </span>
                   </div>
                   <div class="muted">${s.count ?? 0}/${s.expected ?? 0}${ttft ? ` · ${esc(ttft)}` : ""}</div>
                   ${s.error ? `<div class="text-bad">${esc(s.error)}</div>` : s.responseModel ? `<div class="mono muted">${esc(s.responseModel)}</div>` : ""}
-                </div>
+                </${tag}>
               `;
             })
             .join("")}
@@ -1444,6 +1504,205 @@
     renderEvents();
   }
 
+  function renderJobDetailModal() {
+    const modal = $("#job-detail-modal");
+    const body = $("#job-detail-body");
+    const idEl = $("#job-detail-id");
+    if (!modal || !body) return;
+
+    modal.classList.toggle("hidden", !jobDetailState.open);
+    if (!jobDetailState.open) return;
+
+    if (idEl) idEl.textContent = jobDetailState.jobId ? jobDetailState.jobId.slice(0, 14) : "";
+
+    if (jobDetailState.loading) {
+      body.innerHTML = `<div class="empty">${esc(tr("正在读取本次检测的题目与回复…", "Loading prompt & response details…"))}</div>`;
+      return;
+    }
+
+    if (jobDetailState.error || !jobDetailState.job) {
+      body.innerHTML = `<div class="empty">${esc(tx(jobDetailState.error || tr("暂无详情数据。", "No details available.")))}</div>`;
+      return;
+    }
+
+    const job = jobDetailState.job;
+    const verdictMap = {
+      ok: { cls: "ok", text: tr("指纹一致", "Match") },
+      degraded: { cls: "bad", text: tr("疑似降智", "Degraded") },
+      uncertain: { cls: "warn", text: tr("置信度不足", "Uncertain") },
+      cancelled: { cls: "muted", text: tr("已取消", "Cancelled") },
+      error: { cls: "warn", text: tr("采样出错", "Error") },
+    };
+    const v = verdictMap[job.verdict] || verdictMap.error;
+    const durSec = Number.isFinite(job.durationMs) ? `${(job.durationMs / 1000).toFixed(1)}s` : "";
+
+    const topHtml = (job.topCandidates || []).length
+      ? `<div class="probe-bars">
+          ${job.topCandidates
+            .map((c, i) => {
+              const pct = Math.max(0, Math.min(100, Number(c.probability || 0) * 100));
+              const isBadBar = i === 0 && job.verdict === "degraded";
+              return `
+                <div class="probe-bar-row">
+                  <span class="mono" title="${esc(c.displayName || c.model)}">#${i + 1} ${esc(c.displayName || c.model)}</span>
+                  <div class="probe-bar-track"><div class="probe-bar-fill${isBadBar ? " bad" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
+                  <span class="probe-bar-pct">${pct.toFixed(1)}%</span>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    const samples = Array.isArray(job.samples) ? job.samples : [];
+    const safeIdx = samples.length ? Math.max(0, Math.min(samples.length - 1, jobDetailState.activeSampleIdx)) : 0;
+    jobDetailState.activeSampleIdx = safeIdx;
+    const active = samples[safeIdx] || null;
+
+    const sampleStateMap = {
+      complete: { cls: "ok", text: tr("完成", "OK") },
+      truncated: { cls: "warn", text: tr("截断", "Truncated") },
+      failed: { cls: "bad", text: tr("失败", "Failed") },
+      cancelled: { cls: "muted", text: tr("取消", "Cancelled") },
+      queued: { cls: "muted", text: tr("未执行", "Queued") },
+    };
+
+    const tabsHtml = samples.length
+      ? `<div class="sample-tabs" role="tablist">
+          ${samples
+            .map((s, idx) => {
+              const st = sampleStateMap[s.state] || { cls: "muted", text: s.state || "-" };
+              const isAct = idx === safeIdx;
+              return `
+                <button type="button" class="sample-tab${isAct ? " active" : ""}" role="tab" aria-selected="${isAct ? "true" : "false"}" data-detail-sample="${idx}">
+                  <span class="sample-dot ${st.cls}"></span>
+                  <span>${esc(tr(`样本 #${s.index || idx + 1}`, `Sample #${s.index || idx + 1}`))}</span>
+                  <span class="muted">${s.count ?? 0}/${s.expected ?? 0}</span>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>`
+      : `<div class="empty">${esc(tr("本次检测没有记录到样本内容。", "No samples recorded for this check."))}</div>`;
+
+    let sampleBodyHtml = "";
+    if (active) {
+      const st = sampleStateMap[active.state] || { cls: "muted", text: active.state || "-" };
+      const metaParts = [
+        `<span class="badge ${st.cls}">${esc(st.text)}</span>`,
+        `<span>${esc(tr(`提取 ${active.count ?? 0} / 要求 ${active.expected ?? 0}`, `Extracted ${active.count ?? 0} / ${active.expected ?? 0}`))}</span>`,
+      ];
+      if (Number.isFinite(active.firstByteMs)) metaParts.push(`<span>TTFT ${(active.firstByteMs / 1000).toFixed(2)}s</span>`);
+      if (active.responseModel) metaParts.push(`<span class="mono">${esc(active.responseModel)}</span>`);
+
+      const promptText = active.prompt || "";
+      const rawText = active.rawText || "";
+      const parsedText = active.text || "";
+      const hasBothViews = Boolean(rawText.trim() && parsedText.trim() && rawText.trim() !== parsedText.trim());
+      const showingParsed = hasBothViews && jobDetailState.viewMode === "parsed";
+      const displayResponse = showingParsed ? parsedText : rawText || parsedText;
+
+      sampleBodyHtml = `
+        <div class="sample-meta-strip">${metaParts.join('<span class="sep">·</span>')}</div>
+        ${active.error ? `<div class="small text-bad">${esc(active.error)}</div>` : ""}
+        <div class="qa-block">
+          <div class="qa-head">
+            <span class="qa-label">${esc(tr("提问题目（Prompt）", "Prompt"))}</span>
+            ${promptText ? `<button type="button" class="btn ghost small" data-copy-field="prompt">${esc(tr("复制", "Copy"))}</button>` : ""}
+          </div>
+          <pre class="qa-pre${promptText ? "" : " is-empty"}">${esc(promptText || tr("未记录题目文本", "Prompt not recorded"))}</pre>
+        </div>
+        <div class="qa-block">
+          <div class="qa-head">
+            <span class="qa-label">${esc(tr("模型回复（Response）", "Model Response"))}</span>
+            <div class="row-gap">
+              ${
+                hasBothViews
+                  ? `<div class="segmented" role="group">
+                      <button type="button" class="seg-btn${!showingParsed ? " active" : ""}" data-resp-mode="raw">${esc(tr("原始回复", "Raw"))}</button>
+                      <button type="button" class="seg-btn${showingParsed ? " active" : ""}" data-resp-mode="parsed">${esc(tr("提取序列", "Parsed"))}</button>
+                    </div>`
+                  : ""
+              }
+              ${displayResponse ? `<button type="button" class="btn ghost small" data-copy-field="response">${esc(tr("复制", "Copy"))}</button>` : ""}
+            </div>
+          </div>
+          <pre class="qa-pre response${displayResponse ? "" : " is-empty"}">${esc(displayResponse || tr("本次采样未收到模型文本回复", "No response text received"))}</pre>
+        </div>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="detail-summary">
+        <div class="probe-result-head">
+          <div class="row-gap">
+            <span class="badge ${v.cls}">${esc(v.text)}</span>
+            <span class="mono">${esc(job.model || "")}</span>
+            ${job.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(job.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
+          </div>
+          <span class="muted small">${[job.api, durSec ? `${tr("耗时 ", "")}${durSec}` : "", fmtTime(job.at)].filter(Boolean).map(esc).join(" · ")}</span>
+        </div>
+        ${job.reason ? `<div class="small muted">${esc(maskText(tx(job.reason)))}</div>` : ""}
+        ${topHtml}
+      </div>
+      ${tabsHtml}
+      ${sampleBodyHtml}
+    `;
+  }
+
+  function closeJobDetail() {
+    if (!jobDetailState.open) return;
+    jobDetailState.open = false;
+    jobDetailReqSeq++;
+    renderJobDetailModal();
+  }
+
+  async function openJobDetail(jobId, initialSampleIdx = 0) {
+    const id = String(jobId || "").trim();
+    if (!id) return;
+    const reqSeq = ++jobDetailReqSeq;
+    jobDetailState.open = true;
+    jobDetailState.jobId = id;
+    jobDetailState.activeSampleIdx = Math.max(0, Number(initialSampleIdx) || 0);
+    jobDetailState.viewMode = "raw";
+    jobDetailState.error = "";
+
+    const cached = jobDetailCache.get(id);
+    if (cached) {
+      jobDetailState.loading = false;
+      jobDetailState.job = cached;
+      renderJobDetailModal();
+      return;
+    }
+
+    jobDetailState.loading = true;
+    jobDetailState.job = null;
+    renderJobDetailModal();
+
+    try {
+      const res = await api(`jobs/${encodeURIComponent(id)}`);
+      if (reqSeq !== jobDetailReqSeq || !jobDetailState.open) return;
+      const job = res?.job || null;
+      if (job) {
+        if (jobDetailCache.size >= MAX_JOB_DETAIL_CACHE) {
+          const oldest = jobDetailCache.keys().next().value;
+          if (oldest) jobDetailCache.delete(oldest);
+        }
+        jobDetailCache.set(id, job);
+      }
+      jobDetailState.loading = false;
+      jobDetailState.job = job;
+      jobDetailState.error = job ? "" : tr("暂无详情数据。", "No details available.");
+      renderJobDetailModal();
+    } catch (err) {
+      if (reqSeq !== jobDetailReqSeq || !jobDetailState.open) return;
+      jobDetailState.loading = false;
+      jobDetailState.job = null;
+      jobDetailState.error = err?.message || tr("加载检测详情失败", "Failed to load check details");
+      renderJobDetailModal();
+    }
+  }
+
   function renderAll(forceForms = true) {
     renderMaskButton();
     renderRules();
@@ -1452,6 +1711,7 @@
     if (forceForms || !dirty.policy) fillPolicyForm();
     if (forceForms || !dirty.notify) fillNotifyForm();
     renderRuntimeViews();
+    if (jobDetailState.open) renderJobDetailModal();
   }
 
   function collectNotifyDraft() {
@@ -1733,6 +1993,63 @@
 
     $("#btn-cancel-patrol").addEventListener("click", () => requestCancelCurrent($("#btn-cancel-patrol")));
 
+    document.addEventListener("click", (e) => {
+      const trigger = e.target.closest?.("[data-open-job]");
+      if (!trigger) return;
+      const jobId = trigger.dataset.openJob || "";
+      const sampleIdx = Number(trigger.dataset.sampleIdx || 0);
+      if (jobId) openJobDetail(jobId, sampleIdx);
+    });
+
+    $("#btn-close-job-detail")?.addEventListener("click", closeJobDetail);
+    $("#job-detail-modal")?.addEventListener("click", (e) => {
+      if (e.target === $("#job-detail-modal")) {
+        closeJobDetail();
+        return;
+      }
+      const tabBtn = e.target.closest?.("[data-detail-sample]");
+      if (tabBtn) {
+        jobDetailState.activeSampleIdx = Number(tabBtn.dataset.detailSample || 0);
+        jobDetailState.viewMode = "raw";
+        renderJobDetailModal();
+        return;
+      }
+      const modeBtn = e.target.closest?.("[data-resp-mode]");
+      if (modeBtn) {
+        jobDetailState.viewMode = modeBtn.dataset.respMode === "parsed" ? "parsed" : "raw";
+        renderJobDetailModal();
+        return;
+      }
+      const copyBtn = e.target.closest?.("[data-copy-field]");
+      if (copyBtn && jobDetailState.job) {
+        const active = jobDetailState.job.samples?.[jobDetailState.activeSampleIdx];
+        if (!active) return;
+        const field = copyBtn.dataset.copyField;
+        const text =
+          field === "prompt"
+            ? active.prompt || ""
+            : jobDetailState.viewMode === "parsed"
+              ? active.text || active.rawText || ""
+              : active.rawText || active.text || "";
+        copyToClipboard(text).then((ok) => {
+          showToast(
+            ok
+              ? field === "prompt"
+                ? tr("已复制题目", "Prompt copied")
+                : tr("已复制回复", "Response copied")
+              : tr("复制失败", "Copy failed"),
+            ok ? "ok" : "err",
+          );
+        });
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && jobDetailState.open) {
+        closeJobDetail();
+      }
+    });
+
     $("#probe-result")?.addEventListener("click", (e) => {
       const cancelBtn = e.target.closest?.("[data-cancel-probe]");
       if (cancelBtn) {
@@ -1868,6 +2185,7 @@
     });
 
     $("#accounts-list").addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-open-job]")) return;
       const retryBtn = e.target.closest?.("[data-retry-boot]");
       if (retryBtn) {
         withButtonLoading(retryBtn, tr("重试中…", "Retrying…"), () => loadBootstrap(false));

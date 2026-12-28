@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI, writeFileAtomic } from "./config.js";
 import { NOTIFICATION_CHANNELS, testNotificationChannel } from "./notifier.js";
+import { isValidJobId } from "./storage.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, "..", "ui");
@@ -659,6 +660,28 @@ export async function startGuardServer({
           stateStore.save();
           engine.emitUpdate("events_cleared");
           sendJson(res, 200, { ok: true }, corsHeaders);
+          return;
+        }
+
+        if (pathname.startsWith("/api/jobs/") && req.method === "GET") {
+          const rawId = pathname.slice("/api/jobs/".length);
+          let jobId = "";
+          try {
+            jobId = decodeURIComponent(rawId);
+          } catch {
+            sendJson(res, 400, { error: "无效的 jobId" }, corsHeaders);
+            return;
+          }
+          if (!isValidJobId(jobId)) {
+            sendJson(res, 400, { error: "无效的 jobId" }, corsHeaders);
+            return;
+          }
+          const detail = stateStore?.getJobDetail?.(jobId) || null;
+          if (!detail) {
+            sendJson(res, 404, { error: "未找到该次检测的题目与回复详情（可能为旧版本记录或已被自动清理）" }, corsHeaders);
+            return;
+          }
+          sendJson(res, 200, { ok: true, job: detail }, corsHeaders);
           return;
         }
 

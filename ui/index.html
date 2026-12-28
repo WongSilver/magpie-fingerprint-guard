@@ -717,6 +717,20 @@
           <div id="events-list" class="flat-list"></div>
         </div>
       </section>
+
+      <!-- Global Check Detail Modal -->
+      <div id="job-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="job-detail-title">
+        <div class="modal-dialog">
+          <div class="modal-head">
+            <div class="row-gap">
+              <h2 id="job-detail-title">检测详情</h2>
+              <span id="job-detail-id" class="mono muted small"></span>
+            </div>
+            <button id="btn-close-job-detail" class="btn ghost icon-btn modal-close" type="button" title="关闭" aria-label="关闭">✕</button>
+          </div>
+          <div id="job-detail-body" class="modal-body"></div>
+        </div>
+      </div>
     </div>
 
     <script src="./bridge.js"></script>

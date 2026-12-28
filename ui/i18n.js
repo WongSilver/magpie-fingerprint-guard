@@ -142,6 +142,10 @@
     "全部": "All",
     "仅异常": "Alerts",
     "清空": "Clear",
+
+    // Detail modal
+    "检测详情": "Check Details",
+    "关闭": "Close",
   };
 
   function detectLang(raw) {
@@ -253,7 +257,8 @@
       .replace(/^同组 (\d+) 号并发降智.*$/, "$1 accounts degraded concurrently — check proxy/IP.")
       .replace(/^当前已有任务正在执行中.*$/, "Another check is already running.")
       .replace(/^请先在「监控规则」中添加并启用至少 1 条监控模型$/, "Add and enable at least 1 monitoring rule first.")
-      .replace(/^当前监控规则下暂无可用在线账号.*$/, "No active accounts with remaining quota to patrol.");
+      .replace(/^当前监控规则下暂无可用在线账号.*$/, "No active accounts with remaining quota to patrol.")
+      .replace(/^未找到该次检测的题目与回复详情.*$/, "Prompt & response details are unavailable for this check (recorded by an older version or pruned).");
   }
 
   window.guardI18n = {

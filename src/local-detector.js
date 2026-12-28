@@ -1001,6 +1001,8 @@ export class LocalFingerprintDetector {
 
     const samples = challenges.map((ch) => ({
       state: "queued",
+      challenge_id: ch.id || null,
+      prompt: ch.prompt || "",
       text: "",
       raw_text: "",
       count: 0,
@@ -1093,7 +1095,11 @@ export class LocalFingerprintDetector {
           if (!combinedSignal.aborted && (sample.state === "complete" || sample.state === "truncated")) {
             await this.lookupRouteProvenance(routeEntry.provenance);
           }
-          lastSample = sample;
+          lastSample = {
+            ...sample,
+            challenge_id: ch.id || null,
+            prompt: ch.prompt || "",
+          };
           lastProv = { ...routeEntry.provenance };
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
           if (sample.error && isNonRetryableSampleError(sample.error)) {
@@ -1106,6 +1112,8 @@ export class LocalFingerprintDetector {
           const errMsg = isUserCancel ? "已取消" : isTimeout ? "检测超过设定时限" : err?.message || String(err);
           lastSample = {
             state: isUserCancel ? "cancelled" : "failed",
+            challenge_id: ch.id || null,
+            prompt: ch.prompt || "",
             text: "",
             raw_text: "",
             count: 0,
@@ -1125,7 +1133,11 @@ export class LocalFingerprintDetector {
         }
       }
 
-      samples[idx] = lastSample || samples[idx];
+      samples[idx] = {
+        ...(lastSample || samples[idx]),
+        challenge_id: ch.id || null,
+        prompt: ch.prompt || "",
+      };
       provenanceList[idx] = lastProv;
       completedSamples++;
       emitProgress(idx + 1, perSampleMaxRetries + 1, samples[idx].state || "done");
@@ -1180,6 +1192,7 @@ export class LocalFingerprintDetector {
         target: account ? { model, account } : { model },
         api: resolvedApi,
         state: targetState,
+        challenges,
         samples,
         provenance: provenanceList,
         analysis,

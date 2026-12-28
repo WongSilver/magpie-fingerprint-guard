@@ -4,6 +4,12 @@ import { getDataDir, writeFileAtomic } from "./config.js";
 
 const MAX_EVENTS = 500;
 const MAX_PROBES = 10;
+const DEFAULT_MAX_JOB_FILES = 80;
+
+export function isValidJobId(jobId) {
+  const s = String(jobId || "");
+  return /^[a-zA-Z0-9._-]{1,120}$/.test(s) && s !== "." && s !== ".." && !s.includes("..");
+}
 
 export function createInitialState() {
   return {
@@ -23,9 +29,11 @@ export function createInitialState() {
 }
 
 export class StateStore {
-  constructor(dataDir) {
+  constructor(dataDir, { maxJobFiles = DEFAULT_MAX_JOB_FILES } = {}) {
     this.dataDir = getDataDir(dataDir);
     this.filePath = path.join(this.dataDir, "state.json");
+    this.jobsDir = path.join(this.dataDir, "jobs");
+    this.maxJobFiles = Math.max(1, Number(maxJobFiles) || DEFAULT_MAX_JOB_FILES);
     this.state = this.load();
   }
 
@@ -94,5 +102,66 @@ export class StateStore {
     }
     this.save();
     return entry;
+  }
+
+  jobFilePath(jobId) {
+    if (!isValidJobId(jobId)) return "";
+    const resolved = path.resolve(this.jobsDir, `${jobId}.json`);
+    const prefix = path.resolve(this.jobsDir) + path.sep;
+    return resolved.startsWith(prefix) ? resolved : "";
+  }
+
+  saveJobDetail(record) {
+    if (!record || typeof record !== "object" || !isValidJobId(record.id)) return false;
+    const filePath = this.jobFilePath(record.id);
+    if (!filePath) return false;
+    try {
+      writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n");
+      this.pruneJobDetails();
+      return true;
+    } catch (err) {
+      console.warn(`[fingerprint-guard] Failed to save job detail ${record.id}: ${err?.message || err}`);
+      return false;
+    }
+  }
+
+  getJobDetail(jobId) {
+    const filePath = this.jobFilePath(jobId);
+    if (!filePath) return null;
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      return JSON.parse(fs.readFileSync(filePath, "utf8"));
+    } catch (err) {
+      console.warn(`[fingerprint-guard] Failed to read job detail ${jobId}: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  pruneJobDetails() {
+    try {
+      if (!fs.existsSync(this.jobsDir)) return;
+      const entries = [];
+      for (const name of fs.readdirSync(this.jobsDir)) {
+        if (!name.endsWith(".json")) continue;
+        const full = path.join(this.jobsDir, name);
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) entries.push({ full, mtimeMs: st.mtimeMs, name });
+        } catch {
+          // ignore
+        }
+      }
+      if (entries.length <= this.maxJobFiles) return;
+      entries.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+      for (const old of entries.slice(this.maxJobFiles)) {
+        try {
+          fs.rmSync(old.full, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 }
