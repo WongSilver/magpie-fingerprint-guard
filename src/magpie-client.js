@@ -62,6 +62,7 @@ export class MagpieClient {
     this.fetch = fetchImpl;
     this.cookie = "";
     this.resolvedUrl = "";
+    this.authenticated = false;
     this.authPromise = null;
     this.quotaCacheTtlMs = quotaCacheTtlMs;
     this.quotaCache = null;
@@ -70,6 +71,7 @@ export class MagpieClient {
   invalidateAuth() {
     this.cookie = "";
     this.resolvedUrl = "";
+    this.authenticated = false;
     this.authPromise = null;
     this.quotaCache = null;
   }
@@ -128,7 +130,7 @@ export class MagpieClient {
   }
 
   async authenticate(force = false) {
-    if (!force && this.cookie && this.resolvedUrl) {
+    if (!force && this.authenticated && this.resolvedUrl) {
       return { url: this.resolvedUrl, cookie: this.cookie };
     }
     if (!force && this.authPromise) {
@@ -153,11 +155,13 @@ export class MagpieClient {
           if (cookie) {
             this.resolvedUrl = baseUrl;
             this.cookie = cookie;
+            this.authenticated = true;
             return { url: baseUrl, cookie };
           }
           if (res.status === 200 && !key) {
             this.resolvedUrl = baseUrl;
             this.cookie = "";
+            this.authenticated = true;
             return { url: baseUrl, cookie: "" };
           }
           lastError = new Error(`${baseUrl} 认证失败 (HTTP ${res.status})`);
@@ -201,6 +205,7 @@ export class MagpieClient {
       if (retryTransient) {
         this.cookie = "";
         this.resolvedUrl = "";
+        this.authenticated = false;
         await new Promise((r) => setTimeout(r, 250));
         return this.api(method, pathname, { body, retryAuth, retryTransient: false, timeoutMs });
       }
@@ -210,6 +215,7 @@ export class MagpieClient {
     if (res.status === 401 && retryAuth) {
       await res.body?.cancel?.().catch(() => {});
       this.cookie = "";
+      this.authenticated = false;
       return this.api(method, pathname, { body, retryAuth: false, retryTransient, timeoutMs });
     }
 

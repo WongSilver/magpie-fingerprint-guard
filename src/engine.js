@@ -3,7 +3,7 @@ import { stripProviderPrefix } from "./config.js";
 import { sleepAbortable } from "./local-detector.js";
 import { isQuotaExhausted } from "./magpie-client.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
-import { scanUsageSpeed } from "./speed-watch.js";
+import { scanUsageSpeedAsync } from "./speed-watch.js";
 
 export { stripProviderPrefix };
 
@@ -142,6 +142,7 @@ function getZonedDayAndHour(now = new Date()) {
       weekday: "short",
       hour: "2-digit",
       hour12: false,
+      hourCycle: "h23",
     }).formatToParts(now);
     const wd = parts.find((p) => p.type === "weekday")?.value || "";
     const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -167,6 +168,40 @@ export function isWithinScheduleWindow(scheduleCfg, now = new Date()) {
   return true;
 }
 
+export function computeNextPatrolTimeMs(
+  scheduleCfg,
+  lastPatrolAt,
+  nowMs = Date.now(),
+  { minDelayMs = 15000, overdueDelayMs = 60000, overrideDelayMs = null } = {},
+) {
+  const intervalMs = Math.max(5, Number(scheduleCfg?.intervalMinutes || 120)) * 60 * 1000;
+  let targetMs;
+  if (overrideDelayMs !== null && Number.isFinite(Number(overrideDelayMs))) {
+    targetMs = nowMs + Math.max(minDelayMs, Number(overrideDelayMs));
+  } else {
+    const last = lastPatrolAt ? Date.parse(lastPatrolAt) : NaN;
+    if (Number.isFinite(last)) {
+      const elapsed = nowMs - last;
+      targetMs = elapsed >= intervalMs ? nowMs + overdueDelayMs : nowMs + Math.max(minDelayMs, intervalMs - elapsed);
+    } else {
+      targetMs = nowMs + intervalMs;
+    }
+  }
+
+  if (isWithinScheduleWindow(scheduleCfg, new Date(targetMs))) {
+    return targetMs;
+  }
+
+  // Advance in 30-min steps (handles half-hour timezones too) to the start of the next eligible window.
+  const stepMs = 30 * 60 * 1000;
+  let probe = Math.floor(targetMs / stepMs) * stepMs + stepMs + 5000;
+  for (let i = 0; i < 8 * 48; i++) {
+    if (isWithinScheduleWindow(scheduleCfg, new Date(probe))) return probe;
+    probe += stepMs;
+  }
+  return nowMs + intervalMs;
+}
+
 function getBeijingHour(now = new Date()) {
   return getZonedDayAndHour(now).hour;
 }
@@ -186,7 +221,7 @@ export class GuardEngine extends EventEmitter {
     fpClient,
     magpieClient,
     notifyFn = dispatchNotifications,
-    scanSpeedFn = scanUsageSpeed,
+    scanSpeedFn = scanUsageSpeedAsync,
   }) {
     super();
     this.configStore = configStore;
@@ -198,6 +233,7 @@ export class GuardEngine extends EventEmitter {
 
     this.patrolTimer = null;
     this.nextPatrolAt = null;
+    this.gatewayOfflineStreak = 0;
     this.cooldownTimer = null;
     this.speedTimer = null;
     this.digestTimer = null;
@@ -209,8 +245,40 @@ export class GuardEngine extends EventEmitter {
     this.cooldownScanInFlight = false;
     this.pendingRechecks = new Map();
     this.runningTask = null;
+    this.pendingTaskCount = 0;
     this.queue = Promise.resolve();
     this.stopped = false;
+  }
+
+  isBusy() {
+    return Boolean(this.runningTask) || this.pendingTaskCount > 0;
+  }
+
+  resolveStateKey(provider, account, model) {
+    const exact = stateKey(provider, account, model);
+    if (Object.hasOwn(this.stateStore.state.accountStates, exact)) return exact;
+    const accLow = norm(account || "_default");
+    const modLow = norm(model);
+    for (const k of Object.keys(this.stateStore.state.accountStates)) {
+      const st = this.stateStore.state.accountStates[k];
+      if (st && st.provider === provider && norm(st.account || "_default") === accLow && norm(st.model) === modLow) {
+        return k;
+      }
+    }
+    return exact;
+  }
+
+  resolveFuseKey(provider, account) {
+    const exact = fuseKey(provider, account);
+    if (Object.hasOwn(this.stateStore.state.fusedAccounts, exact)) return exact;
+    const accLow = norm(account);
+    for (const k of Object.keys(this.stateStore.state.fusedAccounts)) {
+      const rec = this.stateStore.state.fusedAccounts[k];
+      if (rec && rec.provider === provider && norm(rec.account) === accLow) {
+        return k;
+      }
+    }
+    return exact;
   }
 
   recordCompletion({ type, level = "info", message }) {
@@ -336,7 +404,7 @@ export class GuardEngine extends EventEmitter {
     this.rescheduleAuxTimers();
   }
 
-  reschedulePatrol() {
+  reschedulePatrol({ overrideDelayMs = null } = {}) {
     if (this.patrolTimer) {
       clearTimeout(this.patrolTimer);
       this.patrolTimer = null;
@@ -348,19 +416,28 @@ export class GuardEngine extends EventEmitter {
       return;
     }
 
-    const intervalMs = cfg.schedule.intervalMinutes * 60 * 1000;
-    const last = this.stateStore.state.lastPatrolAt ? Date.parse(this.stateStore.state.lastPatrolAt) : NaN;
-    let delayMs = intervalMs;
-    if (Number.isFinite(last)) {
-      const elapsed = Date.now() - last;
-      delayMs = elapsed >= intervalMs ? 60 * 1000 : Math.max(15 * 1000, intervalMs - elapsed);
+    // Do not arm a duplicate timer while a patrol is actively running; its finally block will reschedule cleanly.
+    if (this.runningTask && (this.runningTask.type === "manual_patrol" || this.runningTask.type === "scheduled_patrol")) {
+      this.nextPatrolAt = null;
+      this.emitUpdate("schedule");
+      return;
     }
 
-    this.nextPatrolAt = new Date(Date.now() + delayMs).toISOString();
+    const nowMs = Date.now();
+    const targetMs = computeNextPatrolTimeMs(cfg.schedule, this.stateStore.state.lastPatrolAt, nowMs, { overrideDelayMs });
+    this.nextPatrolAt = new Date(targetMs).toISOString();
+
+    const maxStepMs = 6 * 60 * 60 * 1000;
+    const armDelayMs = Math.min(Math.max(1000, targetMs - nowMs), maxStepMs);
     this.patrolTimer = setTimeout(() => {
       this.patrolTimer = null;
+      if (this.stopped) return;
+      if (Date.now() + 5000 < targetMs) {
+        this.reschedulePatrol({ overrideDelayMs });
+        return;
+      }
       this.runScheduledPatrol().catch((err) => console.warn(`[fingerprint-guard] Scheduled patrol error: ${err?.message || err}`));
-    }, delayMs);
+    }, armDelayMs);
     if (typeof this.patrolTimer.unref === "function") this.patrolTimer.unref();
     this.emitUpdate("schedule");
   }
@@ -399,14 +476,16 @@ export class GuardEngine extends EventEmitter {
     }
   }
 
-  refreshSpeedMetricsOnly() {
+  async refreshSpeedMetricsOnly() {
     try {
       const cfg = this.configStore.get();
-      const { metrics } = this.scanSpeedFn({
-        spikePercent: cfg.speedWatch?.spikePercent ?? 25,
-        minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
-      });
-      this.latestSpeedMetrics = metrics || {};
+      const res = await Promise.resolve(
+        this.scanSpeedFn({
+          spikePercent: cfg.speedWatch?.spikePercent ?? 25,
+          minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
+        }),
+      );
+      this.latestSpeedMetrics = res?.metrics || {};
     } catch {
       // ignore
     }
@@ -415,10 +494,12 @@ export class GuardEngine extends EventEmitter {
   async runSpeedWatchScan({ manual = false } = {}) {
     const cfg = this.configStore.get();
     if (!manual && !cfg.speedWatch?.enabled) return { scanned: false, logFound: false, metricsCount: 0, triggered: [] };
-    const scanRes = this.scanSpeedFn({
-      spikePercent: cfg.speedWatch?.spikePercent ?? 25,
-      minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
-    });
+    const scanRes = await Promise.resolve(
+      this.scanSpeedFn({
+        spikePercent: cfg.speedWatch?.spikePercent ?? 25,
+        minRecentSamples: cfg.speedWatch?.minRecentSamples ?? 8,
+      }),
+    );
     const metrics = scanRes?.metrics || {};
     const anomalies = scanRes?.anomalies || [];
     const logFound = scanRes?.logFound !== false;
@@ -628,7 +709,7 @@ export class GuardEngine extends EventEmitter {
 
     const nowIso = new Date().toISOString();
     rec.lastCooldownCheckAt = nowIso;
-    const key = stateKey(item.provider, item.account, item.model);
+    const key = this.resolveStateKey(item.provider, item.account, item.model);
 
     if (evaluation.verdict === "ok") {
       const autoRestore = Boolean(cfg.cooldownRecheck?.autoRestore);
@@ -698,14 +779,22 @@ export class GuardEngine extends EventEmitter {
     }
 
     rec.recoveredReady = false;
-    this.updateAccountState(key, item, {
-      status: evaluation.verdict,
-      lastCheckedAt: nowIso,
-      lastPrediction: evaluation.prediction,
-      lastProbability: evaluation.probability,
-      lastJobId: evaluation.jobId,
-      lastReason: evaluation.reason,
-    });
+    const prevState = this.stateStore.state.accountStates[key] || {};
+    if (evaluation.verdict === "error" && prevState.status === "degraded") {
+      this.updateAccountState(key, item, {
+        lastCheckedAt: nowIso,
+        lastCheckError: evaluation.reason,
+      });
+    } else {
+      this.updateAccountState(key, item, {
+        status: evaluation.verdict,
+        lastCheckedAt: nowIso,
+        lastPrediction: evaluation.prediction,
+        lastProbability: evaluation.probability,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+      });
+    }
     this.stateStore.addEvent({
       type: evaluation.verdict === "error" ? "cooldown_check_error" : "cooldown_still_degraded",
       level: evaluation.verdict === "error" ? "warning" : "info",
@@ -833,19 +922,42 @@ export class GuardEngine extends EventEmitter {
   async runScheduledPatrol() {
     const cfg = this.configStore.get();
     if (!cfg.schedule.enabled || this.stopped) return;
+    let overrideDelayMs = null;
     try {
       if (!isWithinScheduleWindow(cfg.schedule, new Date())) {
-        this.stateStore.addEvent({ type: "patrol_skipped", level: "info", title: "定时巡检跳过（不在工作时段内）" });
+        this.gatewayOfflineStreak = 0;
+        if (this.stateStore.state.events[0]?.type !== "patrol_skipped") {
+          this.stateStore.addEvent({ type: "patrol_skipped", level: "info", title: "定时巡检跳过（不在工作时段内）" });
+        }
         return;
       }
-      await this.runPatrol({ trigger: "schedule" });
+      const intervalMs = Math.max(5, Number(cfg.schedule.intervalMinutes || 120)) * 60 * 1000;
+      const last = this.stateStore.state.lastPatrolAt ? Date.parse(this.stateStore.state.lastPatrolAt) : NaN;
+      if (Number.isFinite(last) && Date.now() - last < Math.min(intervalMs * 0.5, 5 * 60 * 1000)) {
+        return;
+      }
+      const res = await this.runPatrol({ trigger: "schedule" });
+      if (res?.skipped === "gateway_unavailable") {
+        this.gatewayOfflineStreak = Math.min(this.gatewayOfflineStreak + 1, 3);
+        overrideDelayMs = this.gatewayOfflineStreak * 5 * 60 * 1000;
+      } else {
+        this.gatewayOfflineStreak = 0;
+      }
     } finally {
-      this.reschedulePatrol();
+      this.reschedulePatrol({ overrideDelayMs });
     }
   }
 
   enqueue(fn) {
-    const p = this.queue.then(fn, fn);
+    this.pendingTaskCount++;
+    const run = async () => {
+      try {
+        return await fn();
+      } finally {
+        this.pendingTaskCount = Math.max(0, this.pendingTaskCount - 1);
+      }
+    };
+    const p = this.queue.then(run, run);
     this.queue = p.catch(() => {});
     return p;
   }
@@ -909,7 +1021,7 @@ export class GuardEngine extends EventEmitter {
     return items;
   }
 
-  async runPatrol({ trigger = "manual", skipHealthCheck = false } = {}) {
+  async runPatrol({ trigger = "manual", skipHealthCheck = false, preResolvedItems = null } = {}) {
     return this.enqueue(async () => {
       const cfg = this.configStore.get();
       const startedAt = Date.now();
@@ -932,7 +1044,7 @@ export class GuardEngine extends EventEmitter {
         }
       }
 
-      const items = await this.resolvePatrolItems(cfg);
+      const items = Array.isArray(preResolvedItems) ? preResolvedItems : await this.resolvePatrolItems(cfg);
       const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
       if (!items.length) {
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
@@ -1004,6 +1116,10 @@ export class GuardEngine extends EventEmitter {
           });
         }
         this.emitUpdate("patrol_done");
+        if (trigger !== "schedule" && !this.stopped) {
+          this.gatewayOfflineStreak = 0;
+          this.reschedulePatrol();
+        }
       }
       return summary;
     });
@@ -1255,7 +1371,16 @@ export class GuardEngine extends EventEmitter {
             if (subs.length > 0) {
               const pInfo = subs.find((p) => p.id === entry.provider);
               const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(entry.account));
-              if (!accInfo || !accInfo.enabled || isQuotaExhausted(accInfo)) return;
+              if (!accInfo || !accInfo.enabled || isQuotaExhausted(accInfo)) {
+                const sk = this.resolveStateKey(entry.provider, entry.account, entry.model);
+                const st = this.stateStore.state.accountStates[sk];
+                if (st) {
+                  st.recheckDueAt = null;
+                  if (st.status === "suspect") st.status = null;
+                  this.stateStore.save();
+                }
+                return;
+              }
               accountEnabled = true;
             }
           }
@@ -1335,7 +1460,7 @@ export class GuardEngine extends EventEmitter {
 
   async executeCheck(item, { phase = "primary", trigger = "manual", firstCheck = null, allowFuse = true, signal } = {}) {
     const cfg = this.configStore.get();
-    const key = stateKey(item.provider, item.account, item.model);
+    const key = this.resolveStateKey(item.provider, item.account, item.model);
 
     let evaluation;
     try {
@@ -1352,7 +1477,7 @@ export class GuardEngine extends EventEmitter {
     if (evaluation.verdict === "ok") {
       const wasSuspect = phase === "recheck";
       const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
-      const fk = item.account ? fuseKey(item.provider, item.account) : "";
+      const fk = item.account ? this.resolveFuseKey(item.provider, item.account) : "";
       if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
         this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
         this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
@@ -1407,15 +1532,25 @@ export class GuardEngine extends EventEmitter {
     }
 
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
-      this.updateAccountState(key, item, {
-        status: evaluation.verdict,
-        lastCheckedAt: nowIso,
-        lastPrediction: evaluation.prediction,
-        lastProbability: evaluation.probability,
-        lastJobId: evaluation.jobId,
-        lastReason: evaluation.reason,
-        recheckDueAt: null,
-      });
+      const keepDegradedOnDisabled =
+        evaluation.verdict === "error" && Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+      if (keepDegradedOnDisabled) {
+        this.updateAccountState(key, item, {
+          lastCheckedAt: nowIso,
+          lastCheckError: evaluation.reason,
+          recheckDueAt: null,
+        });
+      } else {
+        this.updateAccountState(key, item, {
+          status: evaluation.verdict,
+          lastCheckedAt: nowIso,
+          lastPrediction: evaluation.prediction,
+          lastProbability: evaluation.probability,
+          lastJobId: evaluation.jobId,
+          lastReason: evaluation.reason,
+          recheckDueAt: null,
+        });
+      }
       this.stateStore.addEvent({
         type: evaluation.verdict === "error" ? "check_error" : "check_uncertain",
         level: "warning",
@@ -1449,7 +1584,7 @@ export class GuardEngine extends EventEmitter {
     }
 
     if (Boolean(item.account) && item.accountEnabled === false) {
-      const fk = fuseKey(item.provider, item.account);
+      const fk = this.resolveFuseKey(item.provider, item.account);
       if (this.stateStore.state.fusedAccounts[fk]) {
         this.stateStore.state.fusedAccounts[fk].recoveredReady = false;
         this.stateStore.state.fusedAccounts[fk].lastCooldownCheckAt = nowIso;
@@ -1657,7 +1792,7 @@ export class GuardEngine extends EventEmitter {
 
       const durationText = hours > 0 ? `停用 ${hours} 小时后自动恢复` : "停用直到手动恢复";
       const shortAction = hours > 0 ? `已停 ${hours}h · 剩 ${enabledOthers.length} 个可用` : `已停用 · 剩 ${enabledOthers.length} 个可用`;
-      this.stateStore.state.fusedAccounts[fuseKey(item.provider, targetAcc.user)] = {
+      this.stateStore.state.fusedAccounts[this.resolveFuseKey(item.provider, targetAcc.user)] = {
         provider: item.provider,
         providerName: pInfo.name,
         agent: pInfo.agent,
@@ -1711,7 +1846,7 @@ export class GuardEngine extends EventEmitter {
     await this.magpieClient.enableAccount({ agent: agent || pInfo?.agent || provider, user: account });
 
     this.cancelPendingRechecksForAccount(provider, account);
-    const fk = fuseKey(provider, account);
+    const fk = this.resolveFuseKey(provider, account);
     if (this.stateStore.state.fusedAccounts[fk]) {
       this.stateStore.state.fusedAccounts[fk].restoredAt = new Date().toISOString();
       this.stateStore.state.fusedAccounts[fk].recoveredReady = false;

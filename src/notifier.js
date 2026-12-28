@@ -33,11 +33,14 @@ export function fmtBeijingTime(iso, { dateOnly = false } = {}) {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
+      hourCycle: "h23",
     }).formatToParts(new Date(iso || Date.now()));
     const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+    const hourNum = Number(get("hour"));
+    const hour = Number.isFinite(hourNum) ? String(hourNum % 24).padStart(2, "0") : get("hour");
     return dateOnly
       ? `${get("year")}-${get("month")}-${get("day")}`
-      : `${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+      : `${get("month")}-${get("day")} ${hour}:${get("minute")}`;
   } catch {
     return String(iso || "");
   }
@@ -311,10 +314,12 @@ export async function sendGenericWebhook(cfg, event, fetchImpl = globalThis.fetc
   if (cfg.headersJson) {
     try {
       const extra = JSON.parse(cfg.headersJson);
-      if (extra && typeof extra === "object") {
-        for (const [k, v] of Object.entries(extra)) {
-          if (typeof k === "string" && v !== undefined && v !== null) headers[k] = String(v);
-        }
+      if (!extra || typeof extra !== "object" || Array.isArray(extra)) {
+        throw new Error("必须为 JSON 对象（例如 {\"Authorization\":\"Bearer xxx\"}）");
+      }
+      for (const [k, v] of Object.entries(extra)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        if (typeof k === "string" && k.trim() && v !== undefined && v !== null) headers[k] = String(v);
       }
     } catch (err) {
       throw new Error(`通用 Webhook 自定义 Headers JSON 格式错误：${err.message}`);

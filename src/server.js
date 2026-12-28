@@ -33,14 +33,27 @@ function timingSafeEqualStr(a, b) {
   return ba.length > 0 && ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
-function readJsonBody(req, maxBytes = 128 * 1024) {
+function readJsonBody(req, maxBytes = 128 * 1024, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => {
+      done(Object.assign(new Error("Request body timeout"), { status: 408 }));
+      req.destroy();
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
     req.on("data", (c) => {
       total += c.length;
       if (total > maxBytes) {
-        reject(Object.assign(new Error("Request body too large"), { status: 413 }));
+        done(Object.assign(new Error("Request body too large"), { status: 413 }));
         req.destroy();
         return;
       }
@@ -48,14 +61,14 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
     });
     req.on("end", () => {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) return resolve({});
+      if (!raw) return done(null, {});
       try {
-        resolve(JSON.parse(raw));
+        done(null, JSON.parse(raw));
       } catch {
-        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
+        done(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => done(err));
   });
 }
 
@@ -147,6 +160,24 @@ function loadOrCreateAuthToken(dataDir) {
   return fresh;
 }
 
+const MAX_KNOWN_UI_ORIGINS = 8;
+const SSE_COALESCE_REASONS = new Set(["sample_progress", "patrol_progress"]);
+const MAX_SSE_BACKLOG_BYTES = 512 * 1024;
+const uiAssetCache = new Map();
+
+function readUiAsset(filePath, asUtf8 = false) {
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) return null;
+  const cached = uiAssetCache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return asUtf8 ? cached.text : cached.buf;
+  }
+  const buf = fs.readFileSync(filePath);
+  const text = asUtf8 ? buf.toString("utf8") : null;
+  uiAssetCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, buf, text: text ?? buf.toString("utf8") });
+  return asUtf8 ? uiAssetCache.get(filePath).text : buf;
+}
+
 export async function startGuardServer({
   port = DEFAULT_PORT,
   configStore,
@@ -160,9 +191,37 @@ export async function startGuardServer({
   const sseClients = new Set();
   const knownUiOrigins = new Set();
 
-  const onEngineUpdate = (evt) => {
-    const msg = `data: ${JSON.stringify({ type: "update", reason: evt.reason, runtime: engine.getRuntimeSnapshot() })}\n\n`;
-    for (const res of sseClients) {
+  const addKnownUiOrigin = (originStr) => {
+    if (knownUiOrigins.has(originStr)) {
+      knownUiOrigins.delete(originStr);
+    } else if (knownUiOrigins.size >= MAX_KNOWN_UI_ORIGINS) {
+      const oldest = knownUiOrigins.values().next().value;
+      if (oldest) knownUiOrigins.delete(oldest);
+    }
+    knownUiOrigins.add(originStr);
+  };
+
+  let sseFlushTimer = null;
+  let pendingSseReason = "";
+
+  const flushSse = (reason) => {
+    if (sseFlushTimer) {
+      clearTimeout(sseFlushTimer);
+      sseFlushTimer = null;
+    }
+    pendingSseReason = "";
+    if (sseClients.size === 0) return;
+    const msg = `data: ${JSON.stringify({ type: "update", reason, runtime: engine.getRuntimeSnapshot() })}\n\n`;
+    for (const res of [...sseClients]) {
+      if (res.destroyed || res.writableEnded || (res.writableLength || 0) > MAX_SSE_BACKLOG_BYTES) {
+        sseClients.delete(res);
+        try {
+          res.destroy();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
       try {
         res.write(msg);
       } catch {
@@ -170,26 +229,42 @@ export async function startGuardServer({
       }
     }
   };
+
+  const onEngineUpdate = (evt) => {
+    if (sseClients.size === 0) return;
+    const reason = evt?.reason || "state";
+    if (SSE_COALESCE_REASONS.has(reason)) {
+      pendingSseReason = reason;
+      if (!sseFlushTimer) {
+        sseFlushTimer = setTimeout(() => {
+          flushSse(pendingSseReason || reason);
+        }, 80);
+        if (typeof sseFlushTimer.unref === "function") sseFlushTimer.unref();
+      }
+      return;
+    }
+    flushSse(reason);
+  };
   engine.on("update", onEngineUpdate);
 
   let launchPending = false;
-  const ensureCanStartTask = async (res, corsHeaders) => {
-    if (engine.runningTask || launchPending) {
+  const withTaskStartLock = async (res, corsHeaders, launchFn) => {
+    if (engine.isBusy?.() || engine.runningTask || launchPending) {
       sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
-      return false;
+      return;
     }
     launchPending = true;
     try {
       const fpHealth = await fpClient.checkHealth();
       if (!fpHealth?.ok) {
         sendJson(res, 503, { error: fpHealth?.error || "无法连接 Magpie 本地网关，请检查网关状态" }, corsHeaders);
-        return false;
+        return;
       }
-      if (engine.runningTask) {
+      if (engine.isBusy?.() || engine.runningTask) {
         sendJson(res, 409, { error: "当前已有任务正在执行中，请稍候" }, corsHeaders);
-        return false;
+        return;
       }
-      return true;
+      await launchFn();
     } finally {
       launchPending = false;
     }
@@ -227,7 +302,7 @@ export async function startGuardServer({
         if (uiOrigin) {
           try {
             const u = new URL(uiOrigin);
-            if (["http:", "https:"].includes(u.protocol)) knownUiOrigins.add(u.origin);
+            if (["http:", "https:"].includes(u.protocol)) addKnownUiOrigin(u.origin);
           } catch {
             // ignore
           }
@@ -236,7 +311,7 @@ export async function startGuardServer({
         const lang = sanitizeLangParam(url.searchParams.get("lang") || "");
         const provider = sanitizeProviderParam(url.searchParams.get("provider") || "");
         const wall = url.searchParams.get("wall") === "1";
-        const rawHtml = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
+        const rawHtml = readUiAsset(path.join(UI_DIR, "index.html"), true);
         const bootScript = `<script>window.__GUARD_BOOT__=${safeJsonForScript({ token, version, theme, lang, provider, wall })};</script>`;
         const html = rawHtml.replace("__GUARD_VERSION__", `v${version}`).replace("</head>", `${bootScript}</head>`);
         res.writeHead(200, {
@@ -252,15 +327,18 @@ export async function startGuardServer({
       if (req.method === "GET" && /^\/[a-zA-Z0-9._-]+$/.test(pathname)) {
         const name = pathname.slice(1);
         const filePath = path.join(UI_DIR, name);
-        if (filePath.startsWith(UI_DIR + path.sep) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-          const ext = path.extname(name).toLowerCase();
-          res.writeHead(200, {
-            "Content-Type": MIME[ext] || "application/octet-stream",
-            "Cache-Control": "no-store",
-            ...corsHeaders,
-          });
-          res.end(fs.readFileSync(filePath));
-          return;
+        if (filePath.startsWith(UI_DIR + path.sep) && fs.existsSync(filePath)) {
+          const buf = readUiAsset(filePath, false);
+          if (buf) {
+            const ext = path.extname(name).toLowerCase();
+            res.writeHead(200, {
+              "Content-Type": MIME[ext] || "application/octet-stream",
+              "Cache-Control": "no-store",
+              ...corsHeaders,
+            });
+            res.end(buf);
+            return;
+          }
         }
       }
 
@@ -287,10 +365,14 @@ export async function startGuardServer({
               // ignore
             }
           }
+          req.setTimeout?.(0);
+          res.setTimeout?.(0);
+          req.socket?.setKeepAlive?.(true, 30000);
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-store",
             Connection: "keep-alive",
+            "X-Accel-Buffering": "no",
             ...corsHeaders,
           });
           res.write(`data: ${JSON.stringify({ type: "hello", runtime: engine.getRuntimeSnapshot() })}\n\n`);
@@ -360,7 +442,8 @@ export async function startGuardServer({
         }
 
         if (pathname === "/api/config" && req.method === "PUT") {
-          const prevConn = configStore.get()?.connection || {};
+          const prevCfg = configStore.get() || {};
+          const prevConn = prevCfg.connection || {};
           const saved = configStore.save(await readJsonBody(req));
           const nextConn = saved.connection || {};
           const gatewayChanged = prevConn.gatewayUrl !== nextConn.gatewayUrl || prevConn.gatewayApiKey !== nextConn.gatewayApiKey;
@@ -372,7 +455,21 @@ export async function startGuardServer({
           if (magpieWebChanged) {
             magpieClient.invalidateAuth?.();
           }
-          engine.rescheduleAll();
+          const scheduleChanged = JSON.stringify(prevCfg.schedule) !== JSON.stringify(saved.schedule);
+          const auxChanged =
+            JSON.stringify(prevCfg.cooldownRecheck) !== JSON.stringify(saved.cooldownRecheck) ||
+            JSON.stringify(prevCfg.speedWatch) !== JSON.stringify(saved.speedWatch) ||
+            JSON.stringify(prevCfg.digest) !== JSON.stringify(saved.digest) ||
+            JSON.stringify(prevCfg.bank) !== JSON.stringify(saved.bank);
+          if (scheduleChanged) {
+            engine.reschedulePatrol?.();
+          }
+          if (auxChanged) {
+            engine.rescheduleAuxTimers?.();
+          }
+          if (!scheduleChanged && !auxChanged && typeof engine.reschedulePatrol !== "function" && typeof engine.rescheduleAll === "function") {
+            engine.rescheduleAll();
+          }
           sendJson(res, 200, { ok: true, config: sanitizeConfigForUI(saved), nextPatrolAt: engine.nextPatrolAt }, corsHeaders);
           return;
         }
@@ -423,16 +520,20 @@ export async function startGuardServer({
             sendJson(res, 400, { error: "请先在「监控规则」中添加并启用至少 1 条监控模型" }, corsHeaders);
             return;
           }
-          if (!(await ensureCanStartTask(res, corsHeaders))) return;
-          if (typeof engine.resolvePatrolItems === "function") {
-            const items = await engine.resolvePatrolItems(cfg);
-            if (items.length === 0) {
-              sendJson(res, 400, { error: "当前监控规则下暂无可用在线账号（已熔断或额度耗尽账号会自动跳过）" }, corsHeaders);
-              return;
+          await withTaskStartLock(res, corsHeaders, async () => {
+            let preResolvedItems = null;
+            if (typeof engine.resolvePatrolItems === "function") {
+              preResolvedItems = await engine.resolvePatrolItems(cfg);
+              if (preResolvedItems.length === 0) {
+                sendJson(res, 400, { error: "当前监控规则下暂无可用在线账号（已熔断或额度耗尽账号会自动跳过）" }, corsHeaders);
+                return;
+              }
             }
-          }
-          engine.runPatrol({ trigger: "manual", skipHealthCheck: true }).catch((e) => console.warn(`[fingerprint-guard] Manual patrol error: ${e?.message || e}`));
-          sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+            engine
+              .runPatrol({ trigger: "manual", skipHealthCheck: true, preResolvedItems })
+              .catch((e) => console.warn(`[fingerprint-guard] Manual patrol error: ${e?.message || e}`));
+            sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          });
           return;
         }
 
@@ -447,16 +548,17 @@ export async function startGuardServer({
             sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
             return;
           }
-          if (!(await ensureCanStartTask(res, corsHeaders))) return;
-          engine
-            .runProbeOnly({
-              model: body.model.trim(),
-              account: body.account ? String(body.account).trim() : "",
-              api: body.api ? String(body.api).trim() : "auto",
-              skipHealthCheck: true,
-            })
-            .catch((e) => console.warn(`[fingerprint-guard] Quick probe error: ${e?.message || e}`));
-          sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          await withTaskStartLock(res, corsHeaders, () => {
+            engine
+              .runProbeOnly({
+                model: body.model.trim(),
+                account: body.account ? String(body.account).trim() : "",
+                api: body.api ? String(body.api).trim() : "auto",
+                skipHealthCheck: true,
+              })
+              .catch((e) => console.warn(`[fingerprint-guard] Quick probe error: ${e?.message || e}`));
+            sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          });
           return;
         }
 
@@ -472,18 +574,19 @@ export async function startGuardServer({
             sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
             return;
           }
-          if (!(await ensureCanStartTask(res, corsHeaders))) return;
-          const provider = body.provider || (String(body.model).includes("/") ? String(body.model).split("/")[0] : "");
-          engine
-            .runSingleCheckNow({
-              provider,
-              account: body.account || "",
-              model: String(body.model),
-              allowFuse: body.allowFuse !== false,
-              skipHealthCheck: true,
-            })
-            .catch((e) => console.warn(`[fingerprint-guard] Single check error: ${e?.message || e}`));
-          sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          await withTaskStartLock(res, corsHeaders, () => {
+            const provider = body.provider || (String(body.model).includes("/") ? String(body.model).split("/")[0] : "");
+            engine
+              .runSingleCheckNow({
+                provider,
+                account: body.account || "",
+                model: String(body.model),
+                allowFuse: body.allowFuse !== false,
+                skipHealthCheck: true,
+              })
+              .catch((e) => console.warn(`[fingerprint-guard] Single check error: ${e?.message || e}`));
+            sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+          });
           return;
         }
 
@@ -574,7 +677,7 @@ export async function startGuardServer({
 
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
-  server.requestTimeout = 300000;
+  server.requestTimeout = 0;
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -591,6 +694,10 @@ export async function startGuardServer({
     server,
     async close() {
       engine.off("update", onEngineUpdate);
+      if (sseFlushTimer) {
+        clearTimeout(sseFlushTimer);
+        sseFlushTimer = null;
+      }
       for (const r of sseClients) {
         try {
           r.end();

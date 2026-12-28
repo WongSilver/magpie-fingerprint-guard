@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { ConfigStore, MASKED_PLACEHOLDER, sanitizeConfigForUI } from "../src/config.js";
-import { GuardEngine, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
+import { GuardEngine, computeNextPatrolTimeMs, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
 import {
   LocalFingerprintDetector,
   SDK_VERSION,
@@ -18,9 +18,9 @@ import {
   verifyBankFileChecksum,
 } from "../src/local-detector.js";
 import { MagpieClient, isQuotaExhausted } from "../src/magpie-client.js";
-import { buildNotificationContent, dispatchNotifications, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
+import { buildNotificationContent, dispatchNotifications, fmtBeijingTime, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
 import { startGuardServer } from "../src/server.js";
-import { analyzeUsageTail } from "../src/speed-watch.js";
+import { analyzeUsageTail, scanUsageSpeedAsync } from "../src/speed-watch.js";
 import { StateStore } from "../src/storage.js";
 
 function makeTmpDir() {
@@ -1239,6 +1239,163 @@ describe("Schedule window, HTTP server, and persistence", () => {
         expect(fatalCalls).toBe(1);
       } finally {
         await fatalDet.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("hardening: smart schedule jump, task start lock, keyless auth cache, midnight time, and state preservation", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. computeNextPatrolTimeMs jumps directly to next work window instead of 60s spin loop
+      // 2026-12-25T14:05:00Z == Friday 22:05 Asia/Shanghai -> next weekday 08:00 is Monday 2026-12-28 08:00:05 CST (00:00:05Z)
+      const friNight = Date.parse("2026-12-25T14:05:00Z");
+      const nextMonMs = computeNextPatrolTimeMs(
+        { intervalMinutes: 120, workDaysOnly: true, onlyWorkHours: true, workStartHour: 8, workEndHour: 22 },
+        "2026-12-25T10:00:00Z",
+        friNight,
+      );
+      expect(nextMonMs - friNight).toBeGreaterThan(50 * 3600 * 1000);
+      expect(isWithinScheduleWindow({ workDaysOnly: true, onlyWorkHours: true, workStartHour: 8, workEndHour: 22 }, new Date(nextMonMs))).toBe(true);
+
+      // 2. fmtBeijingTime renders midnight as 00:05 (never 24:05) & webhook rejects JSON array headers
+      expect(fmtBeijingTime("2026-12-27T16:05:00Z")).toBe("12-28 00:05");
+      const badHdrRes = await dispatchNotifications(
+        { webhook: { enabled: true, url: "https://hook.example/a", headersJson: '["not-an-object"]' } },
+        { type: "test", at: new Date().toISOString() },
+        async () => new Response("ok", { status: 200 }),
+      );
+      expect(badHdrRes[0].ok).toBe(false);
+      expect(badHdrRes[0].error).toContain("必须为 JSON 对象");
+
+      // 3. Keyless local MagpieClient caches authentication instead of re-probing on every call
+      let keylessProbes = 0;
+      const keylessClient = new MagpieClient({
+        getConfig: () => ({ connection: { magpieWebUrl: "http://127.0.0.1:20800", magpieWebKey: "" } }),
+        fetchImpl: async () => {
+          keylessProbes++;
+          return new Response(JSON.stringify({ providers: [] }), { status: 200 });
+        },
+      });
+      await keylessClient.authenticate();
+      await keylessClient.authenticate();
+      await keylessClient.authenticate();
+      expect(keylessProbes).toBe(1);
+
+      // 4. StateStore prunes expired proxyRiskAlerts & speedTriggerCooldowns on save
+      const ss = new StateStore(dir);
+      ss.state.proxyRiskAlerts.old = { at: new Date(Date.now() - 48 * 3600 * 1000).toISOString(), count: 2 };
+      ss.state.proxyRiskAlerts.fresh = { at: new Date().toISOString(), count: 2 };
+      ss.state.speedTriggerCooldowns.old = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
+      ss.state.speedTriggerCooldowns.fresh = new Date().toISOString();
+      ss.save();
+      expect(ss.state.proxyRiskAlerts.old).toBeUndefined();
+      expect(ss.state.proxyRiskAlerts.fresh).toBeDefined();
+      expect(ss.state.speedTriggerCooldowns.old).toBeUndefined();
+      expect(ss.state.speedTriggerCooldowns.fresh).toBeDefined();
+
+      // 5. Async speed watch scans and caches by stat (mtimeMs, size)
+      const usagePath = path.join(dir, "usage.jsonl");
+      const nowMs = Date.now();
+      const lines = [];
+      for (let i = 0; i < 6; i++) {
+        lines.push(JSON.stringify({ t: new Date(nowMs - (i + 1) * 60000).toISOString(), status: 200, provider: "codex", providerAccount: "u@example.com", req: "codex/gpt-6.3-astra", out: 200, flow_ms: 2000 }));
+      }
+      fs.writeFileSync(usagePath, lines.join("\n") + "\n", "utf8");
+      const sw1 = await scanUsageSpeedAsync({ usageLogPath: usagePath, nowMs });
+      const sw2 = await scanUsageSpeedAsync({ usageLogPath: usagePath, nowMs });
+      expect(sw1.logFound).toBe(true);
+      expect(sw1.metrics["codex::u@example.com::gpt-6.3-astra"]?.recentMedianTps).toBe(100);
+      expect(sw2.metrics["codex::u@example.com::gpt-6.3-astra"]?.recentMedianTps).toBe(100);
+
+      // 6. Already-fused/disabled degraded account preserves degraded prediction on transient sample error
+      const cs = new ConfigStore(dir);
+      cs.save({
+        schedule: { enabled: false },
+        targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+      });
+      ss.state.accountStates["codex::fused@example.com::codex/gpt-6.3-astra"] = {
+        provider: "codex",
+        account: "fused@example.com",
+        model: "codex/gpt-6.3-astra",
+        status: "degraded",
+        lastPrediction: "gpt-5.6-luna",
+        lastProbability: 0.999,
+      };
+      ss.save();
+
+      let resolveCalls = 0;
+      let reschedulePatrolCalls = 0;
+      let rescheduleAuxCalls = 0;
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: {
+          handlesSampleRetries: true,
+          checkHealth: async () => ({ ok: true }),
+          getModelsAndAccounts: async () => ({ models: [] }),
+          runSingleDetection: async () => {
+            await new Promise((r) => setTimeout(r, 40));
+            return makeJob({ id: "j-err", state: "failed", targetState: "failed", decision: null });
+          },
+        },
+        magpieClient: {
+          checkHealth: async () => ({ ok: true }),
+          getSubscriptionProviders: async () => {
+            resolveCalls++;
+            return [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "ok@example.com", enabled: true }] }];
+          },
+        },
+        notifyFn: async () => [],
+      });
+      const errOut = await eng.executeCheck(
+        { rule: { allowedPredictions: [] }, provider: "codex", providerName: "ChatGPT", agent: "codex", account: "fused@example.com", accountEnabled: false, model: "codex/gpt-6.3-astra" },
+        { phase: "primary", trigger: "manual_single" },
+      );
+      expect(errOut.status).toBe("error");
+      expect(ss.state.accountStates["codex::fused@example.com::codex/gpt-6.3-astra"].status).toBe("degraded");
+      expect(ss.state.accountStates["codex::fused@example.com::codex/gpt-6.3-astra"].lastPrediction).toBe("gpt-5.6-luna");
+
+      // 7. Server atomic task lock prevents concurrent double patrols, resolves items once, and UI-only config edits don't reset timers
+      const origReschedPatrol = eng.reschedulePatrol.bind(eng);
+      const origReschedAux = eng.rescheduleAuxTimers.bind(eng);
+      eng.reschedulePatrol = (...a) => { reschedulePatrolCalls++; return origReschedPatrol(...a); };
+      eng.rescheduleAuxTimers = (...a) => { rescheduleAuxCalls++; return origReschedAux(...a); };
+
+      const srv = await startGuardServer({
+        port: 0,
+        configStore: cs,
+        stateStore: ss,
+        fpClient: eng.fpClient,
+        magpieClient: eng.magpieClient,
+        engine: eng,
+      });
+      try {
+        const authHeaders = { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" };
+        // Toggling maskAccounts should NOT reset patrol or aux timers
+        const rMask = await fetch(`http://127.0.0.1:${srv.port}/api/config`, {
+          method: "PUT",
+          headers: authHeaders,
+          body: JSON.stringify({ maskAccounts: true }),
+        });
+        expect(rMask.status).toBe(200);
+        expect(reschedulePatrolCalls).toBe(0);
+        expect(rescheduleAuxCalls).toBe(0);
+
+        // Two simultaneous POST /api/patrol/run -> strictly 1x 202 + 1x 409, and resolvePatrolItems called only once
+        resolveCalls = 0;
+        const [p1, p2] = await Promise.all([
+          fetch(`http://127.0.0.1:${srv.port}/api/patrol/run`, { method: "POST", headers: authHeaders }),
+          fetch(`http://127.0.0.1:${srv.port}/api/patrol/run`, { method: "POST", headers: authHeaders }),
+        ]);
+        const statuses = [p1.status, p2.status].sort((a, b) => a - b);
+        expect(statuses).toEqual([202, 409]);
+        await eng.queue;
+        expect(resolveCalls).toBe(1);
+      } finally {
+        eng.stop();
+        await srv.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

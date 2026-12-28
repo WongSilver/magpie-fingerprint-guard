@@ -242,7 +242,7 @@ class ScopedGatewayProxy {
           res.end(JSON.stringify({ error: { message: err?.message || String(err) } }));
         } else {
           try {
-            res.end();
+            res.destroy(err instanceof Error ? err : undefined);
           } catch {
             // ignore
           }
@@ -375,14 +375,17 @@ class ScopedGatewayProxy {
       if (respProvider) entry.provenance.provider = respProvider;
       if (respModel) {
         entry.provenance.model = respModel;
-        const expectedProv = entry.model.includes("/") ? entry.model.split("/")[0] : "";
-        const expectedBare = stripProviderPrefix(entry.model);
-        const fullFromHeaders = respProvider && !respModel.includes("/") ? `${respProvider}/${respModel}` : respModel;
+        const expModelLow = entry.model.toLowerCase();
+        const expectedProv = expModelLow.includes("/") ? expModelLow.split("/")[0] : "";
+        const expectedBare = stripProviderPrefix(expModelLow);
+        const respModelLow = respModel.trim().toLowerCase();
+        const respProvLow = (respProvider || "").trim().toLowerCase();
+        const fullFromHeaders = respProvLow && !respModelLow.includes("/") ? `${respProvLow}/${respModelLow}` : respModelLow;
         if (
-          respModel !== entry.model &&
-          respModel !== expectedBare &&
-          fullFromHeaders !== entry.model &&
-          !(expectedProv && respProvider && expectedProv === respProvider && respModel === expectedBare)
+          respModelLow !== expModelLow &&
+          respModelLow !== expectedBare &&
+          fullFromHeaders !== expModelLow &&
+          !(expectedProv && respProvLow && expectedProv === respProvLow && respModelLow === expectedBare)
         ) {
           entry.provenance.mismatch = true;
         }
@@ -395,10 +398,19 @@ class ScopedGatewayProxy {
         const reader = upstreamRes.body.getReader();
         const streamIdleMs = 45000;
         let idleTimer = null;
+        let idleTimedOut = false;
         const armIdle = () => {
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
+            idleTimedOut = true;
             upstreamAbort.abort(new Error("上游流式响应空闲超时 (45s)"));
+            if (!res.destroyed) {
+              try {
+                res.destroy(new Error("上游流式响应空闲超时 (45s)"));
+              } catch {
+                // ignore
+              }
+            }
           }, streamIdleMs);
           if (typeof idleTimer.unref === "function") idleTimer.unref();
         };
@@ -422,8 +434,9 @@ class ScopedGatewayProxy {
           }
           reader.releaseLock();
         }
+        if (idleTimedOut) return;
       }
-      if (!res.writableEnded) res.end();
+      if (!res.destroyed && !res.writableEnded) res.end();
     } finally {
       entry.signal?.removeEventListener("abort", onParentAbort);
       res.off("close", onResClose);
@@ -940,8 +953,10 @@ export class LocalFingerprintDetector {
       const route = routeData?.route ?? routeData;
       if (typeof route?.model === "string" && route.model) {
         provenance.model ??= route.model;
-        const reqBare = stripProviderPrefix(provenance.requestedModel);
-        if (route.model !== provenance.requestedModel && route.model !== reqBare) {
+        const routeModelLow = route.model.trim().toLowerCase();
+        const reqFullLow = provenance.requestedModel.toLowerCase();
+        const reqBareLow = stripProviderPrefix(reqFullLow);
+        if (routeModelLow !== reqFullLow && routeModelLow !== reqBareLow) {
           provenance.mismatch = true;
         }
       }
@@ -1075,7 +1090,9 @@ export class LocalFingerprintDetector {
             },
             ch,
           );
-          await this.lookupRouteProvenance(routeEntry.provenance);
+          if (!combinedSignal.aborted && (sample.state === "complete" || sample.state === "truncated")) {
+            await this.lookupRouteProvenance(routeEntry.provenance);
+          }
           lastSample = sample;
           lastProv = { ...routeEntry.provenance };
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;

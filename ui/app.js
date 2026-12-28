@@ -31,6 +31,8 @@
   let probePrefsLoaded = false;
   let isDraggingAccounts = false;
   let pendingAccountsRender = false;
+  let maskReqSeq = 0;
+  let orderReqSeq = 0;
 
   function loadProbePrefs() {
     try {
@@ -248,6 +250,36 @@
     showToast(comp.message, kind);
   }
 
+  function formatProbeStepHint(running) {
+    const sp = running?.sampleProgress;
+    const elapsed = fmtElapsed(running?.startedAt);
+    const base = running?.cancelling
+      ? tr("正在取消本次校验，请稍候…", "Cancelling probe…")
+      : sp
+        ? tr(
+            `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? ` · 已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`,
+            `Sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retrying)" : sp.completedSamples > 0 ? ` · ${sp.completedSamples}/${sp.totalSamples} done` : ""}`,
+          )
+        : tr("正在初始化 3 轮数字指纹采样…", "Initializing 3 fingerprint samples…");
+    return elapsed ? `${base} · ${tr("已耗时 ", "Elapsed ")}${elapsed}` : base;
+  }
+
+  function updateProbeLiveInPlace() {
+    const running = state.runtime?.running;
+    if (running?.type !== "probe_only") return;
+    const stepEl = $("#probe-live-step");
+    if (!stepEl) {
+      renderProbe();
+      return;
+    }
+    stepEl.textContent = formatProbeStepHint(running);
+    const cancelBtn = $("#probe-result [data-cancel-probe]");
+    if (cancelBtn && cancelBtn.dataset.busy !== "1") {
+      cancelBtn.disabled = Boolean(running.cancelling);
+      cancelBtn.textContent = running.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消校验", "Cancel");
+    }
+  }
+
   function syncElapsedTicker() {
     const isRunning = Boolean(state.runtime?.running);
     if (isRunning && !runningElapsedTimer) {
@@ -257,8 +289,9 @@
           runningElapsedTimer = null;
           return;
         }
+        if (document.hidden) return;
         renderRunningBanner();
-        if (state.runtime.running.type === "probe_only") renderProbe();
+        if (state.runtime.running.type === "probe_only") updateProbeLiveInPlace();
       }, 1000);
     } else if (!isRunning && runningElapsedTimer) {
       clearInterval(runningElapsedTimer);
@@ -392,7 +425,20 @@
             state.runtime = msg.runtime;
             maybeToastCompletion(msg.runtime, !bootstrapLoadedOnce);
             const nowRunning = Boolean(state.runtime?.running);
-            renderRuntimeViews();
+            if (msg.reason === "sample_progress" && prevRunning && nowRunning) {
+              renderRunningBanner();
+              if (state.runtime.running?.type === "probe_only") updateProbeLiveInPlace();
+            } else if (msg.reason === "patrol_progress" && prevRunning && nowRunning) {
+              renderRunningBanner();
+              renderKpis();
+              renderAccounts();
+              renderEvents();
+            } else if (msg.reason === "bank_updated") {
+              renderHealth();
+              renderEvents();
+            } else {
+              renderRuntimeViews();
+            }
             if (prevRunning && !nowRunning) {
               loadBootstrap(true).catch(() => {});
             }
@@ -724,6 +770,17 @@
     return false;
   }
 
+  function findFusedInfo(fusedMap, provider, account) {
+    const exact = fusedMap[`${provider}::${account}`];
+    if (exact) return exact;
+    const accLow = String(account || "").toLowerCase();
+    return (
+      Object.values(fusedMap || {}).find(
+        (f) => f && f.provider === provider && String(f.account || "").toLowerCase() === accLow,
+      ) || null
+    );
+  }
+
   function renderAccounts() {
     if (isDraggingAccounts) {
       pendingAccountsRender = true;
@@ -749,7 +806,7 @@
           .filter((s) => s.provider === p.id && String(s.account || "").toLowerCase() === String(acc.user).toLowerCase())
           .sort((a, b) => String(b.lastCheckedAt || "").localeCompare(String(a.lastCheckedAt || "")));
         const latest = matchingStates[0] || null;
-        const fuseInfo = fusedMap[`${p.id}::${acc.user}`];
+        const fuseInfo = findFusedInfo(fusedMap, p.id, acc.user);
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
         const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
         const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
@@ -770,7 +827,7 @@
           primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
         } else if (isQuotaZero) {
           primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
-        } else if (!latest) {
+        } else if (!latest || !latest.status) {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
         } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
@@ -1255,22 +1312,12 @@
 
     if (clearBtn) clearBtn.classList.toggle("hidden", allProbes.length === 0 || isProbing);
 
-    const sp = running?.sampleProgress;
-    const elapsed = isProbing ? fmtElapsed(running?.startedAt) : "";
-    const stepHint = running?.cancelling
-      ? tr("正在取消本次校验，请稍候…", "Cancelling probe…")
-      : sp
-        ? tr(
-            `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（瞬时重试中）" : sp.completedSamples > 0 ? ` · 已完成 ${sp.completedSamples}/${sp.totalSamples}` : ""}`,
-            `Sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retrying)" : sp.completedSamples > 0 ? ` · ${sp.completedSamples}/${sp.totalSamples} done` : ""}`,
-          )
-        : tr("正在初始化 3 轮数字指纹采样…", "Initializing 3 fingerprint samples…");
     const liveHtml = isProbing
       ? `<div class="probe-live">
           <div>
             <strong>⏳ ${esc(tr("正在校验 ", "Probing "))}<span class="mono">${esc(running.current?.model || "")}</span></strong>
             ${running.current?.account ? `<span class="muted small"> · ${esc(maskAccount(running.current.account))}</span>` : ""}
-            <div class="muted small" style="margin-top:3px;">${esc(stepHint)}${elapsed ? ` · ${esc(tr("已耗时 ", "Elapsed "))}${esc(elapsed)}` : ""}</div>
+            <div id="probe-live-step" class="muted small" style="margin-top:3px;">${esc(formatProbeStepHint(running))}</div>
           </div>
           <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${esc(running?.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消校验", "Cancel"))}</button>
         </div>`
@@ -1547,14 +1594,17 @@
 
         if (changed) {
           const prevOrder = state.config?.accountOrder || [];
+          const reqSeq = ++orderReqSeq;
           if (state.config) state.config.accountOrder = nextKeys;
           renderProbeAccountsDropdown();
           api("config", { method: "PUT", body: { accountOrder: nextKeys } })
             .then((res) => {
+              if (reqSeq !== orderReqSeq) return;
               if (res?.config) state.config = res.config;
               showToast(tr("账号排序已保存", "Order saved"), "ok");
             })
             .catch((err) => {
+              if (reqSeq !== orderReqSeq) return;
               if (state.config) state.config.accountOrder = prevOrder;
               renderAccounts();
               renderProbeAccountsDropdown();
@@ -1584,14 +1634,17 @@
       if (!state.config) return;
       const prev = isMaskEnabled();
       const next = !prev;
+      const reqSeq = ++maskReqSeq;
       state.config.maskAccounts = next;
       renderAll(false);
       api("config", { method: "PUT", body: { maskAccounts: next } })
         .then((res) => {
+          if (reqSeq !== maskReqSeq) return;
           if (res?.config) state.config = res.config;
           renderMaskButton();
         })
         .catch((err) => {
+          if (reqSeq !== maskReqSeq) return;
           state.config.maskAccounts = prev;
           renderAll(false);
           showToast(err.message, "err");
@@ -2165,7 +2218,7 @@
     }
   });
   setInterval(() => {
-    if (state.config && state.runtime) {
+    if (!document.hidden && state.config && state.runtime) {
       renderKpis();
       renderRecheckQueue();
     }

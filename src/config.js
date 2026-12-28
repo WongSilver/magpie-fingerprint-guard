@@ -20,15 +20,26 @@ export function stripProviderPrefix(modelId) {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+let atomicTmpSeq = 0;
+
 export function writeFileAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, { mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`;
   try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // chmod is a no-op on Windows
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // chmod is a no-op on Windows
+    }
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
   }
 }
 
@@ -205,13 +216,7 @@ export function normalizeConfig(input, existing = null) {
         .map((t, idx) => {
           const model = t.model.trim();
           const provider = String(t.provider || (model.includes("/") ? model.split("/")[0] : "")).trim();
-          const accountOrder = Array.isArray(src.accountOrder)
-    ? [...new Set(src.accountOrder.map((x) => String(x || "").trim().slice(0, 200)).filter(Boolean))].slice(0, 500)
-    : Array.isArray(prev.accountOrder)
-      ? prev.accountOrder
-      : [];
-
-  return {
+          return {
             id: String(t.id || `rule-${idx + 1}-${Date.now().toString(36)}`).slice(0, 80),
             enabled: t.enabled !== false,
             provider,

@@ -51,6 +51,20 @@ export class StateStore {
     return createInitialState();
   }
 
+  pruneExpired() {
+    const now = Date.now();
+    const riskCutoff = now - 24 * 60 * 60 * 1000;
+    for (const [k, v] of Object.entries(this.state.proxyRiskAlerts || {})) {
+      const t = Date.parse(v?.at || "");
+      if (!Number.isFinite(t) || t < riskCutoff) delete this.state.proxyRiskAlerts[k];
+    }
+    const speedCutoff = now - 48 * 60 * 60 * 1000;
+    for (const [k, iso] of Object.entries(this.state.speedTriggerCooldowns || {})) {
+      const t = Date.parse(iso || "");
+      if (!Number.isFinite(t) || t < speedCutoff) delete this.state.speedTriggerCooldowns[k];
+    }
+  }
+
   save() {
     if (this.state.events.length > MAX_EVENTS) {
       this.state.events = this.state.events.slice(0, MAX_EVENTS);
@@ -58,7 +72,14 @@ export class StateStore {
     if (Array.isArray(this.state.probeHistory) && this.state.probeHistory.length > MAX_PROBES) {
       this.state.probeHistory = this.state.probeHistory.slice(0, MAX_PROBES);
     }
-    writeFileAtomic(this.filePath, JSON.stringify(this.state, null, 2) + "\n");
+    this.pruneExpired();
+    try {
+      writeFileAtomic(this.filePath, JSON.stringify(this.state, null, 2) + "\n");
+      return true;
+    } catch (err) {
+      console.warn(`[fingerprint-guard] Failed to save state: ${err?.message || err}`);
+      return false;
+    }
   }
 
   addEvent(event) {

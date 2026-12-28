@@ -1,7 +1,11 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { stripProviderPrefix } from "./config.js";
+
+const DEFAULT_TAIL_MAX_BYTES = 4 * 1024 * 1024;
+let parsedTailCache = null;
 
 export function defaultUsageLogPath() {
   return process.env.MAGPIE_USAGE_LOG || path.join(os.homedir(), ".config", "magpie", "usage.jsonl");
@@ -14,30 +18,87 @@ export function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-export function readTailLines(filePath, maxBytes = 4 * 1024 * 1024) {
+function splitTailBuffer(buf, start) {
+  const lines = buf.toString("utf8").split("\n");
+  if (start > 0 && lines.length > 0) lines.shift();
+  return lines.filter((l) => l.trim().length > 0);
+}
+
+export function readTailLines(filePath, maxBytes = DEFAULT_TAIL_MAX_BYTES) {
   try {
     if (!fs.existsSync(filePath)) return [];
     const stat = fs.statSync(filePath);
     if (stat.size === 0) return [];
     const readSize = Math.min(stat.size, maxBytes);
     const start = stat.size - readSize;
-    const buf = Buffer.alloc(readSize);
+    const buf = Buffer.allocUnsafe(readSize);
     const fd = fs.openSync(filePath, "r");
     try {
-      fs.readSync(fd, buf, 0, readSize, start);
+      const bytesRead = fs.readSync(fd, buf, 0, readSize, start);
+      return splitTailBuffer(bytesRead < readSize ? buf.subarray(0, bytesRead) : buf, start);
     } finally {
       fs.closeSync(fd);
     }
-    const lines = buf.toString("utf8").split("\n");
-    if (start > 0 && lines.length > 0) lines.shift();
-    return lines.filter((l) => l.trim().length > 0);
   } catch {
     return [];
   }
 }
 
-export function analyzeUsageTail(
-  lines,
+export async function readTailLinesAsync(filePath, maxBytes = DEFAULT_TAIL_MAX_BYTES) {
+  try {
+    const fh = await fsp.open(filePath, "r");
+    try {
+      const stat = await fh.stat();
+      if (stat.size === 0) return [];
+      const readSize = Math.min(stat.size, maxBytes);
+      const start = stat.size - readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      const { bytesRead } = await fh.read(buf, 0, readSize, start);
+      return splitTailBuffer(bytesRead < readSize ? buf.subarray(0, bytesRead) : buf, start);
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
+function parseUsageLines(lines) {
+  const records = [];
+  for (const line of lines || []) {
+    if (!line || !line.includes("200")) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!rec || rec.status !== 200) continue;
+    const tMs = Date.parse(rec.t || "");
+    if (!Number.isFinite(tMs)) continue;
+    const provider = String(rec.provider || "").trim();
+    const account = String(rec.providerAccount || "").trim();
+    const modelBase = stripProviderPrefix(rec.req || rec.model || "");
+    if (!provider || !account || !modelBase) continue;
+    const outTokens = Number(rec.out || 0);
+    const flowMs = Number(rec.flow_ms || 0) || Math.max(0, Number(rec.ms || 0) - Number(rec.ttft_ms || 0));
+    const tps = outTokens >= 40 && flowMs >= 300 ? (outTokens * 1000) / flowMs : null;
+    records.push({
+      tMs,
+      provider,
+      account,
+      accLower: account.toLowerCase(),
+      modelBase,
+      modelLower: modelBase.toLowerCase(),
+      served: stripProviderPrefix(rec.served || ""),
+      tps: tps !== null && tps > 1 && tps < 600 ? tps : null,
+    });
+  }
+  return records;
+}
+
+function analyzeParsedRecords(
+  records,
   {
     nowMs = Date.now(),
     recentWindowMs = 45 * 60 * 1000,
@@ -51,31 +112,15 @@ export function analyzeUsageTail(
   const buckets = new Map();
   const peerRecent = new Map();
 
-  for (const line of lines || []) {
-    if (!line || !line.includes("200")) continue;
-    let rec;
-    try {
-      rec = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!rec || rec.status !== 200) continue;
-    const tMs = Date.parse(rec.t || "");
-    if (!Number.isFinite(tMs) || tMs < baselineCutoff) continue;
+  for (const rec of records || []) {
+    if (rec.tMs < baselineCutoff) continue;
 
-    const provider = String(rec.provider || "").trim();
-    const account = String(rec.providerAccount || "").trim();
-    const modelBase = stripProviderPrefix(rec.req || rec.model || "");
-    if (!provider || !account || !modelBase) continue;
-
-    const accLower = account.toLowerCase();
-    const modelLower = modelBase.toLowerCase();
-    const key = `${provider}::${accLower}::${modelLower}`;
+    const key = `${rec.provider}::${rec.accLower}::${rec.modelLower}`;
     if (!buckets.has(key)) {
       buckets.set(key, {
-        provider,
-        account,
-        modelBase,
+        provider: rec.provider,
+        account: rec.account,
+        modelBase: rec.modelBase,
         recentTps: [],
         baselineTps: [],
         recentMoved: 0,
@@ -84,30 +129,24 @@ export function analyzeUsageTail(
       });
     }
     const b = buckets.get(key);
-    if (tMs > b.lastAtMs) b.lastAtMs = tMs;
+    if (rec.tMs > b.lastAtMs) b.lastAtMs = rec.tMs;
 
-    const isRecent = tMs >= recentCutoff;
-    const served = stripProviderPrefix(rec.served || "");
-    if (isRecent && served && served.toLowerCase() !== modelLower) {
+    const isRecent = rec.tMs >= recentCutoff;
+    if (isRecent && rec.served && rec.served.toLowerCase() !== rec.modelLower) {
       b.recentMoved++;
-      b.movedTo = served;
+      b.movedTo = rec.served;
     }
 
-    const outTokens = Number(rec.out || 0);
-    const flowMs = Number(rec.flow_ms || 0) || Math.max(0, Number(rec.ms || 0) - Number(rec.ttft_ms || 0));
-    if (outTokens >= 40 && flowMs >= 300) {
-      const tps = (outTokens * 1000) / flowMs;
-      if (tps > 1 && tps < 600) {
-        if (isRecent) {
-          b.recentTps.push(tps);
-          const pk = `${provider}::${modelLower}`;
-          if (!peerRecent.has(pk)) peerRecent.set(pk, new Map());
-          const accMap = peerRecent.get(pk);
-          if (!accMap.has(accLower)) accMap.set(accLower, []);
-          accMap.get(accLower).push(tps);
-        } else {
-          b.baselineTps.push(tps);
-        }
+    if (rec.tps !== null) {
+      if (isRecent) {
+        b.recentTps.push(rec.tps);
+        const pk = `${rec.provider}::${rec.modelLower}`;
+        if (!peerRecent.has(pk)) peerRecent.set(pk, new Map());
+        const accMap = peerRecent.get(pk);
+        if (!accMap.has(rec.accLower)) accMap.set(rec.accLower, []);
+        accMap.get(rec.accLower).push(rec.tps);
+      } else {
+        b.baselineTps.push(rec.tps);
       }
     }
   }
@@ -166,9 +205,56 @@ export function analyzeUsageTail(
   return { metrics, anomalies };
 }
 
+export function analyzeUsageTail(lines, options = {}) {
+  return analyzeParsedRecords(parseUsageLines(lines), options);
+}
+
 export function scanUsageSpeed(options = {}) {
   const filePath = options.usageLogPath || defaultUsageLogPath();
-  const logFound = fs.existsSync(filePath);
-  const lines = logFound ? readTailLines(filePath, options.maxBytes) : [];
-  return { logFound, ...analyzeUsageTail(lines, options) };
+  const maxBytes = options.maxBytes ?? DEFAULT_TAIL_MAX_BYTES;
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { logFound: false, metrics: {}, anomalies: [] };
+  }
+  let records;
+  if (
+    parsedTailCache &&
+    parsedTailCache.filePath === filePath &&
+    parsedTailCache.mtimeMs === stat.mtimeMs &&
+    parsedTailCache.size === stat.size &&
+    parsedTailCache.maxBytes === maxBytes
+  ) {
+    records = parsedTailCache.records;
+  } else {
+    records = parseUsageLines(readTailLines(filePath, maxBytes));
+    parsedTailCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, maxBytes, records };
+  }
+  return { logFound: true, ...analyzeParsedRecords(records, options) };
+}
+
+export async function scanUsageSpeedAsync(options = {}) {
+  const filePath = options.usageLogPath || defaultUsageLogPath();
+  const maxBytes = options.maxBytes ?? DEFAULT_TAIL_MAX_BYTES;
+  let stat;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch {
+    return { logFound: false, metrics: {}, anomalies: [] };
+  }
+  let records;
+  if (
+    parsedTailCache &&
+    parsedTailCache.filePath === filePath &&
+    parsedTailCache.mtimeMs === stat.mtimeMs &&
+    parsedTailCache.size === stat.size &&
+    parsedTailCache.maxBytes === maxBytes
+  ) {
+    records = parsedTailCache.records;
+  } else {
+    records = parseUsageLines(await readTailLinesAsync(filePath, maxBytes));
+    parsedTailCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, maxBytes, records };
+  }
+  return { logFound: true, ...analyzeParsedRecords(records, options) };
 }

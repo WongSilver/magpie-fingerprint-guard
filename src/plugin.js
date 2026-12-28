@@ -80,6 +80,12 @@ export async function startGuardService(options = {}) {
       srv = started;
       engine = eng;
       detector = det;
+      started.server.once("close", () => {
+        if (!closed && srv === started) {
+          srv = null;
+          scheduleRecovery();
+        }
+      });
       engine.start();
     } catch (err) {
       eng.stop();
@@ -102,9 +108,8 @@ export async function startGuardService(options = {}) {
 
   let recoveryTimer = null;
   const scheduleRecovery = () => {
-    if (closed) return;
+    if (closed || srv) return;
     if (recoveryTimer) clearTimeout(recoveryTimer);
-    const delayMs = srv ? 10000 : 1000;
     recoveryTimer = setTimeout(() => {
       recoveryTimer = null;
       triggerEnsure()
@@ -121,12 +126,12 @@ export async function startGuardService(options = {}) {
         .finally(() => {
           scheduleRecovery();
         });
-    }, delayMs);
+    }, 1000);
     if (typeof recoveryTimer.unref === "function") recoveryTimer.unref();
   };
 
   await triggerEnsure();
-  scheduleRecovery();
+  if (!srv) scheduleRecovery();
 
   const handle = {
     get port() {
@@ -144,7 +149,7 @@ export async function startGuardService(options = {}) {
       }
       process.off("SIGTERM", onSignal);
       process.off("SIGINT", onSignal);
-      await booting;
+      await booting?.catch(() => {});
       engine?.stop();
       await detector?.close();
       await srv?.close();
