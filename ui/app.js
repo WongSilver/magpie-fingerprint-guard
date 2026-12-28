@@ -83,9 +83,56 @@
       .replaceAll("'", "&#39;");
   }
 
+  function isMaskEnabled() {
+    return Boolean(state.config?.maskAccounts);
+  }
+
+  function maskAccount(raw) {
+    const s = String(raw ?? "");
+    if (!isMaskEnabled() || !s) return s;
+    const at = s.indexOf("@");
+    if (at > 0) {
+      const local = s.slice(0, at);
+      const domain = s.slice(at);
+      if (local.length <= 1) return `•${domain}`;
+      if (local.length <= 2) return `${local[0]}•••${domain}`;
+      return `${local.slice(0, 2)}••••${domain}`;
+    }
+    return s.length <= 2 ? "••" : `${s.slice(0, 2)}••••`;
+  }
+
+  function maskText(str) {
+    const s = String(str ?? "");
+    if (!isMaskEnabled() || !s) return s;
+    let out = s.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, (m) => maskAccount(m));
+    const names = new Set();
+    for (const p of state.catalog?.subscriptionProviders || []) {
+      for (const a of p.accounts || []) if (a.user && !a.user.includes("@")) names.add(a.user);
+    }
+    for (const st of Object.values(state.runtime?.accountStates || {})) {
+      if (st?.account && !st.account.includes("@")) names.add(st.account);
+    }
+    for (const name of [...names].sort((a, b) => b.length - a.length)) {
+      out = out.replaceAll(name, maskAccount(name));
+    }
+    return out;
+  }
+
+  function renderMaskButton() {
+    const btn = $("#btn-mask");
+    if (!btn) return;
+    const on = isMaskEnabled();
+    btn.innerHTML = on ? EYE_OFF_SVG : EYE_OPEN_SVG;
+    btn.classList.toggle("is-active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    const tip = on ? tr("取消账号打码", "Show accounts") : tr("账号打码", "Mask accounts");
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
+
   function showToast(msg, kind = "") {
     const el = $("#toast");
-    el.textContent = tx(msg);
+    el.textContent = maskText(tx(msg));
     el.className = "toast" + (kind ? " " + kind : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
@@ -474,7 +521,7 @@
     const cur = run.cancelling
       ? tr("正在中止当前采样，请稍候…", "Aborting active sample…")
       : run.current
-        ? `${esc(tr("正在检测 ", "Checking "))}<strong>${esc(run.current.account || run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
+        ? `${esc(tr("正在检测 ", "Checking "))}<strong>${esc(run.current.account ? maskAccount(run.current.account) : run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
         : `${esc(tr("准备中…", "Preparing…"))}${esc(elapsedText)}`;
     banner.innerHTML = `⏳ <strong>${esc(labelMap[run.type] || tr("检测中", "Running"))}</strong> (${run.progress}/${run.total}) — ${cur}`;
     banner.classList.remove("hidden");
@@ -551,7 +598,7 @@
           <div class="item-main">
             <div class="item-title">
               <span class="badge warn">${esc(tr("等待二次确认", "Pending Recheck"))}</span>
-              <span>${esc(item.account || item.provider)}</span>
+              <span>${esc(item.account ? maskAccount(item.account) : item.provider)}</span>
               <span class="mono muted">${esc(item.model)}</span>
             </div>
             <div class="item-meta">
@@ -576,7 +623,7 @@
       .map((r) => {
         const scopeText =
           r.accountScope === "selected" && r.accounts.length
-            ? tr(`指定账号 (${r.accounts.length}个): ${r.accounts.join(", ")}`, `Selected (${r.accounts.length}): ${r.accounts.join(", ")}`)
+            ? tr(`指定账号 (${r.accounts.length}个): ${r.accounts.map(maskAccount).join(", ")}`, `Selected (${r.accounts.length}): ${r.accounts.map(maskAccount).join(", ")}`)
             : tr("全部启用中账号", "All enabled accounts");
         const allowText = r.allowedPredictions?.length
           ? tr(` · 白名单: ${r.allowedPredictions.join(", ")}`, ` · Aliases: ${r.allowedPredictions.join(", ")}`)
@@ -613,9 +660,9 @@
       return;
     }
     const r = risks[0];
-    const accList = (r.accounts || []).join(", ");
+    const accList = (r.accounts || []).map(maskAccount).join(", ");
     el.innerHTML =
-      `<span><strong>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</strong>: ${esc(tx(r.hint))}${accList ? esc(tr(`（涉及：${accList}）`, ` (affected: ${accList})`)) : ""}</span>` +
+      `<span><strong>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</strong>: ${esc(maskText(tx(r.hint)))}${accList ? esc(tr(`（涉及：${accList}）`, ` (affected: ${accList})`)) : ""}</span>` +
       `<button class="btn small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>`;
     el.classList.remove("hidden");
   }
@@ -752,14 +799,14 @@
           mainHtml: `
             <div class="item-main">
               <div class="item-title">
-                <span>${esc(acc.user)}</span>
+                <span>${esc(maskAccount(acc.user))}</span>
                 <span class="acc-plan">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
                 ${primaryBadge}
               </div>
               <div class="item-meta">
                 ${metrics.join('<span class="sep">·</span>')}
               </div>
-              ${showNote ? `<div class="item-note">${esc(tx(latest.lastReason))}</div>` : ""}
+              ${showNote ? `<div class="item-note">${esc(maskText(tx(latest.lastReason)))}</div>` : ""}
             </div>
             <div class="item-actions">
               ${checkBtn}
@@ -999,7 +1046,7 @@
       for (const e of allEvents) if (e.account) accounts.add(e.account);
       const sorted = [...accounts].sort();
       const opts = [`<option value="">${esc(tr("全部账号", "All accounts"))}</option>`].concat(
-        sorted.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`),
+        sorted.map((a) => `<option value="${esc(a)}">${esc(maskAccount(a))}</option>`),
       );
       const nextHtml = opts.join("");
       if (accSel.innerHTML !== nextHtml) accSel.innerHTML = nextHtml;
@@ -1033,13 +1080,13 @@
         return `
           <div class="event-row ${esc(e.level || "info")}">
             <div class="event-head">
-              <strong>${esc(tx(e.title || e.type))}</strong>
+              <strong>${esc(maskText(tx(e.title || e.type)))}</strong>
               <span class="muted small">${esc(fmtTime(e.at))}</span>
             </div>
-            ${e.detail ? `<div class="small muted">${esc(tx(e.detail))}${esc(notifyNote)}</div>` : ""}
+            ${e.detail ? `<div class="small muted">${esc(maskText(tx(e.detail)))}${esc(notifyNote)}</div>` : ""}
             <div class="item-meta">
               ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
-              ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(e.account)}</span>` : ""}
+              ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(maskAccount(e.account))}</span>` : ""}
               ${e.jobId ? `<span class="mono">Job: ${esc(e.jobId.slice(0, 8))}</span>` : ""}
             </div>
           </div>
@@ -1092,7 +1139,7 @@
         (a) => `
         <label class="chip-check">
           <input type="checkbox" value="${esc(a.user)}" ${a.enabled ? "checked" : ""} />
-          <span>${esc(a.user)}${a.enabled ? "" : esc(tr(" (已暂停)", " (paused)"))}</span>
+          <span>${esc(maskAccount(a.user))}${a.enabled ? "" : esc(tr(" (已暂停)", " (paused)"))}</span>
         </label>
       `,
       )
@@ -1134,7 +1181,7 @@
     const accounts = sortByAccountOrder(pInfo?.accounts || [], (a) => `${provider}::${a.user}`);
     const opts = [`<option value="">${esc(tr("自动路由", "Auto route"))}</option>`];
     for (const a of accounts) {
-      opts.push(`<option value="${esc(a.user)}">${esc(a.user)}${a.enabled ? "" : tr(" (已暂停)", " (paused)")}</option>`);
+      opts.push(`<option value="${esc(a.user)}">${esc(maskAccount(a.user))}${a.enabled ? "" : tr(" (已暂停)", " (paused)")}</option>`);
     }
     select.innerHTML = opts.join("");
     if (prevVal && accounts.some((a) => a.user === prevVal)) {
@@ -1188,7 +1235,7 @@
       ? `<div class="probe-live">
           <div>
             <strong>⏳ ${esc(tr("正在校验 ", "Probing "))}<span class="mono">${esc(running.current?.model || "")}</span></strong>
-            ${running.current?.account ? `<span class="muted small"> · ${esc(running.current.account)}</span>` : ""}
+            ${running.current?.account ? `<span class="muted small"> · ${esc(maskAccount(running.current.account))}</span>` : ""}
             <div class="muted small" style="margin-top:3px;">${esc(stepHint)}${elapsed ? ` · ${esc(tr("已耗时 ", "Elapsed "))}${esc(elapsed)}` : ""}</div>
           </div>
           <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${esc(running?.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消校验", "Cancel"))}</button>
@@ -1265,7 +1312,7 @@
         <div class="row-gap">
           <span class="badge ${v.cls}">${esc(v.text)}</span>
           <span class="mono">${esc(probe.model)}</span>
-          ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(probe.account)}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
+          ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(probe.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
         </div>
         <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
       </div>
@@ -1283,7 +1330,7 @@
                 const hv = verdictMap[h.verdict] || verdictMap.error;
                 const active = probe && h.id === probe.id;
                 const pct = Number.isFinite(h.probability) ? ` · ${fmtPct(h.probability)}` : "";
-                const who = h.account ? ` · ${h.account}` : "";
+                const who = h.account ? ` · ${maskAccount(h.account)}` : "";
                 return `
                   <button type="button" class="probe-hist-row${active ? " active" : ""}" data-probe-select="${esc(h.id)}">
                     <span class="row-gap">
@@ -1316,6 +1363,7 @@
   }
 
   function renderAll(forceForms = true) {
+    renderMaskButton();
     renderRules();
     populateAddRuleDropdown();
     populateProbeDropdown();
@@ -1494,6 +1542,24 @@
     bindAccountsDragSort();
     $$(".tab").forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    });
+
+    $("#btn-mask")?.addEventListener("click", () => {
+      if (!state.config) return;
+      const prev = isMaskEnabled();
+      const next = !prev;
+      state.config.maskAccounts = next;
+      renderAll(false);
+      api("config", { method: "PUT", body: { maskAccounts: next } })
+        .then((res) => {
+          if (res?.config) state.config = res.config;
+          renderMaskButton();
+        })
+        .catch((err) => {
+          state.config.maskAccounts = prev;
+          renderAll(false);
+          showToast(err.message, "err");
+        });
     });
 
     $("#btn-lang")?.addEventListener("click", () => {
@@ -2030,11 +2096,18 @@
   }
 
   window.guardI18n?.applyDom();
+  renderMaskButton();
   window.guardBridge?.onLang?.((lang) => {
     if (window.guardI18n?.setLang(lang, { manual: false }) && state.config) {
       renderAll(false);
       syncPolicyVisualStates();
       renderNotifyBadges();
+    }
+  });
+  window.guardBridge?.onMask?.((masked) => {
+    if (state.config && Boolean(state.config.maskAccounts) !== Boolean(masked)) {
+      state.config.maskAccounts = Boolean(masked);
+      renderAll(false);
     }
   });
   window.guardBridge?.onAction?.((action) => {

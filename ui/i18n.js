@@ -4,6 +4,7 @@
     "指纹哨兵": "Fingerprint Guard",
     "立即巡检": "Run Patrol",
     "取消任务": "Cancel",
+    "账号打码": "Mask accounts",
     "刷新": "Refresh",
     "总览": "Overview",
     "单次校验": "Quick Probe",

@@ -55,6 +55,7 @@ export function createDefaultConfig() {
     },
     targets: [],
     accountOrder: [],
+    maskAccounts: false,
     recheck: {
       enabled: true,
       delayMinutes: 3,
@@ -264,6 +265,7 @@ export function normalizeConfig(input, existing = null) {
     },
     targets,
     accountOrder,
+    maskAccounts: pickBool(src.maskAccounts, prev.maskAccounts),
     recheck: {
       enabled: pickBool(r.enabled, prev.recheck.enabled),
       delayMinutes: clampNum(r.delayMinutes ?? prev.recheck.delayMinutes, 0.1, 60, def.recheck.delayMinutes),

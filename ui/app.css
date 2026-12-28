@@ -691,6 +691,21 @@ body.is-reordering * {
   color: var(--fg);
 }
 
+.btn.icon-btn {
+  width: 31px;
+  padding: 0;
+}
+
+.btn.icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.btn.ghost.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);

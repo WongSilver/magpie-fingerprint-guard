@@ -390,10 +390,11 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     const patrolItems = await engine.resolvePatrolItems(configStore.get());
     expect(patrolItems.map((i) => i.account)).toEqual(["ok@example.com"]);
 
-    // Verify accountOrder controls patrol order and persists across partial config saves
-    configStore.save({ accountOrder: ["codex::b@example.com", "codex::a@example.com"] });
+    // Verify accountOrder and maskAccounts persist across partial config saves
+    configStore.save({ accountOrder: ["codex::b@example.com", "codex::a@example.com"], maskAccounts: true });
     configStore.save({ detection: { confidenceThreshold: 85 } });
     expect(configStore.get().accountOrder).toEqual(["codex::b@example.com", "codex::a@example.com"]);
+    expect(configStore.get().maskAccounts).toBe(true);
     const multiEngine = new GuardEngine({
       configStore,
       stateStore,

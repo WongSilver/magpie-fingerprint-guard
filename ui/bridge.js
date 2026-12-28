@@ -4,6 +4,7 @@
 
   const langListeners = [];
   const actionListeners = [];
+  const maskListeners = [];
 
   function applyTheme(t) {
     if (!t || typeof t !== "object") return;
@@ -15,6 +16,10 @@
     if (t.lang) {
       root.lang = t.lang;
       for (const fn of langListeners) fn(String(t.lang));
+    }
+    if (typeof t.maskAccounts === "boolean" || typeof t.maskEmails === "boolean") {
+      const m = typeof t.maskAccounts === "boolean" ? t.maskAccounts : t.maskEmails;
+      for (const fn of maskListeners) fn(m);
     }
     root.toggleAttribute("data-magpie-wall", Boolean(t.wall));
     for (const [k, v] of Object.entries(t.tokens || {})) {
@@ -91,5 +96,6 @@
     ready,
     onLang: (fn) => langListeners.push(fn),
     onAction: (fn) => actionListeners.push(fn),
+    onMask: (fn) => maskListeners.push(fn),
   };
 })();
