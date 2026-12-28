@@ -1675,7 +1675,10 @@ export class GuardEngine extends EventEmitter {
     const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAlertAt = prevState.lastAlertAt ? Date.parse(prevState.lastAlertAt) : 0;
-    const shouldAlert = fuseResult.action !== "already_disabled" && (fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs);
+    const shouldAlert =
+      cfg.notifications.notifyOnDegraded !== false &&
+      fuseResult.action !== "already_disabled" &&
+      (fuseResult.action === "fused" || Date.now() - lastAlertAt >= cooldownMs);
 
     let notifyResults = [];
     if (shouldAlert) {

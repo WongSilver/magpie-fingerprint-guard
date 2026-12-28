@@ -105,7 +105,7 @@
 
     // Alerts
     "触发事件": "Alert Triggers",
-    "确认降智 / 自动熔断（必选）": "Confirmed degradation / Auto-fuse (required)",
+    "确认降智": "Confirmed degradation",
     "首次疑似降智": "Initial suspected degradation",
     "复测恢复正常": "Recheck recovered",
     "检测出错 / 超时": "Check error / timeout",

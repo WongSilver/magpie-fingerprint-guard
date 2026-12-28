@@ -1087,6 +1087,7 @@
   function fillNotifyForm() {
     const n = state.config?.notifications;
     if (!n) return;
+    $("#cfg-notify-degraded").checked = n.notifyOnDegraded !== false;
     $("#cfg-notify-suspect").checked = n.notifyOnSuspect;
     $("#cfg-notify-fp").checked = n.notifyOnFalsePositive;
     $("#cfg-notify-error").checked = n.notifyOnError;
@@ -1455,6 +1456,7 @@
 
   function collectNotifyDraft() {
     return {
+      notifyOnDegraded: $("#cfg-notify-degraded").checked,
       notifyOnSuspect: $("#cfg-notify-suspect").checked,
       notifyOnFalsePositive: $("#cfg-notify-fp").checked,
       notifyOnError: $("#cfg-notify-error").checked,

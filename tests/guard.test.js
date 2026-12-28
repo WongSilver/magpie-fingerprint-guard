@@ -1311,10 +1311,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
 
       // 6. Already-fused/disabled degraded account preserves degraded prediction on transient sample error
       const cs = new ConfigStore(dir);
+      expect(cs.get().notifications.notifyOnDegraded).toBe(true);
       cs.save({
         schedule: { enabled: false },
+        notifications: { notifyOnDegraded: false },
         targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
       });
+      expect(cs.get().notifications.notifyOnDegraded).toBe(false);
       ss.state.accountStates["codex::fused@example.com::codex/gpt-6.3-astra"] = {
         provider: "codex",
         account: "fused@example.com",

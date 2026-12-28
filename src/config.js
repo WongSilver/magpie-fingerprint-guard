@@ -104,6 +104,7 @@ export function createDefaultConfig() {
       magpieWebKey: "",
     },
     notifications: {
+      notifyOnDegraded: true,
       notifyOnSuspect: false,
       notifyOnFalsePositive: false,
       notifyOnError: false,
@@ -313,6 +314,7 @@ export function normalizeConfig(input, existing = null) {
       magpieWebKey: mergeSecret(c.magpieWebKey, prev.connection.magpieWebKey),
     },
     notifications: {
+      notifyOnDegraded: pickBool(n.notifyOnDegraded, pn.notifyOnDegraded),
       notifyOnSuspect: pickBool(n.notifyOnSuspect, pn.notifyOnSuspect),
       notifyOnFalsePositive: pickBool(n.notifyOnFalsePositive, pn.notifyOnFalsePositive),
       notifyOnError: pickBool(n.notifyOnError, pn.notifyOnError),
