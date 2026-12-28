@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { getDataDir, writeFileAtomic } from "./config.js";
+import { getDataDir, readJsonWithBackup, writeFileAtomic } from "./config.js";
 
 const MAX_EVENTS = 500;
 const MAX_PROBES = 10;
 const DEFAULT_MAX_JOB_FILES = 80;
+const STALE_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function isValidJobId(jobId) {
   const s = String(jobId || "");
@@ -38,23 +39,20 @@ export class StateStore {
   }
 
   load() {
-    try {
-      if (fs.existsSync(this.filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-        return {
-          ...createInitialState(),
-          ...parsed,
-          accountStates: parsed.accountStates || {},
-          fusedAccounts: parsed.fusedAccounts || {},
-          proxyRiskAlerts: parsed.proxyRiskAlerts || {},
-          speedTriggerCooldowns: parsed.speedTriggerCooldowns || {},
-          pendingRechecks: parsed.pendingRechecks || {},
-          probeHistory: Array.isArray(parsed.probeHistory) ? parsed.probeHistory.slice(0, MAX_PROBES) : [],
-          events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : [],
-        };
-      }
-    } catch (err) {
-      console.warn(`[fingerprint-guard] Failed to load state: ${err?.message || err}`);
+    const { data: parsed } = readJsonWithBackup(this.filePath, "state");
+    if (parsed) {
+      return {
+        ...createInitialState(),
+        ...parsed,
+        accountStates: parsed.accountStates && typeof parsed.accountStates === "object" ? parsed.accountStates : {},
+        fusedAccounts: parsed.fusedAccounts && typeof parsed.fusedAccounts === "object" ? parsed.fusedAccounts : {},
+        proxyRiskAlerts: parsed.proxyRiskAlerts && typeof parsed.proxyRiskAlerts === "object" ? parsed.proxyRiskAlerts : {},
+        speedTriggerCooldowns:
+          parsed.speedTriggerCooldowns && typeof parsed.speedTriggerCooldowns === "object" ? parsed.speedTriggerCooldowns : {},
+        pendingRechecks: parsed.pendingRechecks && typeof parsed.pendingRechecks === "object" ? parsed.pendingRechecks : {},
+        probeHistory: Array.isArray(parsed.probeHistory) ? parsed.probeHistory.slice(0, MAX_PROBES) : [],
+        events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : [],
+      };
     }
     return createInitialState();
   }
@@ -71,6 +69,17 @@ export class StateStore {
       const t = Date.parse(iso || "");
       if (!Number.isFinite(t) || t < speedCutoff) delete this.state.speedTriggerCooldowns[k];
     }
+    const staleCutoff = now - STALE_RECORD_MAX_AGE_MS;
+    for (const [k, rec] of Object.entries(this.state.fusedAccounts || {})) {
+      if (!rec?.restoredAt) continue;
+      const t = Date.parse(rec.restoredAt);
+      if (Number.isFinite(t) && t < staleCutoff) delete this.state.fusedAccounts[k];
+    }
+    for (const [k, st] of Object.entries(this.state.accountStates || {})) {
+      if (!st || ["degraded", "suspect", "recovered_ready"].includes(st.status)) continue;
+      const t = Date.parse(st.lastCheckedAt || "");
+      if (Number.isFinite(t) && t < staleCutoff) delete this.state.accountStates[k];
+    }
   }
 
   save() {
@@ -82,7 +91,7 @@ export class StateStore {
     }
     this.pruneExpired();
     try {
-      writeFileAtomic(this.filePath, JSON.stringify(this.state, null, 2) + "\n");
+      writeFileAtomic(this.filePath, JSON.stringify(this.state, null, 2) + "\n", { backup: true });
       return true;
     } catch (err) {
       console.warn(`[fingerprint-guard] Failed to save state: ${err?.message || err}`);

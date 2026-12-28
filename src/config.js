@@ -22,8 +22,29 @@ export function stripProviderPrefix(modelId) {
 
 let atomicTmpSeq = 0;
 
-export function writeFileAtomic(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+export function writeFileAtomic(filePath, content, { backup = false } = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (backup && fs.existsSync(filePath)) {
+    try {
+      const prev = fs.readFileSync(filePath);
+      if (prev.length > 0) {
+        const bakTmp = `${filePath}.bak.${process.pid}.${++atomicTmpSeq}.tmp`;
+        try {
+          fs.writeFileSync(bakTmp, prev, { mode: 0o600 });
+          fs.renameSync(bakTmp, `${filePath}.bak`);
+        } catch {
+          try {
+            fs.rmSync(bakTmp, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // best-effort backup before overwrite
+    }
+  }
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicTmpSeq}.tmp`;
   try {
     fs.writeFileSync(tmp, content, { mode: 0o600 });
@@ -41,6 +62,121 @@ export function writeFileAtomic(filePath, content) {
     }
     throw err;
   }
+}
+
+function quarantineCorruptFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const dir = path.dirname(filePath);
+    const base = path.basename(filePath);
+    const dest = path.join(dir, `${base}.corrupt-${Date.now()}`);
+    fs.copyFileSync(filePath, dest);
+    const prefix = `${base}.corrupt-`;
+    const olds = fs
+      .readdirSync(dir)
+      .filter((n) => n.startsWith(prefix))
+      .sort();
+    for (const stale of olds.slice(0, Math.max(0, olds.length - 3))) {
+      try {
+        fs.rmSync(path.join(dir, stale), { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore quarantine failures
+  }
+}
+
+export function readJsonWithBackup(filePath, label = "file") {
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { data: parsed, recoveredFromBackup: false };
+      }
+      throw new Error("root value is not a JSON object");
+    } catch (err) {
+      console.warn(`[fingerprint-guard] Failed to load ${label}: ${err?.message || err}`);
+      quarantineCorruptFile(filePath);
+    }
+  }
+
+  const bakPath = `${filePath}.bak`;
+  if (fs.existsSync(bakPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(bakPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        console.warn(`[fingerprint-guard] Recovered ${label} from backup: ${bakPath}`);
+        return { data: parsed, recoveredFromBackup: true };
+      }
+    } catch (err) {
+      console.warn(`[fingerprint-guard] Failed to load ${label} backup: ${err?.message || err}`);
+    }
+  }
+  return { data: null, recoveredFromBackup: false };
+}
+
+function isValidOptionalHttpUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s === MASKED_PLACEHOLDER) return true;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function validateConfigPatch(patch, existing = null) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return "配置格式无效，应为 JSON 对象";
+  }
+
+  if (patch.schedule && typeof patch.schedule === "object") {
+    const prev = existing?.schedule || createDefaultConfig().schedule;
+    const onlyWorkHours = patch.schedule.onlyWorkHours !== undefined ? Boolean(patch.schedule.onlyWorkHours) : Boolean(prev.onlyWorkHours);
+    const start = patch.schedule.workStartHour !== undefined ? Number(patch.schedule.workStartHour) : Number(prev.workStartHour);
+    const end = patch.schedule.workEndHour !== undefined ? Number(patch.schedule.workEndHour) : Number(prev.workEndHour);
+    if (onlyWorkHours && Number.isFinite(start) && Number.isFinite(end) && Math.round(start) === Math.round(end)) {
+      return "指定巡检时段的开始小时与结束小时不能相同";
+    }
+  }
+
+  const c = patch.connection;
+  if (c && typeof c === "object") {
+    if (c.gatewayUrl !== undefined && !isValidOptionalHttpUrl(c.gatewayUrl)) {
+      return "Magpie 网关地址格式无效，请填写 http:// 或 https:// 开头的完整地址";
+    }
+    if (c.magpieWebUrl !== undefined && !isValidOptionalHttpUrl(c.magpieWebUrl)) {
+      return "Magpie Web 地址格式无效，请填写 http:// 或 https:// 开头的完整地址";
+    }
+  }
+
+  const n = patch.notifications;
+  if (n && typeof n === "object") {
+    if (n.telegram?.apiBase !== undefined && !isValidOptionalHttpUrl(n.telegram.apiBase)) {
+      return "Telegram API 反代地址格式无效，请填写 http:// 或 https:// 开头的完整地址";
+    }
+    if (n.bark?.server !== undefined && !isValidOptionalHttpUrl(n.bark.server)) {
+      return "Bark 服务器地址格式无效，请填写 http:// 或 https:// 开头的完整地址";
+    }
+    if (n.webhook?.headersJson !== undefined) {
+      const rawHeaders = String(n.webhook.headersJson || "").trim();
+      if (rawHeaders) {
+        try {
+          const parsed = JSON.parse(rawHeaders);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return '通用 Webhook 自定义 Headers 必须为 JSON 对象，例如 {"Authorization":"Bearer xxx"}';
+          }
+        } catch (err) {
+          return `通用 Webhook 自定义 Headers JSON 格式错误：${err?.message || err}`;
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 export function createDefaultConfig() {
@@ -408,14 +544,8 @@ export class ConfigStore {
   }
 
   load() {
-    try {
-      if (fs.existsSync(this.filePath)) {
-        return normalizeConfig(JSON.parse(fs.readFileSync(this.filePath, "utf8")));
-      }
-    } catch (err) {
-      console.warn(`[fingerprint-guard] Failed to load config: ${err?.message || err}`);
-    }
-    return createDefaultConfig();
+    const { data } = readJsonWithBackup(this.filePath, "config");
+    return data ? normalizeConfig(data) : createDefaultConfig();
   }
 
   get() {
@@ -424,7 +554,7 @@ export class ConfigStore {
 
   save(patch) {
     this.config = normalizeConfig(patch, this.config);
-    writeFileAtomic(this.filePath, JSON.stringify(this.config, null, 2) + "\n");
+    writeFileAtomic(this.filePath, JSON.stringify(this.config, null, 2) + "\n", { backup: true });
     return this.config;
   }
 }

@@ -57,7 +57,13 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>账号与模型</h2>
+            <div class="row-gap">
+              <h2>账号与模型</h2>
+              <div id="account-filter-tabs" class="segmented" role="group" aria-label="按状态筛选账号"></div>
+            </div>
+            <div id="account-search-wrap" class="search-wrap hidden">
+              <input id="account-search" class="compact-input" type="search" placeholder="搜索账号 / 套餐…" aria-label="搜索账号" />
+            </div>
           </div>
           <div id="accounts-list" class="flat-list"><div class="empty">加载中…</div></div>
         </div>
@@ -68,6 +74,7 @@
             <button id="btn-add-rule-toggle" class="btn primary small" type="button">+ 添加模型</button>
           </div>
           <div id="add-rule-form" class="subform hidden">
+            <div class="subform-title" id="rule-form-title">新增监控规则</div>
             <div class="form-grid cols-3">
               <label>
                 <span>监控模型</span>
@@ -145,6 +152,16 @@
       <!-- Tab 3: 策略 -->
       <section id="panel-policy" class="panel">
         <div id="policy-form" class="stack">
+          <div class="preset-bar">
+            <span class="preset-label">快速方案</span>
+            <div class="preset-pills" role="group" aria-label="推荐策略预设">
+              <button type="button" class="pill-btn preset-btn" data-policy-preset="balanced" title="每 2h 巡检 · 85% 阈值 · 二次确认 3m · 自动熔断留 1 号">均衡推荐</button>
+              <button type="button" class="pill-btn preset-btn" data-policy-preset="strict" title="每 1h 巡检 · 80% 阈值 · 二次确认 2m · 速度飙升 20% 触发">严格防降智</button>
+              <button type="button" class="pill-btn preset-btn" data-policy-preset="quiet" title="每 4h 巡检 · 仅 08:00–22:00 · 90% 阈值 · 只告警不熔断">静默省额度</button>
+            </div>
+            <span class="muted small" id="preset-hint">点选后自动填入下方表单，需点底部「保存策略」生效</span>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <h2>定时巡检</h2>
@@ -157,7 +174,7 @@
               <div class="form-grid cols-2">
                 <label>
                   <span class="label-row">
-                    <span>巡检周期（分钟）</span>
+                    <span>巡检周期（分钟） <em id="interval-human" class="inline-hint"></em></span>
                     <span class="quick-pills" role="group" aria-label="常用巡检周期">
                       <button type="button" class="pill-btn" data-interval="60">1h</button>
                       <button type="button" class="pill-btn" data-interval="120">2h</button>
@@ -170,6 +187,7 @@
                 <label>
                   <span>目标间延迟（秒）</span>
                   <input id="cfg-delay-targets" type="number" min="0" max="120" />
+                  <small class="muted">逐个账号错峰检测，降低同 IP 并发风控</small>
                 </label>
               </div>
               <div class="divider-row">
@@ -182,16 +200,17 @@
                     <input id="cfg-work-hours" type="checkbox" />
                     <span>仅在指定时段</span>
                   </label>
+                  <span id="work-hours-summary" class="badge info hidden"></span>
                 </div>
                 <div id="work-hours-row" class="sub-panel hidden">
                   <div class="form-grid cols-2">
                     <label>
-                      <span>开始小时（0-23）</span>
-                      <input id="cfg-work-start" type="number" min="0" max="23" />
+                      <span>开始时间（北京时间）</span>
+                      <select id="cfg-work-start"></select>
                     </label>
                     <label>
-                      <span>结束小时（1-24）</span>
-                      <input id="cfg-work-end" type="number" min="1" max="24" />
+                      <span>结束时间（北京时间）</span>
+                      <select id="cfg-work-end"></select>
                     </label>
                   </div>
                 </div>
@@ -422,9 +441,14 @@
           </details>
 
           <div id="policy-footer" class="form-footer">
-            <span id="policy-dirty-hint" class="dirty-hint hidden">● 有未保存更改</span>
-            <span class="muted small" id="policy-saved-hint">修改后保存生效</span>
-            <button id="btn-save-policy" class="btn primary" type="button">保存策略</button>
+            <div class="row-gap">
+              <span id="policy-dirty-hint" class="dirty-hint hidden">● 有未保存更改</span>
+              <span class="muted small" id="policy-saved-hint">修改后保存生效（Ctrl+S）</span>
+            </div>
+            <div class="row-gap">
+              <button id="btn-discard-policy" class="btn ghost hidden" type="button">放弃修改</button>
+              <button id="btn-save-policy" class="btn primary" type="button">保存策略</button>
+            </div>
           </div>
         </div>
       </section>
@@ -434,7 +458,10 @@
         <div id="notify-form" class="stack">
           <div class="card">
             <div class="card-head">
-              <h2>触发事件</h2>
+              <div>
+                <h2>触发事件</h2>
+                <p class="muted small">同轮巡检多个账号异常会自动合并成 1 条消息推送，避免刷屏。</p>
+              </div>
             </div>
             <div class="checkbox-row">
               <label class="inline-check"><input id="cfg-notify-degraded" type="checkbox" /> 确认降智</label>
@@ -444,7 +471,7 @@
             </div>
           </div>
 
-          <div class="card group-card">
+          <div class="card group-card" id="notify-channels-card">
             <div class="card-head">
               <h2>推送渠道</h2>
             </div>
@@ -681,6 +708,7 @@
                   <label class="span-2">
                     <span>自定义 Headers JSON（可选）</span>
                     <input id="ntf-wh-headers" type="text" placeholder='{"Authorization":"Bearer xxx"}' />
+                    <small id="ntf-wh-headers-err" class="field-error hidden"></small>
                   </label>
                 </div>
                 <div class="group-actions">
@@ -691,9 +719,14 @@
           </div>
 
           <div id="notify-footer" class="form-footer">
-            <span id="notify-dirty-hint" class="dirty-hint hidden">● 有未保存更改</span>
-            <span class="muted small" id="notify-saved-hint">已存密钥脱敏显示，留原掩码不会覆盖</span>
-            <button id="btn-save-notify" class="btn primary" type="button">保存推送</button>
+            <div class="row-gap">
+              <span id="notify-dirty-hint" class="dirty-hint hidden">● 有未保存更改</span>
+              <span class="muted small" id="notify-saved-hint">已存密钥脱敏显示，留原掩码不会覆盖（Ctrl+S）</span>
+            </div>
+            <div class="row-gap">
+              <button id="btn-discard-notify" class="btn ghost hidden" type="button">放弃修改</button>
+              <button id="btn-save-notify" class="btn primary" type="button">保存推送</button>
+            </div>
           </div>
         </div>
       </section>
@@ -704,6 +737,7 @@
           <div class="card-head">
             <h2>巡检日志</h2>
             <div class="row-gap">
+              <input id="events-search" class="compact-input" type="search" placeholder="搜索账号 / 模型 / 详情…" aria-label="搜索日志" />
               <select id="events-account-filter" class="compact-select" aria-label="按账号筛选">
                 <option value="">全部账号</option>
               </select>
@@ -715,6 +749,9 @@
             </div>
           </div>
           <div id="events-list" class="flat-list"></div>
+          <div id="events-more-wrap" class="events-more hidden">
+            <button id="btn-events-more" class="btn ghost small" type="button">加载更多</button>
+          </div>
         </div>
       </section>
 
@@ -726,7 +763,10 @@
               <h2 id="job-detail-title">检测详情</h2>
               <span id="job-detail-id" class="mono muted small"></span>
             </div>
-            <button id="btn-close-job-detail" class="btn ghost icon-btn modal-close" type="button" title="关闭" aria-label="关闭">✕</button>
+            <div class="row-gap">
+              <span class="kbd-hint muted small">← → 切题 · Esc 关闭</span>
+              <button id="btn-close-job-detail" class="btn ghost icon-btn modal-close" type="button" title="关闭" aria-label="关闭">✕</button>
+            </div>
           </div>
           <div id="job-detail-body" class="modal-body"></div>
         </div>
@@ -735,6 +775,7 @@
 
     <script src="./bridge.js"></script>
     <script src="./i18n.js"></script>
+    <script src="./utils.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

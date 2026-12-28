@@ -3,6 +3,25 @@
   const TOKEN = boot.token || "";
   const tr = (zh, en) => (window.guardI18n?.isEn() ? en : zh);
   const tx = (s) => (window.guardI18n ? window.guardI18n.tx(s) : String(s ?? ""));
+  const U = window.guardUtils;
+  const {
+    esc,
+    copyToClipboard,
+    formatPlan,
+    fmtTime,
+    fmtShortDate,
+    fmtAgo,
+    fmtCountdown,
+    fmtPct,
+    fmtElapsed,
+    fmtIntervalHuman,
+    isAccountQuotaExhausted,
+    getVerdictMeta,
+    getSampleStateMeta,
+    renderTopCandidatesBars,
+    formatWindowLabel,
+    requireInlineConfirm,
+  } = U;
   let pendingActionProvider = boot.provider || "";
 
   let state = {
@@ -25,8 +44,14 @@
   let lastSeenCompletionId = null;
   let bootstrapLoadedOnce = false;
   const dirty = { policy: false, notify: false };
+  let activeTabName = "overview";
+  let accountFilter = "all";
+  let accountSearch = "";
+  let editingRuleId = null;
   let eventFilter = "all";
   let eventAccountFilter = "";
+  let eventSearch = "";
+  let eventsVisibleLimit = 40;
   let selectedProbeId = "";
   let probePrefsLoaded = false;
   let isDraggingAccounts = false;
@@ -46,32 +71,38 @@
     viewMode: "raw",
   };
 
-  async function copyToClipboard(text) {
-    const str = String(text ?? "");
-    if (!str) return false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(str);
-        return true;
-      }
-    } catch {
-      // fall through to textarea fallback for HTTP / iframe origins
-    }
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = str;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
-  }
+  const POLICY_PRESETS = {
+    balanced: {
+      labelZh: "均衡推荐",
+      labelEn: "Balanced",
+      schedule: { enabled: true, intervalMinutes: 120, delayBetweenTargetsSec: 5, workDaysOnly: false, onlyWorkHours: false, workStartHour: 8, workEndHour: 22 },
+      detection: { confidenceThreshold: 85 },
+      recheck: { enabled: true, delayMinutes: 3 },
+      fuse: { enabled: true, durationHours: 0, minActiveAccounts: 1, alertCooldownMinutes: 60 },
+      cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: false },
+      speedWatch: { enabled: true, intervalMinutes: 20, spikePercent: 25, minRecentSamples: 8, cooldownMinutes: 60 },
+    },
+    strict: {
+      labelZh: "严格防降智",
+      labelEn: "Strict Guard",
+      schedule: { enabled: true, intervalMinutes: 60, delayBetweenTargetsSec: 5, workDaysOnly: false, onlyWorkHours: false, workStartHour: 8, workEndHour: 22 },
+      detection: { confidenceThreshold: 80 },
+      recheck: { enabled: true, delayMinutes: 2 },
+      fuse: { enabled: true, durationHours: 0, minActiveAccounts: 1, alertCooldownMinutes: 30 },
+      cooldownRecheck: { enabled: true, intervalHours: 6, autoRestore: false },
+      speedWatch: { enabled: true, intervalMinutes: 15, spikePercent: 20, minRecentSamples: 6, cooldownMinutes: 45 },
+    },
+    quiet: {
+      labelZh: "静默省额度",
+      labelEn: "Quiet / Alert-only",
+      schedule: { enabled: true, intervalMinutes: 240, delayBetweenTargetsSec: 8, workDaysOnly: false, onlyWorkHours: true, workStartHour: 8, workEndHour: 22 },
+      detection: { confidenceThreshold: 90 },
+      recheck: { enabled: true, delayMinutes: 5 },
+      fuse: { enabled: false, durationHours: 0, minActiveAccounts: 1, alertCooldownMinutes: 120 },
+      cooldownRecheck: { enabled: false, intervalHours: 24, autoRestore: false },
+      speedWatch: { enabled: true, intervalMinutes: 30, spikePercent: 30, minRecentSamples: 10, cooldownMinutes: 90 },
+    },
+  };
 
   function loadProbePrefs() {
     try {
@@ -105,24 +136,17 @@
     const hint = $(`#${which}-dirty-hint`);
     const saved = $(`#${which}-saved-hint`);
     const footer = $(`#${which}-footer`);
+    const discardBtn = $(`#btn-discard-${which}`);
     const tabBtn = $(`.tab[data-tab="${which}"]`);
     if (hint) hint.classList.toggle("hidden", !dirty[which]);
     if (saved) saved.classList.toggle("hidden", dirty[which]);
     if (footer) footer.classList.toggle("is-dirty", dirty[which]);
+    if (discardBtn) discardBtn.classList.toggle("hidden", !dirty[which]);
     if (tabBtn) tabBtn.classList.toggle("has-dirty", dirty[which]);
   }
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => [...document.querySelectorAll(sel)];
-
-  function esc(str) {
-    return String(str ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
-  }
 
   function isMaskEnabled() {
     return Boolean(state.config?.maskAccounts);
@@ -159,39 +183,6 @@
     return out;
   }
 
-  const PLAN_NAMES = {
-    self_serve_business_prolite: "Business",
-    self_serve_business_usage_based: "Business",
-    free_workspace: "Free",
-    ent26: "Enterprise",
-    prolite: "Pro 100",
-    promax: "Pro 500",
-    edu_plus: "Edu Plus",
-    edu_pro: "Edu Pro",
-  };
-
-  function formatPlan(plan, providerId = "", agent = "") {
-    const raw = String(plan || "").trim();
-    if (!raw) return "";
-    const low = raw.toLowerCase();
-    const isChatGPT =
-      providerId === "codex" ||
-      providerId === "chatgpt-api" ||
-      agent === "codex" ||
-      agent === "chatgpt-api";
-    if (isChatGPT && low === "pro") return "Pro 200";
-    if (PLAN_NAMES[low]) return PLAN_NAMES[low];
-    if (/^enterprise_cbp_/.test(low)) return "Enterprise";
-    if (raw === low) {
-      return low
-        .split("_")
-        .filter(Boolean)
-        .map((w) => (/^\d+x$/i.test(w) ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1)))
-        .join(" ");
-    }
-    return raw;
-  }
-
   function renderMaskButton() {
     const btn = $("#btn-mask");
     if (!btn) return;
@@ -212,55 +203,6 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
   }
 
-  function fmtTime(iso) {
-    if (!iso) return "-";
-    try {
-      return new Date(iso).toLocaleString(tr("zh-CN", "en-US"), { hour12: false });
-    } catch {
-      return String(iso);
-    }
-  }
-
-  function fmtAgo(iso) {
-    if (!iso) return "-";
-    const t = Date.parse(iso);
-    if (!Number.isFinite(t)) return "-";
-    const elapsedSec = Math.round((Date.now() - t) / 1000);
-    if (elapsedSec < 60) return tr("刚刚", "just now");
-    const min = Math.round(elapsedSec / 60);
-    if (min < 60) return tr(`${min} 分钟前`, `${min}m ago`);
-    const hr = (min / 60).toFixed(1);
-    return tr(`${hr} 小时前`, `${hr}h ago`);
-  }
-
-  function fmtCountdown(iso) {
-    if (!iso) return "-";
-    const t = Date.parse(iso);
-    if (!Number.isFinite(t)) return "-";
-    const remainSec = Math.round((t - Date.now()) / 1000);
-    if (remainSec <= 5) return tr("即将执行", "soon");
-    if (remainSec < 60) return tr(`${remainSec} 秒后`, `in ${remainSec}s`);
-    const min = Math.round(remainSec / 60);
-    if (min < 60) return tr(`${min} 分钟后`, `in ${min}m`);
-    const hr = (min / 60).toFixed(1);
-    return tr(`${hr} 小时后`, `in ${hr}h`);
-  }
-
-  function fmtPct(prob) {
-    if (prob === null || prob === undefined || !Number.isFinite(Number(prob))) return "-";
-    return `${(Number(prob) * 100).toFixed(1)}%`;
-  }
-
-  function fmtElapsed(startedAt) {
-    const t = Date.parse(startedAt || "");
-    if (!Number.isFinite(t)) return "";
-    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}m ${s}s`;
-  }
-
   async function withButtonLoading(btn, loadingText, fn) {
     if (!btn || btn.dataset.busy === "1") return;
     const prevText = btn.textContent;
@@ -275,6 +217,7 @@
       btn.disabled = false;
       if (state.runtime) {
         renderRunningBanner();
+        renderAccounts();
         renderProbe();
       }
     }
@@ -303,6 +246,27 @@
     return elapsed ? `${base} · ${tr("已耗时 ", "Elapsed ")}${elapsed}` : base;
   }
 
+  function renderLiveProbeStepsHtml(running) {
+    const sp = running?.sampleProgress;
+    const total = Math.max(1, Number(sp?.totalSamples) || 3);
+    const completed = Math.max(0, Number(sp?.completedSamples) || 0);
+    const curIdx = Number(sp?.sampleIndex) || 0;
+    const items = [];
+    for (let i = 1; i <= total; i++) {
+      let cls = "";
+      let icon = "○";
+      if (i <= completed) {
+        cls = "done";
+        icon = "✓";
+      } else if (i === curIdx) {
+        cls = sp?.state === "retrying" ? "retry" : "active";
+        icon = sp?.state === "retrying" ? "↻" : "●";
+      }
+      items.push(`<span class="live-step ${cls}">${icon} ${esc(tr(`样本 #${i}`, `Sample #${i}`))}</span>`);
+    }
+    return `<div class="live-steps">${items.join("")}</div>`;
+  }
+
   function updateProbeLiveInPlace() {
     const running = state.runtime?.running;
     if (running?.type !== "probe_only") return;
@@ -312,6 +276,8 @@
       return;
     }
     stepEl.textContent = formatProbeStepHint(running);
+    const stepsWrap = $("#probe-live-steps");
+    if (stepsWrap) stepsWrap.innerHTML = renderLiveProbeStepsHtml(running);
     const cancelBtn = $("#probe-result [data-cancel-probe]");
     if (cancelBtn && cancelBtn.dataset.busy !== "1") {
       cancelBtn.disabled = Boolean(running.cancelling);
@@ -528,12 +494,6 @@
     }
   }
 
-  function fmtShortDate(iso) {
-    if (!iso) return "";
-    const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
-    return m ? `${m[2]}-${m[3]}` : String(iso).slice(0, 10);
-  }
-
   function renderHealth() {
     $("#version-badge").textContent = `v${state.version}`;
     const det = state.health?.detector;
@@ -678,26 +638,26 @@
     })();
 
     $("#kpi-grid").innerHTML = `
-      <div class="kpi">
+      <button type="button" class="kpi" data-kpi-action="policy" title="${esc(tr("前往策略页调整巡检周期", "Open Policy settings"))}">
         <div class="kpi-label">${esc(tr("定时巡检", "Patrol Schedule"))}</div>
-        <div class="kpi-value">${esc(cfg.schedule.enabled ? tr(`每 ${cfg.schedule.intervalMinutes} 分钟`, `Every ${cfg.schedule.intervalMinutes}m`) : tr("已暂停", "Paused"))}</div>
-        <div class="kpi-sub">${esc(cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("可在策略页开启", "Enable in Policy"))}</div>
-      </div>
-      <div class="kpi">
+        <div class="kpi-value">${esc(cfg.schedule.enabled ? fmtIntervalHuman(cfg.schedule.intervalMinutes) : tr("已暂停", "Paused"))}</div>
+        <div class="kpi-sub">${esc(cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("点击前往策略页开启", "Click to enable in Policy"))}</div>
+      </button>
+      <button type="button" class="kpi" data-kpi-action="recheck" title="${esc(tr("查看待二次确认队列", "Jump to recheck queue"))}">
         <div class="kpi-label">${esc(tr("二次确认队列", "Pending Rechecks"))}</div>
         <div class="kpi-value">${esc(tr(`${pendingCount} 个`, `${pendingCount}`))}</div>
         <div class="kpi-sub">${esc(cfg.recheck.enabled ? tr(`间隔 ${cfg.recheck.delayMinutes} 分钟 · 阈值 ≥${cfg.detection.confidenceThreshold}%`, `Delay ${cfg.recheck.delayMinutes}m · Threshold ≥${cfg.detection.confidenceThreshold}%`) : tr("未开启二次确认", "Recheck disabled"))}</div>
-      </div>
-      <div class="kpi">
+      </button>
+      <button type="button" class="kpi" data-kpi-action="issues" title="${esc(tr("筛选查看异常与熔断账号", "Filter degraded & fused accounts"))}">
         <div class="kpi-label">${esc(tr("自动熔断", "Auto Circuit Breaker"))}</div>
         <div class="kpi-value">${esc(cfg.fuse.enabled ? tr(`已开启（${fusedActive} 熔断中）`, `Active (${fusedActive} fused)`) : tr("仅告警", "Alert only"))}</div>
         <div class="kpi-sub">${esc(tr(`保底留 ${cfg.fuse.minActiveAccounts} 号 · ${cfg.fuse.durationHours > 0 ? `停 ${cfg.fuse.durationHours}h` : "停至手动恢复"}`, `Keep ≥${cfg.fuse.minActiveAccounts} active · ${cfg.fuse.durationHours > 0 ? `Pause ${cfg.fuse.durationHours}h` : "Manual restore"}`))}</div>
-      </div>
-      <div class="kpi">
+      </button>
+      <button type="button" class="kpi" data-kpi-action="events" title="${esc(tr("查看完整巡检日志", "Open Event Log"))}">
         <div class="kpi-label">${esc(tr("最近一次巡检", "Last Patrol"))}</div>
         <div class="kpi-value">${esc(rt.lastPatrolAt ? fmtAgo(rt.lastPatrolAt) : tr("暂无", "Never"))}</div>
         <div class="kpi-sub">${esc(sumText)}</div>
-      </div>
+      </button>
     `;
   }
 
@@ -762,6 +722,7 @@
                 <input type="checkbox" data-rule-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} />
                 <span>${esc(r.enabled ? tr("启用", "On") : tr("停用", "Off"))}</span>
               </label>
+              <button class="btn ghost small" type="button" data-rule-edit="${esc(r.id)}">${esc(tr("编辑", "Edit"))}</button>
               <button class="btn ghost danger small" type="button" data-rule-del="${esc(r.id)}">${esc(tr("删除", "Delete"))}</button>
             </div>
           </div>
@@ -798,17 +759,6 @@
     });
   }
 
-  function isAccountQuotaExhausted(acc) {
-    const nowMs = Date.now();
-    for (const w of acc?.quotas || []) {
-      if (w?.remaining === null || w?.remaining === undefined || !Number.isFinite(Number(w.remaining))) continue;
-      if (Number(w.remaining) > 0) continue;
-      const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
-      if (!Number.isFinite(resetMs) || resetMs > nowMs) return true;
-    }
-    return false;
-  }
-
   function findFusedInfo(fusedMap, provider, account) {
     const exact = fusedMap[`${provider}::${account}`];
     if (exact) return exact;
@@ -818,6 +768,15 @@
         (f) => f && f.provider === provider && String(f.account || "").toLowerCase() === accLow,
       ) || null
     );
+  }
+
+  function renderQuotaPill(w) {
+    if (w.remaining === null || w.remaining === undefined) return "";
+    const pct = Math.max(0, Math.min(100, Number(w.remaining) || 0));
+    const level = pct <= 15 ? "bad" : pct <= 30 ? "warn" : "";
+    const resetTip = w.resetsAt ? `${tr("重置时间：", "Resets: ")}${fmtTime(w.resetsAt)}` : "";
+    const wName = formatWindowLabel(w.name);
+    return `<span class="quota-pill ${level ? `text-${level}` : ""}" title="${esc(resetTip)}">${esc(wName)} <span class="quota-bar"><span class="quota-bar-fill ${level}" style="width:${pct}%"></span></span> ${pct}%</span>`;
   }
 
   function renderAccounts() {
@@ -851,9 +810,15 @@
         const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
 
         let primaryBadge = "";
+        let statusTone = "status-ok";
+        let category = "online";
         if (isRecoveredReady) {
+          statusTone = "status-ok";
+          category = "issues";
           primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
         } else if (isFusedByGuard) {
+          statusTone = "status-bad";
+          category = "issues";
           const detailTag =
             latest?.status === "error"
               ? tr("采样出错", "error")
@@ -862,21 +827,31 @@
                 : tr("确认降智", "degraded");
           primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
         } else if (!acc.enabled) {
+          statusTone = "status-paused";
+          category = "paused";
           const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
           primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
         } else if (isQuotaZero) {
+          statusTone = "status-warn";
+          category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
         } else if (!latest || !latest.status) {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
         } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "suspect") {
+          statusTone = "status-warn";
+          category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "degraded") {
+          statusTone = "status-bad";
+          category = "issues";
           primaryBadge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "restored") {
           primaryBadge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
         } else {
+          statusTone = "status-warn";
+          category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
         }
 
@@ -885,11 +860,8 @@
         metrics.push(`<span class="mono">${esc(checkModel || tr("未配置模型", "No model rule"))}</span>`);
 
         for (const w of (acc.quotas || []).slice(0, 2)) {
-          if (w.remaining === null || w.remaining === undefined) continue;
-          const cls = w.remaining <= 15 ? "text-bad" : w.remaining <= 30 ? "text-warn" : "";
-          const resetTip = w.resetsAt ? `${tr("重置时间：", "Resets: ")}${fmtTime(w.resetsAt)}` : "";
-          const wName = w.name === "7 days" ? "7d" : w.name === "5 hours" ? "5h" : w.name || tr("额度", "quota");
-          metrics.push(`<span class="${cls}" title="${esc(resetTip)}">${esc(wName)} ${esc(tr(`剩 ${w.remaining}%`, `${w.remaining}% left`))}</span>`);
+          const pill = renderQuotaPill(w);
+          if (pill) metrics.push(pill);
         }
 
         const modelBase = checkModel.includes("/") ? checkModel.split("/").slice(1).join("/") : checkModel;
@@ -924,12 +896,17 @@
 
         const toggleAccBtn = acc.enabled
           ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
-          : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
+          : isRecoveredReady
+            ? `<button class="btn success small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("已恢复 · 立即启用", "Recovered · Enable"))}</button>`
+            : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
         const planLabel = formatPlan(acc.plan, p.id, p.agent);
         const orderKey = `${p.id}::${String(acc.user).toLowerCase()}`;
         entries.push({
           key: orderKey,
+          category,
+          statusTone,
+          searchText: `${acc.user} ${p.name} ${p.id} ${planLabel} ${checkModel} ${latest?.lastPrediction || ""}`.toLowerCase(),
           paused: false,
           mainHtml: `
             <div class="item-main">
@@ -964,17 +941,27 @@
         null;
 
       let badge;
+      let statusTone = "status-ok";
+      let category = "online";
       if (!r.enabled) {
+        statusTone = "status-paused";
+        category = "paused";
         badge = `<span class="badge muted">${esc(tr("规则已停用", "Disabled"))}</span>`;
       } else if (!latest) {
         badge = `<span class="badge ok">${esc(tr("监控中 · 待巡检", "Active · Pending"))}</span>`;
       } else if (latest.status === "healthy") {
         badge = `<span class="badge ok">${esc(tr("正常", "OK"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "suspect") {
+        statusTone = "status-warn";
+        category = "issues";
         badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "degraded") {
+        statusTone = "status-bad";
+        category = "issues";
         badge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else {
+        statusTone = "status-warn";
+        category = "issues";
         badge = `<span class="badge warn">${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
       }
 
@@ -991,6 +978,9 @@
 
       entries.push({
         key: `api::${r.provider}::${String(r.model).toLowerCase()}`,
+        category,
+        statusTone,
+        searchText: `${r.model} ${r.provider} api ${latest?.lastPrediction || ""}`.toLowerCase(),
         paused: !r.enabled,
         mainHtml: `
           <div class="item-main">
@@ -1009,32 +999,83 @@
       });
     }
 
+    const counts = {
+      all: entries.length,
+      online: entries.filter((e) => e.category === "online").length,
+      issues: entries.filter((e) => e.category === "issues").length,
+      paused: entries.filter((e) => e.category === "paused").length,
+    };
+
+    const filterBox = $("#account-filter-tabs");
+    if (filterBox) {
+      filterBox.classList.toggle("hidden", entries.length < 2);
+      const defs = [
+        { id: "all", label: tr("全部", "All"), count: counts.all },
+        { id: "online", label: tr("在线", "Online"), count: counts.online },
+        { id: "issues", label: tr("异常/熔断", "Issues"), count: counts.issues },
+        { id: "paused", label: tr("暂停", "Paused"), count: counts.paused },
+      ];
+      filterBox.innerHTML = defs
+        .map(
+          (d) =>
+            `<button type="button" class="seg-btn${accountFilter === d.id ? " active" : ""}" data-account-filter="${d.id}">${esc(d.label)}<span class="seg-count">${d.count}</span></button>`,
+        )
+        .join("");
+    }
+
+    const searchWrap = $("#account-search-wrap");
+    if (searchWrap) {
+      searchWrap.classList.toggle("hidden", entries.length < 5);
+    }
+
     const ordered = sortByAccountOrder(entries, (e) => e.key);
-    const sortable = ordered.length > 1;
+    const q = accountSearch.trim().toLowerCase();
+    const filtered = ordered.filter((e) => {
+      if (accountFilter !== "all" && e.category !== accountFilter) return false;
+      if (q && !e.searchText.includes(q)) return false;
+      return true;
+    });
+
+    const sortable = accountFilter === "all" && !q && filtered.length > 1;
     const handleHtml = sortable
       ? `<span class="drag-handle" title="${esc(tr("拖拽排序", "Drag to reorder"))}" aria-hidden="true">${DRAG_HANDLE_SVG}</span>`
       : "";
 
-    el.innerHTML = ordered.length
-      ? ordered
+    el.innerHTML = filtered.length
+      ? filtered
           .map(
             (e) =>
-              `<div class="item-row${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
+              `<div class="item-row ${e.statusTone}${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
           )
           .join("")
-      : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
+      : entries.length > 0
+        ? `<div class="empty">${esc(tr("当前筛选条件下无匹配账号。", "No accounts match the current filter."))} <button type="button" class="btn ghost small" data-reset-account-filter="1" style="margin-left:6px;">${esc(tr("显示全部", "Show all"))}</button></div>`
+        : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
+  }
+
+  function populateWorkHourSelects() {
+    const startSel = $("#cfg-work-start");
+    const endSel = $("#cfg-work-end");
+    if (!startSel || !endSel || startSel.options.length > 0) return;
+    const pad = (h) => `${String(h).padStart(2, "0")}:00`;
+    startSel.innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${pad(h)}</option>`).join("");
+    endSel.innerHTML = Array.from({ length: 24 }, (_, i) => {
+      const h = i + 1;
+      return `<option value="${h}">${pad(h)}</option>`;
+    }).join("");
   }
 
   function fillPolicyForm() {
     const cfg = state.config;
     if (!cfg) return;
+    populateWorkHourSelects();
     $("#cfg-schedule-enabled").checked = cfg.schedule.enabled;
     $("#cfg-interval").value = cfg.schedule.intervalMinutes;
     $("#cfg-delay-targets").value = cfg.schedule.delayBetweenTargetsSec;
     $("#cfg-work-days").checked = cfg.schedule.workDaysOnly;
     $("#cfg-work-hours").checked = cfg.schedule.onlyWorkHours;
-    $("#cfg-work-start").value = cfg.schedule.workStartHour;
-    $("#cfg-work-end").value = cfg.schedule.workEndHour;
+    $("#cfg-work-start").value = String(cfg.schedule.workStartHour);
+    $("#cfg-work-end").value = String(cfg.schedule.workEndHour);
     $("#work-hours-row").classList.toggle("hidden", !cfg.schedule.onlyWorkHours);
 
     $("#cfg-confidence").value = cfg.detection.confidenceThreshold;
@@ -1072,6 +1113,46 @@
     syncPolicyVisualStates();
   }
 
+  function applyPolicyPreset(presetId) {
+    const preset = POLICY_PRESETS[presetId];
+    if (!preset) return;
+    populateWorkHourSelects();
+    $("#cfg-schedule-enabled").checked = preset.schedule.enabled;
+    $("#cfg-interval").value = preset.schedule.intervalMinutes;
+    $("#cfg-delay-targets").value = preset.schedule.delayBetweenTargetsSec;
+    $("#cfg-work-days").checked = preset.schedule.workDaysOnly;
+    $("#cfg-work-hours").checked = preset.schedule.onlyWorkHours;
+    $("#cfg-work-start").value = String(preset.schedule.workStartHour);
+    $("#cfg-work-end").value = String(preset.schedule.workEndHour);
+    $("#work-hours-row").classList.toggle("hidden", !preset.schedule.onlyWorkHours);
+
+    $("#cfg-confidence").value = preset.detection.confidenceThreshold;
+    $("#cfg-recheck-enabled").checked = preset.recheck.enabled;
+    $("#cfg-recheck-delay").value = preset.recheck.delayMinutes;
+
+    $("#cfg-fuse-enabled").checked = preset.fuse.enabled;
+    $("#cfg-fuse-duration").value = String(preset.fuse.durationHours);
+    $("#cfg-fuse-min-active").value = preset.fuse.minActiveAccounts;
+    $("#cfg-alert-cooldown").value = preset.fuse.alertCooldownMinutes;
+
+    $("#cfg-cooldown-enabled").checked = preset.cooldownRecheck.enabled;
+    $("#cfg-cooldown-hours").value = preset.cooldownRecheck.intervalHours;
+    $("#cfg-cooldown-autorestore").checked = preset.cooldownRecheck.autoRestore;
+
+    $("#cfg-speed-enabled").checked = preset.speedWatch.enabled;
+    $("#cfg-speed-interval").value = preset.speedWatch.intervalMinutes;
+    $("#cfg-speed-spike").value = preset.speedWatch.spikePercent;
+    $("#cfg-speed-samples").value = preset.speedWatch.minRecentSamples;
+    $("#cfg-speed-cooldown").value = preset.speedWatch.cooldownMinutes;
+
+    syncPolicyVisualStates();
+    setDirty("policy", true);
+    showToast(
+      tr(`已填入「${preset.labelZh}」，点击底部「保存策略」生效`, `Applied "${preset.labelEn}" preset — click Save Policy to apply`),
+      "ok",
+    );
+  }
+
   function syncPolicyVisualStates() {
     $("#body-schedule")?.classList.toggle("is-dimmed", !$("#cfg-schedule-enabled").checked);
     $("#field-recheck-delay")?.classList.toggle("is-dimmed", !$("#cfg-recheck-enabled").checked);
@@ -1079,10 +1160,32 @@
     $("#body-cooldown")?.classList.toggle("is-dimmed", !$("#cfg-cooldown-enabled").checked);
     $("#body-speed")?.classList.toggle("is-dimmed", !$("#cfg-speed-enabled").checked);
     $("#body-digest")?.classList.toggle("is-dimmed", !$("#cfg-digest-enabled").checked);
+
     const curInterval = String($("#cfg-interval")?.value || "").trim();
+    const humanEl = $("#interval-human");
+    if (humanEl) {
+      const h = fmtIntervalHuman(curInterval);
+      humanEl.textContent = h ? `(${h})` : "";
+    }
     $$(".pill-btn[data-interval]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.interval === curInterval);
     });
+
+    const whSum = $("#work-hours-summary");
+    if (whSum) {
+      const whOn = $("#cfg-work-hours")?.checked;
+      const wdOn = $("#cfg-work-days")?.checked;
+      const sh = String($("#cfg-work-start")?.value ?? 8).padStart(2, "0");
+      const eh = String($("#cfg-work-end")?.value ?? 22).padStart(2, "0");
+      const same = sh === eh;
+      whSum.classList.toggle("hidden", !whOn);
+      if (whOn) {
+        whSum.className = `badge ${same ? "bad" : "info"}`;
+        whSum.textContent = same
+          ? tr("起止时间不能相同", "Start & end cannot match")
+          : `${wdOn ? tr("工作日 ", "Mon–Fri ") : tr("每天 ", "Daily ")}${sh}:00 – ${eh}:00`;
+      }
+    }
 
     const cdOn = $("#cfg-cooldown-enabled")?.checked;
     const cdHours = $("#cfg-cooldown-hours")?.value || 12;
@@ -1111,9 +1214,64 @@
       dgSum.className = `badge ${dgOn ? "ok" : "muted"}`;
       dgSum.textContent = dgOn ? tr(`每天 ${dgHr}:00`, `Daily ${dgHr}:00`) : tr("已关闭", "Off");
     }
+
+    $$(".preset-btn[data-policy-preset]").forEach((btn) => {
+      const p = POLICY_PRESETS[btn.dataset.policyPreset];
+      if (!p) return;
+      const matches =
+        Number($("#cfg-interval")?.value) === p.schedule.intervalMinutes &&
+        Number($("#cfg-confidence")?.value) === p.detection.confidenceThreshold &&
+        Boolean($("#cfg-fuse-enabled")?.checked) === p.fuse.enabled;
+      btn.classList.toggle("active", matches);
+    });
   }
 
   const NOTIFY_CHANNEL_IDS = ["dingtalk", "wecom", "feishu", "telegram", "discord", "bark", "webhook"];
+
+  function validateWebhookHeadersInput() {
+    const input = $("#ntf-wh-headers");
+    const errEl = $("#ntf-wh-headers-err");
+    if (!input || !errEl) return true;
+    const raw = input.value.trim();
+    if (!raw) {
+      input.classList.remove("is-invalid");
+      errEl.classList.add("hidden");
+      errEl.textContent = "";
+      return true;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(tr('必须为 JSON 对象（例如 {"Authorization":"Bearer xxx"}）', 'Must be a JSON object, e.g. {"Authorization":"Bearer xxx"}'));
+      }
+      input.classList.remove("is-invalid");
+      errEl.classList.add("hidden");
+      errEl.textContent = "";
+      return true;
+    } catch (err) {
+      input.classList.add("is-invalid");
+      errEl.textContent = err?.message || tr("JSON 格式错误", "Invalid JSON");
+      errEl.classList.remove("hidden");
+      return false;
+    }
+  }
+
+  function sortNotifyChannels() {
+    const container = $("#notify-channels-card");
+    const n = state.config?.notifications;
+    if (!container || !n) return;
+    const rank = (id) => {
+      const ch = n[id];
+      if (ch?.enabled && ch?._configured) return 0;
+      if (ch?._configured) return 1;
+      return 2;
+    };
+    const sorted = [...NOTIFY_CHANNEL_IDS].sort((a, b) => rank(a) - rank(b) || NOTIFY_CHANNEL_IDS.indexOf(a) - NOTIFY_CHANNEL_IDS.indexOf(b));
+    for (const id of sorted) {
+      const card = $(`#card-${id}`);
+      if (card && card.parentElement === container) container.appendChild(card);
+    }
+  }
 
   function renderNotifyBadges() {
     const n = state.config?.notifications;
@@ -1174,8 +1332,20 @@
     $("#ntf-wh-secret").value = n.webhook.secret || "";
     $("#ntf-wh-headers").value = n.webhook.headersJson || "";
 
+    validateWebhookHeadersInput();
     renderNotifyBadges();
+    sortNotifyChannels();
   }
+
+  const CHANNEL_LABEL_MAP = {
+    dingtalk: () => tr("钉钉", "DingTalk"),
+    wecom: () => tr("企微", "WeCom"),
+    feishu: () => tr("飞书", "Feishu"),
+    telegram: () => "Telegram",
+    discord: () => "Discord",
+    bark: () => "Bark",
+    webhook: () => "Webhook",
+  };
 
   function renderEvents() {
     const allEvents = state.runtime?.events || [];
@@ -1202,6 +1372,7 @@
     }
 
     const onlyAlerts = eventFilter === "alerts";
+    const q = eventSearch.trim().toLowerCase();
     let events = allEvents;
     if (onlyAlerts) {
       events = events.filter((e) => e.level === "critical" || e.level === "warning");
@@ -1209,24 +1380,53 @@
     if (eventAccountFilter) {
       events = events.filter((e) => e.account === eventAccountFilter);
     }
+    if (q) {
+      events = events.filter((e) => {
+        const hay = `${e.title || ""} ${e.detail || ""} ${e.account || ""} ${e.model || ""} ${e.jobId || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
     const el = $("#events-list");
+    const moreWrap = $("#events-more-wrap");
+    const moreBtn = $("#btn-events-more");
+
     if (events.length === 0) {
       el.innerHTML = `<div class="empty">${esc(tr("暂无匹配记录。", "No matching events."))}</div>`;
+      moreWrap?.classList.add("hidden");
       return;
     }
-    el.innerHTML = events
+
+    const shown = events.slice(0, eventsVisibleLimit);
+    const remaining = events.length - shown.length;
+    if (moreWrap && moreBtn) {
+      moreWrap.classList.toggle("hidden", remaining <= 0);
+      if (remaining > 0) {
+        moreBtn.textContent = tr(`加载更多（剩余 ${remaining} 条）`, `Load more (${remaining} left)`);
+      }
+    }
+
+    el.innerHTML = shown
       .map((e) => {
-        const notifyNote =
+        const chipsHtml =
           Array.isArray(e.notifyResults) && e.notifyResults.length
-            ? ` · ${tr("推送：", "Notify: ")}${e.notifyResults.map((r) => `${r.channel}:${r.ok ? tr("成功", "ok") : `${tr("失败", "fail")}(${r.error})`}`).join(", ")}`
+            ? `<div class="notify-chips">${e.notifyResults
+                .map((r) => {
+                  const chLabel = CHANNEL_LABEL_MAP[r.channel]?.() || r.channel;
+                  return r.ok
+                    ? `<span class="notify-chip ok">${esc(chLabel)} ✓</span>`
+                    : `<span class="notify-chip fail" title="${esc(r.error || "")}">${esc(chLabel)} ✗</span>`;
+                })
+                .join("")}</div>`
             : "";
         return `
           <div class="event-row ${esc(e.level || "info")}">
             <div class="event-head">
               <strong>${esc(maskText(tx(e.title || e.type)))}</strong>
-              <span class="muted small">${esc(fmtTime(e.at))}</span>
+              <span class="muted small" title="${esc(fmtTime(e.at))}">${esc(fmtAgo(e.at))} · ${esc(fmtTime(e.at))}</span>
             </div>
-            ${e.detail ? `<div class="small muted">${esc(maskText(tx(e.detail)))}${esc(notifyNote)}</div>` : ""}
+            ${e.detail ? `<div class="small muted">${esc(maskText(tx(e.detail)))}</div>` : ""}
+            ${chipsHtml}
             <div class="item-meta">
               ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
               ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(maskAccount(e.account))}</span>` : ""}
@@ -1370,6 +1570,7 @@
             <strong>⏳ ${esc(tr("正在校验 ", "Probing "))}<span class="mono">${esc(running.current?.model || "")}</span></strong>
             ${running.current?.account ? `<span class="muted small"> · ${esc(maskAccount(running.current.account))}</span>` : ""}
             <div id="probe-live-step" class="muted small" style="margin-top:3px;">${esc(formatProbeStepHint(running))}</div>
+            <div id="probe-live-steps">${renderLiveProbeStepsHtml(running)}</div>
           </div>
           <button class="btn danger small" type="button" data-cancel-probe="1" ${running?.cancelling ? "disabled" : ""}>${esc(running?.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消校验", "Cancel"))}</button>
         </div>`
@@ -1385,45 +1586,15 @@
       return;
     }
 
-    const verdictMap = {
-      ok: { cls: "ok", text: tr("指纹一致", "Match") },
-      degraded: { cls: "bad", text: tr("疑似降智", "Degraded") },
-      uncertain: { cls: "warn", text: tr("置信度不足", "Uncertain") },
-      cancelled: { cls: "muted", text: tr("已取消", "Cancelled") },
-      error: { cls: "warn", text: tr("采样出错", "Error") },
-    };
-    const v = verdictMap[probe.verdict] || verdictMap.error;
+    const v = getVerdictMeta(probe.verdict);
     const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
+    const topHtml = renderTopCandidatesBars(probe.topCandidates, probe.verdict);
 
-    const topHtml = (probe.topCandidates || []).length
-      ? `<div class="probe-bars">
-          ${probe.topCandidates
-            .map((c, i) => {
-              const pct = Math.max(0, Math.min(100, Number(c.probability || 0) * 100));
-              const isBadBar = i === 0 && probe.verdict === "degraded";
-              return `
-                <div class="probe-bar-row">
-                  <span class="mono" title="${esc(c.displayName || c.model)}">#${i + 1} ${esc(c.displayName || c.model)}</span>
-                  <div class="probe-bar-track"><div class="probe-bar-fill${isBadBar ? " bad" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
-                  <span class="probe-bar-pct">${pct.toFixed(1)}%</span>
-                </div>
-              `;
-            })
-            .join("")}
-        </div>`
-      : "";
-
-    const sampleStateMap = {
-      complete: { cls: "ok", text: tr("完成", "OK") },
-      truncated: { cls: "warn", text: tr("截断", "Truncated") },
-      failed: { cls: "bad", text: tr("失败", "Failed") },
-      cancelled: { cls: "muted", text: tr("取消", "Cancelled") },
-    };
     const samplesHtml = (probe.samples || []).length
       ? `<div class="probe-samples">
           ${probe.samples
             .map((s, idx) => {
-              const st = sampleStateMap[s.state] || { cls: "muted", text: s.state || "-" };
+              const st = getSampleStateMeta(s.state);
               const ttft = Number.isFinite(s.firstByteMs) ? `TTFT ${(s.firstByteMs / 1000).toFixed(1)}s` : "";
               const clickable = Boolean(probe.id && probe.verdict !== "cancelled");
               const openAttr = clickable
@@ -1449,6 +1620,11 @@
         </div>`
       : "";
 
+    const canRerun = !running && detReady && Boolean(probe.model);
+    const rerunBtnHtml = canRerun
+      ? `<button class="btn ghost small" type="button" data-probe-rerun='${esc(JSON.stringify({ model: probe.model, account: probe.account || "", api: probe.api || "auto" }))}'>${esc(tr("再测一次", "Re-run"))}</button>`
+      : "";
+
     const resultInner = `
       <div class="probe-result-head">
         <div class="row-gap">
@@ -1456,7 +1632,10 @@
           <span class="mono">${esc(probe.model)}</span>
           ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(probe.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
         </div>
-        <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+        <div class="row-gap">
+          <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+          ${rerunBtnHtml}
+        </div>
       </div>
       <div class="small muted">${esc(tx(probe.reason || ""))}</div>
       ${topHtml}
@@ -1469,7 +1648,7 @@
             <div class="muted small">${esc(tr("最近校验记录（点击切换对比，保留最近 10 条）", "Recent probes (click to compare, keeps last 10)"))}</div>
             ${allProbes
               .map((h) => {
-                const hv = verdictMap[h.verdict] || verdictMap.error;
+                const hv = getVerdictMeta(h.verdict);
                 const active = probe && h.id === probe.id;
                 const pct = Number.isFinite(h.probability) ? ` · ${fmtPct(h.probability)}` : "";
                 const who = h.account ? ` · ${maskAccount(h.account)}` : "";
@@ -1526,31 +1705,19 @@
     }
 
     const job = jobDetailState.job;
-    const verdictMap = {
-      ok: { cls: "ok", text: tr("指纹一致", "Match") },
-      degraded: { cls: "bad", text: tr("疑似降智", "Degraded") },
-      uncertain: { cls: "warn", text: tr("置信度不足", "Uncertain") },
-      cancelled: { cls: "muted", text: tr("已取消", "Cancelled") },
-      error: { cls: "warn", text: tr("采样出错", "Error") },
-    };
-    const v = verdictMap[job.verdict] || verdictMap.error;
+    const v = getVerdictMeta(job.verdict);
     const durSec = Number.isFinite(job.durationMs) ? `${(job.durationMs / 1000).toFixed(1)}s` : "";
+    const topHtml = renderTopCandidatesBars(job.topCandidates, job.verdict);
 
-    const topHtml = (job.topCandidates || []).length
-      ? `<div class="probe-bars">
-          ${job.topCandidates
-            .map((c, i) => {
-              const pct = Math.max(0, Math.min(100, Number(c.probability || 0) * 100));
-              const isBadBar = i === 0 && job.verdict === "degraded";
-              return `
-                <div class="probe-bar-row">
-                  <span class="mono" title="${esc(c.displayName || c.model)}">#${i + 1} ${esc(c.displayName || c.model)}</span>
-                  <div class="probe-bar-track"><div class="probe-bar-fill${isBadBar ? " bad" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
-                  <span class="probe-bar-pct">${pct.toFixed(1)}%</span>
-                </div>
-              `;
-            })
-            .join("")}
+    const expectedShort = job.model && job.model.includes("/") ? job.model.split("/").slice(1).join("/") : job.model || "-";
+    const compareHtml = job.prediction
+      ? `<div class="detail-compare">
+          <span class="muted">${esc(tr("预期模型", "Expected"))}</span>
+          <strong class="mono">${esc(expectedShort)}</strong>
+          <span class="detail-compare-arrow">→</span>
+          <span class="muted">${esc(tr("指纹判定", "Detected"))}</span>
+          <strong class="mono ${job.verdict === "degraded" ? "text-bad" : ""}">${esc(job.predictionName || job.prediction)}</strong>
+          ${Number.isFinite(job.probability) ? `<span class="badge ${v.cls}">${esc(fmtPct(job.probability))}</span>` : ""}
         </div>`
       : "";
 
@@ -1559,19 +1726,11 @@
     jobDetailState.activeSampleIdx = safeIdx;
     const active = samples[safeIdx] || null;
 
-    const sampleStateMap = {
-      complete: { cls: "ok", text: tr("完成", "OK") },
-      truncated: { cls: "warn", text: tr("截断", "Truncated") },
-      failed: { cls: "bad", text: tr("失败", "Failed") },
-      cancelled: { cls: "muted", text: tr("取消", "Cancelled") },
-      queued: { cls: "muted", text: tr("未执行", "Queued") },
-    };
-
     const tabsHtml = samples.length
       ? `<div class="sample-tabs" role="tablist">
           ${samples
             .map((s, idx) => {
-              const st = sampleStateMap[s.state] || { cls: "muted", text: s.state || "-" };
+              const st = getSampleStateMeta(s.state);
               const isAct = idx === safeIdx;
               return `
                 <button type="button" class="sample-tab${isAct ? " active" : ""}" role="tab" aria-selected="${isAct ? "true" : "false"}" data-detail-sample="${idx}">
@@ -1587,7 +1746,7 @@
 
     let sampleBodyHtml = "";
     if (active) {
-      const st = sampleStateMap[active.state] || { cls: "muted", text: active.state || "-" };
+      const st = getSampleStateMeta(active.state);
       const metaParts = [
         `<span class="badge ${st.cls}">${esc(st.text)}</span>`,
         `<span>${esc(tr(`提取 ${active.count ?? 0} / 要求 ${active.expected ?? 0}`, `Extracted ${active.count ?? 0} / ${active.expected ?? 0}`))}</span>`,
@@ -1642,6 +1801,7 @@
           </div>
           <span class="muted small">${[job.api, durSec ? `${tr("耗时 ", "")}${durSec}` : "", fmtTime(job.at)].filter(Boolean).map(esc).join(" · ")}</span>
         </div>
+        ${compareHtml}
         ${job.reason ? `<div class="small muted">${esc(maskText(tx(job.reason)))}</div>` : ""}
         ${topHtml}
       </div>
@@ -1765,10 +1925,53 @@
     const btn = $(`.tab[data-tab="${tabName}"]`);
     const panel = $(`#panel-${tabName}`);
     if (!btn || !panel) return;
+    activeTabName = tabName;
     $$(".tab").forEach((b) => b.classList.remove("active"));
     $$(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     panel.classList.add("active");
+  }
+
+  function closeRuleForm() {
+    editingRuleId = null;
+    $("#add-rule-form")?.classList.add("hidden");
+    const modelSel = $("#new-rule-model");
+    if (modelSel) modelSel.disabled = false;
+    if ($("#new-rule-allowed")) $("#new-rule-allowed").value = "";
+    if ($("#rule-form-title")) $("#rule-form-title").textContent = tr("新增监控规则", "Add Monitoring Rule");
+    if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存规则", "Save Rule");
+  }
+
+  function openRuleFormForEdit(rule) {
+    if (!rule) return;
+    editingRuleId = rule.id;
+    const form = $("#add-rule-form");
+    const modelSel = $("#new-rule-model");
+    if (!form || !modelSel) return;
+
+    if (![...modelSel.options].some((o) => o.value === rule.model)) {
+      const opt = document.createElement("option");
+      opt.value = rule.model;
+      opt.textContent = rule.model;
+      modelSel.appendChild(opt);
+    }
+    modelSel.value = rule.model;
+    modelSel.disabled = true;
+    $("#new-rule-scope").value = rule.accountScope === "selected" ? "selected" : "all_enabled";
+    $("#new-rule-allowed").value = (rule.allowedPredictions || []).join(", ");
+    renderAccountCheckboxesForSelectedModel();
+
+    if (rule.accountScope === "selected") {
+      const wanted = new Set((rule.accounts || []).map((a) => String(a).toLowerCase()));
+      $$("#new-rule-accounts input[type='checkbox']").forEach((cb) => {
+        cb.checked = wanted.has(String(cb.value).toLowerCase());
+      });
+    }
+
+    if ($("#rule-form-title")) $("#rule-form-title").textContent = tr(`编辑规则：${rule.model}`, `Edit Rule: ${rule.model}`);
+    if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存修改", "Save Changes");
+    form.classList.remove("hidden");
+    form.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   function bindAccountsDragSort() {
@@ -2045,15 +2248,92 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && jobDetailState.open) {
-        closeJobDetail();
+      if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === "s") {
+        if (activeTabName === "policy" && dirty.policy) {
+          e.preventDefault();
+          $("#btn-save-policy")?.click();
+          return;
+        }
+        if (activeTabName === "notify" && dirty.notify) {
+          e.preventDefault();
+          $("#btn-save-notify")?.click();
+          return;
+        }
       }
+      if (e.key === "Escape") {
+        if (jobDetailState.open) {
+          closeJobDetail();
+          return;
+        }
+        if (!$("#add-rule-form")?.classList.contains("hidden")) {
+          closeRuleForm();
+          return;
+        }
+      }
+      if (jobDetailState.open && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        const samples = jobDetailState.job?.samples || [];
+        if (samples.length > 1) {
+          e.preventDefault();
+          const delta = e.key === "ArrowRight" ? 1 : -1;
+          jobDetailState.activeSampleIdx = (jobDetailState.activeSampleIdx + delta + samples.length) % samples.length;
+          jobDetailState.viewMode = "raw";
+          renderJobDetailModal();
+        }
+      }
+    });
+
+    $("#kpi-grid")?.addEventListener("click", (e) => {
+      const kpiBtn = e.target.closest?.("[data-kpi-action]");
+      if (!kpiBtn) return;
+      const act = kpiBtn.dataset.kpiAction;
+      if (act === "policy") {
+        activateTab("policy");
+      } else if (act === "events") {
+        activateTab("events");
+      } else if (act === "recheck") {
+        const box = $("#recheck-box");
+        if (box && !box.classList.contains("hidden")) {
+          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } else {
+          activateTab("policy");
+        }
+      } else if (act === "issues") {
+        accountFilter = accountFilter === "issues" ? "all" : "issues";
+        renderAccounts();
+        $("#accounts-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    });
+
+    $("#account-filter-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest?.("[data-account-filter]");
+      if (!btn) return;
+      accountFilter = btn.dataset.accountFilter || "all";
+      renderAccounts();
+    });
+
+    $("#account-search")?.addEventListener("input", (e) => {
+      accountSearch = e.target.value || "";
+      renderAccounts();
     });
 
     $("#probe-result")?.addEventListener("click", (e) => {
       const cancelBtn = e.target.closest?.("[data-cancel-probe]");
       if (cancelBtn) {
         requestCancelCurrent(cancelBtn);
+        return;
+      }
+      const rerunBtn = e.target.closest?.("[data-probe-rerun]");
+      if (rerunBtn) {
+        try {
+          const p = JSON.parse(rerunBtn.dataset.probeRerun || "{}");
+          if (p.model && $("#probe-model")) {
+            $("#probe-model").value = p.model;
+            renderProbeAccountsDropdown(p.account || "");
+            if ($("#probe-account")) $("#probe-account").value = p.account || "";
+            if ($("#probe-api") && p.api) $("#probe-api").value = p.api;
+            $("#btn-run-probe")?.click();
+          }
+        } catch {}
         return;
       }
       const histBtn = e.target.closest?.("[data-probe-select]");
@@ -2064,11 +2344,23 @@
     });
 
     $("#btn-add-rule-toggle").addEventListener("click", () => {
-      $("#add-rule-form").classList.toggle("hidden");
+      const form = $("#add-rule-form");
+      if (!form) return;
+      if (!form.classList.contains("hidden") && !editingRuleId) {
+        closeRuleForm();
+        return;
+      }
+      editingRuleId = null;
+      const modelSel = $("#new-rule-model");
+      if (modelSel) modelSel.disabled = false;
+      $("#new-rule-scope").value = "all_enabled";
+      $("#new-rule-allowed").value = "";
+      renderAccountCheckboxesForSelectedModel();
+      if ($("#rule-form-title")) $("#rule-form-title").textContent = tr("新增监控规则", "Add Monitoring Rule");
+      if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存规则", "Save Rule");
+      form.classList.remove("hidden");
     });
-    $("#btn-add-rule-cancel").addEventListener("click", () => {
-      $("#add-rule-form").classList.add("hidden");
-    });
+    $("#btn-add-rule-cancel").addEventListener("click", closeRuleForm);
     $("#new-rule-model").addEventListener("change", renderAccountCheckboxesForSelectedModel);
     $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
 
@@ -2112,7 +2404,8 @@
     $("#btn-add-rule-confirm").addEventListener("click", () => {
       const model = $("#new-rule-model").value;
       if (!model) return showToast(tr("请先选择一个模型", "Please select a model"), "err");
-      if ((state.config?.targets || []).some((r) => r.model === model)) {
+      const existingTargets = state.config?.targets || [];
+      if (!editingRuleId && existingTargets.some((r) => r.model === model)) {
         return showToast(tr(`模型 ${model} 已在监控规则中`, `Model ${model} is already monitored`), "warn");
       }
       const provider = model.includes("/") ? model.split("/")[0] : "";
@@ -2129,27 +2422,33 @@
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const nextTargets = [
-        ...(state.config?.targets || []),
-        {
-          id: `rule-${Date.now().toString(36)}`,
-          enabled: true,
-          provider,
-          model,
-          accountScope,
-          accounts,
-          allowedPredictions,
-        },
-      ];
+      const isEdit = Boolean(editingRuleId);
+      const nextTargets = isEdit
+        ? existingTargets.map((r) =>
+            r.id === editingRuleId
+              ? { ...r, provider, model, accountScope, accounts, allowedPredictions }
+              : r,
+          )
+        : [
+            ...existingTargets,
+            {
+              id: `rule-${Date.now().toString(36)}`,
+              enabled: true,
+              provider,
+              model,
+              accountScope,
+              accounts,
+              allowedPredictions,
+            },
+          ];
       withButtonLoading($("#btn-add-rule-confirm"), tr("保存中…", "Saving…"), async () => {
         try {
           const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
           state.config = res.config;
-          $("#add-rule-form").classList.add("hidden");
-          $("#new-rule-allowed").value = "";
+          closeRuleForm();
           renderRules();
           renderAccounts();
-          showToast(tr("监控规则已添加", "Rule added"), "ok");
+          showToast(isEdit ? tr("监控规则已更新", "Rule updated") : tr("监控规则已添加", "Rule added"), "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -2178,14 +2477,31 @@
     });
 
     $("#rules-list").addEventListener("click", (e) => {
-      const delId = e.target.closest?.("[data-rule-del]")?.dataset?.ruleDel;
+      const editBtn = e.target.closest?.("[data-rule-edit]");
+      if (editBtn) {
+        const rule = (state.config?.targets || []).find((r) => r.id === editBtn.dataset.ruleEdit);
+        if (rule) openRuleFormForEdit(rule);
+        return;
+      }
+      const delBtn = e.target.closest?.("[data-rule-del]");
+      const delId = delBtn?.dataset?.ruleDel;
       if (!delId) return;
+      if (!requireInlineConfirm(delBtn, tr("确认删除？", "Confirm?"))) return;
+      if (editingRuleId === delId) closeRuleForm();
       const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
       mutateRule(nextTargets, tr("规则已删除", "Rule deleted"));
     });
 
     $("#accounts-list").addEventListener("click", (e) => {
       if (e.target.closest?.("[data-open-job]")) return;
+      const resetFilterBtn = e.target.closest?.("[data-reset-account-filter]");
+      if (resetFilterBtn) {
+        accountFilter = "all";
+        accountSearch = "";
+        if ($("#account-search")) $("#account-search").value = "";
+        renderAccounts();
+        return;
+      }
       const retryBtn = e.target.closest?.("[data-retry-boot]");
       if (retryBtn) {
         withButtonLoading(retryBtn, tr("重试中…", "Retrying…"), () => loadBootstrap(false));
@@ -2197,6 +2513,8 @@
       const restoreData = btn.dataset?.accRestore;
       const pauseData = btn.dataset?.accPause;
       if (!checkData && !restoreData && !pauseData) return;
+
+      if (pauseData && !requireInlineConfirm(btn, tr("确认暂停？", "Confirm?"))) return;
 
       const label = checkData
         ? tr("启动中…", "Starting…")
@@ -2229,6 +2547,10 @@
       });
     });
 
+    $$(".preset-btn[data-policy-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => applyPolicyPreset(btn.dataset.policyPreset));
+    });
+
     $$(".pill-btn[data-interval]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("#cfg-interval").value = btn.dataset.interval;
@@ -2238,8 +2560,13 @@
     });
 
     $("#cfg-interval").addEventListener("input", syncPolicyVisualStates);
+    $("#cfg-confidence")?.addEventListener("input", syncPolicyVisualStates);
     [
       "#cfg-schedule-enabled",
+      "#cfg-work-days",
+      "#cfg-work-hours",
+      "#cfg-work-start",
+      "#cfg-work-end",
       "#cfg-recheck-enabled",
       "#cfg-fuse-enabled",
       "#cfg-cooldown-enabled",
@@ -2253,7 +2580,22 @@
 
     $("#cfg-work-hours").addEventListener("change", (e) => {
       $("#work-hours-row").classList.toggle("hidden", !e.target.checked);
+      syncPolicyVisualStates();
     });
+
+    $("#btn-discard-policy")?.addEventListener("click", () => {
+      fillPolicyForm();
+      setDirty("policy", false);
+      showToast(tr("已还原未保存的策略更改", "Policy edits discarded"));
+    });
+
+    $("#btn-discard-notify")?.addEventListener("click", () => {
+      fillNotifyForm();
+      setDirty("notify", false);
+      showToast(tr("已还原未保存的推送更改", "Alert edits discarded"));
+    });
+
+    $("#ntf-wh-headers")?.addEventListener("input", validateWebhookHeadersInput);
 
     $("#btn-save-policy").addEventListener("click", () => {
       const onlyWorkHours = $("#cfg-work-hours").checked;
@@ -2332,6 +2674,9 @@
     });
 
     $("#btn-save-notify").addEventListener("click", () => {
+      if (!validateWebhookHeadersInput()) {
+        return showToast(tr("请先修正通用 Webhook 自定义 Headers 的 JSON 格式", "Fix invalid JSON in Webhook headers first"), "warn");
+      }
       withButtonLoading($("#btn-save-notify"), tr("保存中…", "Saving…"), async () => {
         try {
           const res = await api("config", { method: "PUT", body: { notifications: collectNotifyDraft() } });
@@ -2368,6 +2713,7 @@
     $$(".seg-btn[data-event-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         eventFilter = btn.dataset.eventFilter || "all";
+        eventsVisibleLimit = 40;
         $$(".seg-btn[data-event-filter]").forEach((b) => b.classList.toggle("active", b === btn));
         renderEvents();
       });
@@ -2375,6 +2721,18 @@
 
     $("#events-account-filter")?.addEventListener("change", (e) => {
       eventAccountFilter = e.target.value || "";
+      eventsVisibleLimit = 40;
+      renderEvents();
+    });
+
+    $("#events-search")?.addEventListener("input", (e) => {
+      eventSearch = e.target.value || "";
+      eventsVisibleLimit = 40;
+      renderEvents();
+    });
+
+    $("#btn-events-more")?.addEventListener("click", () => {
+      eventsVisibleLimit += 40;
       renderEvents();
     });
 
@@ -2423,7 +2781,9 @@
     });
 
     $("#btn-clear-events").addEventListener("click", () => {
-      withButtonLoading($("#btn-clear-events"), tr("清空中…", "Clearing…"), async () => {
+      const btn = $("#btn-clear-events");
+      if (!requireInlineConfirm(btn, tr("确认清空？", "Confirm?"))) return;
+      withButtonLoading(btn, tr("清空中…", "Clearing…"), async () => {
         try {
           await api("events/clear", { method: "POST" });
           showToast(tr("日志已清空", "Log cleared"));
@@ -2535,6 +2895,19 @@
     }
     if (Date.now() - lastBootstrapAt > 30000) {
       loadBootstrap(true).catch(() => {});
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    if (sse) {
+      try {
+        sse.close();
+      } catch {}
+      sse = null;
+    }
+    stopFallbackPoll();
+    if (runningElapsedTimer) {
+      clearInterval(runningElapsedTimer);
+      runningElapsedTimer = null;
     }
   });
   setInterval(() => {

@@ -66,6 +66,7 @@ export class MagpieClient {
     this.authPromise = null;
     this.quotaCacheTtlMs = quotaCacheTtlMs;
     this.quotaCache = null;
+    this.quotaPromise = null;
   }
 
   invalidateAuth() {
@@ -74,6 +75,7 @@ export class MagpieClient {
     this.authenticated = false;
     this.authPromise = null;
     this.quotaCache = null;
+    this.quotaPromise = null;
   }
 
   getWebKey() {
@@ -216,6 +218,7 @@ export class MagpieClient {
       await res.body?.cancel?.().catch(() => {});
       this.cookie = "";
       this.authenticated = false;
+      await this.authenticate(true);
       return this.api(method, pathname, { body, retryAuth: false, retryTransient, timeoutMs });
     }
 
@@ -261,56 +264,69 @@ export class MagpieClient {
     if (!force && this.quotaCache && Date.now() - this.quotaCache.at < this.quotaCacheTtlMs) {
       return this.quotaCache.map;
     }
-    const map = new Map();
-    const ingest = (entry) => {
-      if (!entry?.provider || !entry?.user) return;
-      const key = `${entry.provider}::${String(entry.user).toLowerCase()}`;
-      const windows = (entry.windows || []).map((w) => {
-        const used = Number.isFinite(Number(w.used)) ? Number(w.used) : null;
-        const remaining = Number.isFinite(Number(w.remaining))
-          ? Number(w.remaining)
-          : used !== null
-            ? Math.max(0, 100 - used)
-            : null;
-        return {
-          name: w.name || "",
-          used: used !== null ? Math.round(used) : null,
-          remaining: remaining !== null ? Math.round(remaining) : null,
-          resetsAt: w.resetsAt || null,
-        };
-      });
-      if (windows.length > 0) map.set(key, windows);
-    };
+    if (!force && this.quotaPromise) {
+      return this.quotaPromise;
+    }
 
-    try {
-      const data = await this.api("GET", "/api/usage/quotas", { timeoutMs: 8000 });
-      const items = Array.isArray(data) ? data : Array.isArray(data?.quotas) ? data.quotas : [];
-      for (const item of items) ingest(item?.quota || item);
-      if (map.size > 0) {
-        this.quotaCache = { at: Date.now(), map };
-        return map;
+    const task = (async () => {
+      const map = new Map();
+      const ingest = (entry) => {
+        if (!entry?.provider || !entry?.user) return;
+        const key = `${entry.provider}::${String(entry.user).toLowerCase()}`;
+        const windows = (entry.windows || []).map((w) => {
+          const used = Number.isFinite(Number(w.used)) ? Number(w.used) : null;
+          const remaining = Number.isFinite(Number(w.remaining))
+            ? Number(w.remaining)
+            : used !== null
+              ? Math.max(0, 100 - used)
+              : null;
+          return {
+            name: w.name || "",
+            used: used !== null ? Math.round(used) : null,
+            remaining: remaining !== null ? Math.round(remaining) : null,
+            resetsAt: w.resetsAt || null,
+          };
+        });
+        if (windows.length > 0) map.set(key, windows);
+      };
+
+      try {
+        const data = await this.api("GET", "/api/usage/quotas", { timeoutMs: 8000 });
+        const items = Array.isArray(data) ? data : Array.isArray(data?.quotas) ? data.quotas : [];
+        for (const item of items) ingest(item?.quota || item);
+        if (map.size > 0) {
+          this.quotaCache = { at: Date.now(), map };
+          return map;
+        }
+      } catch {
+        if (this.quotaCache?.map?.size > 0) {
+          return this.quotaCache.map;
+        }
+        // fallback to local quotas.json on cold start
       }
-    } catch {
-      if (this.quotaCache?.map?.size > 0) {
+
+      try {
+        const qFile = path.join(os.homedir(), ".config", "magpie", "quotas.json");
+        if (fs.existsSync(qFile)) {
+          const raw = JSON.parse(fs.readFileSync(qFile, "utf8"));
+          for (const val of Object.values(raw || {})) ingest(val?.quota || val);
+        }
+      } catch {
+        // ignore
+      }
+      if (map.size === 0 && this.quotaCache?.map?.size > 0) {
         return this.quotaCache.map;
       }
-      // fallback to local quotas.json on cold start
-    }
+      this.quotaCache = { at: Date.now(), map };
+      return map;
+    })();
 
+    this.quotaPromise = task;
     try {
-      const qFile = path.join(os.homedir(), ".config", "magpie", "quotas.json");
-      if (fs.existsSync(qFile)) {
-        const raw = JSON.parse(fs.readFileSync(qFile, "utf8"));
-        for (const val of Object.values(raw || {})) ingest(val?.quota || val);
-      }
-    } catch {
-      // ignore
+      return await task;
+    } finally {
+      if (this.quotaPromise === task) this.quotaPromise = null;
     }
-    if (map.size === 0 && this.quotaCache?.map?.size > 0) {
-      return this.quotaCache.map;
-    }
-    this.quotaCache = { at: Date.now(), map };
-    return map;
   }
 
   parseSubscriptionProviders(data, quotasMap) {

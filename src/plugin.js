@@ -83,7 +83,7 @@ export async function startGuardService(options = {}) {
       started.server.once("close", () => {
         if (!closed && srv === started) {
           srv = null;
-          scheduleRecovery();
+          scheduleRecovery(true);
         }
       });
       engine.start();
@@ -107,14 +107,20 @@ export async function startGuardService(options = {}) {
   };
 
   let recoveryTimer = null;
-  const scheduleRecovery = () => {
+  let recoveryAttempt = 0;
+  const scheduleRecovery = (resetBackoff = false) => {
     if (closed || srv) return;
+    if (resetBackoff) recoveryAttempt = 0;
     if (recoveryTimer) clearTimeout(recoveryTimer);
+    const delays = [1000, 2000, 4000, 8000, 10000];
+    const delayMs = delays[Math.min(recoveryAttempt, delays.length - 1)];
+    recoveryAttempt++;
     recoveryTimer = setTimeout(() => {
       recoveryTimer = null;
       triggerEnsure()
         .then(() => {
           lastErrMsg = "";
+          if (srv) recoveryAttempt = 0;
         })
         .catch((err) => {
           const msg = err?.message || String(err);
@@ -124,9 +130,9 @@ export async function startGuardService(options = {}) {
           }
         })
         .finally(() => {
-          scheduleRecovery();
+          scheduleRecovery(false);
         });
-    }, 1000);
+    }, delayMs);
     if (typeof recoveryTimer.unref === "function") recoveryTimer.unref();
   };
 

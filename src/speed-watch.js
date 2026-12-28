@@ -5,7 +5,27 @@ import path from "node:path";
 import { stripProviderPrefix } from "./config.js";
 
 const DEFAULT_TAIL_MAX_BYTES = 4 * 1024 * 1024;
-let parsedTailCache = null;
+const MAX_TAIL_CACHE_ENTRIES = 4;
+const tailCache = new Map();
+
+function getCachedTail(filePath, maxBytes, stat) {
+  const key = `${filePath}::${maxBytes}`;
+  const entry = tailCache.get(key);
+  if (entry && entry.mtimeMs === stat.mtimeMs && entry.size === stat.size) {
+    return entry.records;
+  }
+  return null;
+}
+
+function setCachedTail(filePath, maxBytes, stat, records) {
+  const key = `${filePath}::${maxBytes}`;
+  if (tailCache.has(key)) tailCache.delete(key);
+  else if (tailCache.size >= MAX_TAIL_CACHE_ENTRIES) {
+    const oldest = tailCache.keys().next().value;
+    if (oldest) tailCache.delete(oldest);
+  }
+  tailCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, records });
+}
 
 export function defaultUsageLogPath() {
   return process.env.MAGPIE_USAGE_LOG || path.join(os.homedir(), ".config", "magpie", "usage.jsonl");
@@ -218,18 +238,10 @@ export function scanUsageSpeed(options = {}) {
   } catch {
     return { logFound: false, metrics: {}, anomalies: [] };
   }
-  let records;
-  if (
-    parsedTailCache &&
-    parsedTailCache.filePath === filePath &&
-    parsedTailCache.mtimeMs === stat.mtimeMs &&
-    parsedTailCache.size === stat.size &&
-    parsedTailCache.maxBytes === maxBytes
-  ) {
-    records = parsedTailCache.records;
-  } else {
+  let records = getCachedTail(filePath, maxBytes, stat);
+  if (!records) {
     records = parseUsageLines(readTailLines(filePath, maxBytes));
-    parsedTailCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, maxBytes, records };
+    setCachedTail(filePath, maxBytes, stat, records);
   }
   return { logFound: true, ...analyzeParsedRecords(records, options) };
 }
@@ -243,18 +255,10 @@ export async function scanUsageSpeedAsync(options = {}) {
   } catch {
     return { logFound: false, metrics: {}, anomalies: [] };
   }
-  let records;
-  if (
-    parsedTailCache &&
-    parsedTailCache.filePath === filePath &&
-    parsedTailCache.mtimeMs === stat.mtimeMs &&
-    parsedTailCache.size === stat.size &&
-    parsedTailCache.maxBytes === maxBytes
-  ) {
-    records = parsedTailCache.records;
-  } else {
+  let records = getCachedTail(filePath, maxBytes, stat);
+  if (!records) {
     records = parseUsageLines(await readTailLinesAsync(filePath, maxBytes));
-    parsedTailCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, maxBytes, records };
+    setCachedTail(filePath, maxBytes, stat, records);
   }
   return { logFound: true, ...analyzeParsedRecords(records, options) };
 }

@@ -16,7 +16,30 @@ export const SDK_VERSION = "0.4.0";
 export const BANK_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MANIFEST_LIMIT = 1024 * 1024;
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+const PROXY_BODY_TIMEOUT_MS = 15000;
 const VALID_APIS = ["responses", "chat_completions", "messages"];
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new Error("Aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 export function isNonRetryableSampleError(error) {
   return /\b(401|403|404|429)\b|usage_limit|insufficient_quota|quota.*exceeded|rate.?limit|invalid_api_key|token.*expired|model_not_found|unknown model/i.test(
@@ -230,50 +253,60 @@ class ScopedGatewayProxy {
     this.fetch = fetchImpl;
     this.server = null;
     this.port = 0;
+    this.startPromise = null;
     this.routes = new Map();
   }
 
   async ensureStarted() {
     if (this.server && this.port) return this.port;
-    const server = http.createServer((req, res) => {
-      this.handleRequest(req, res).catch((err) => {
-        if (!res.headersSent) {
-          res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ error: { message: err?.message || String(err) } }));
-        } else {
-          try {
-            res.destroy(err instanceof Error ? err : undefined);
-          } catch {
-            // ignore
+    if (this.startPromise) return this.startPromise;
+    const task = (async () => {
+      const server = http.createServer((req, res) => {
+        this.handleRequest(req, res).catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: { message: err?.message || String(err) } }));
+          } else {
+            try {
+              res.destroy(err instanceof Error ? err : undefined);
+            } catch {
+              // ignore
+            }
           }
+        });
+      });
+
+      server.keepAliveTimeout = 65000;
+      server.headersTimeout = 70000;
+      server.on("close", () => {
+        if (this.server === server) {
+          this.server = null;
+          this.port = 0;
         }
       });
-    });
-
-    server.keepAliveTimeout = 65000;
-    server.headersTimeout = 70000;
-    server.on("close", () => {
-      if (this.server === server) {
-        this.server = null;
-        this.port = 0;
-      }
-    });
-    server.on("error", (err) => {
-      console.warn(`[fingerprint-guard] Scoped proxy error: ${err?.message || err}`);
-    });
-
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
+      server.on("error", (err) => {
+        console.warn(`[fingerprint-guard] Scoped proxy error: ${err?.message || err}`);
       });
-    });
 
-    const addr = server.address();
-    this.server = server;
-    this.port = typeof addr === "object" && addr ? addr.port : 0;
-    return this.port;
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+
+      const addr = server.address();
+      this.server = server;
+      this.port = typeof addr === "object" && addr ? addr.port : 0;
+      return this.port;
+    })();
+    this.startPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.startPromise === task) this.startPromise = null;
+    }
   }
 
   registerRoute({ model, account, session, api, signal }) {
@@ -320,15 +353,32 @@ class ScopedGatewayProxy {
 
     const chunks = [];
     let totalBytes = 0;
-    for await (const chunk of req) {
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_PROXY_BODY_BYTES) {
-        res.writeHead(413, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { message: "Sample request body too large" } }));
-        req.destroy();
+    let bodyTimedOut = false;
+    const bodyTimer = setTimeout(() => {
+      bodyTimedOut = true;
+      req.destroy(new Error("Sample request body timeout"));
+    }, PROXY_BODY_TIMEOUT_MS);
+    if (typeof bodyTimer.unref === "function") bodyTimer.unref();
+    try {
+      for await (const chunk of req) {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_PROXY_BODY_BYTES) {
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Sample request body too large" } }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      }
+    } catch (err) {
+      if (bodyTimedOut && !res.headersSent) {
+        res.writeHead(408, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Sample request body timeout" } }));
         return;
       }
-      chunks.push(chunk);
+      throw err;
+    } finally {
+      clearTimeout(bodyTimer);
     }
 
     const { url: gwUrl, apiKey: gwKey } = this.getGatewayInfo();
@@ -425,7 +475,19 @@ class ScopedGatewayProxy {
             }
             armIdle();
             if (res.destroyed || res.writableEnded) break;
-            res.write(value);
+            if (!res.write(value)) {
+              await new Promise((resolve) => {
+                const doneDrain = () => {
+                  res.off("drain", doneDrain);
+                  res.off("close", doneDrain);
+                  res.off("error", doneDrain);
+                  resolve();
+                };
+                res.once("drain", doneDrain);
+                res.once("close", doneDrain);
+                res.once("error", doneDrain);
+              });
+            }
           }
         } finally {
           if (idleTimer) clearTimeout(idleTimer);
@@ -983,7 +1045,7 @@ export class LocalFingerprintDetector {
     const proxyPort = await this.proxy.ensureStarted();
 
     let modelInfo = this.catalogCache.models.find((m) => m.id === model) || null;
-    if (!modelInfo) {
+    if (!modelInfo && normalizeApiChoice(api) === "auto") {
       try {
         modelInfo = (await this.getModelsAndAccounts({ force: true })).models.find((m) => m.id === model) || null;
       } catch {
@@ -1076,21 +1138,24 @@ export class LocalFingerprintDetector {
         const routeEntry = this.proxy.registerRoute({ model, account, session, api: resolvedApi, signal: combinedSignal });
         const remainSec = Math.max(10, Math.min(120, Math.floor((deadlineMs - Date.now()) / 1000)));
         try {
-          const sample = await this.requestSample(
-            {
-              baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
-              apiKey: routeEntry.token,
-              model,
-              api: resolvedApi,
-              effort: effort || "",
-              serviceTier: serviceTier || "default",
-              stream: true,
-              strict: Boolean(strict),
-              count: 3,
-              parallel: 1,
-              timeout: remainSec,
-            },
-            ch,
+          const sample = await raceWithSignal(
+            this.requestSample(
+              {
+                baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
+                apiKey: routeEntry.token,
+                model,
+                api: resolvedApi,
+                effort: effort || "",
+                serviceTier: serviceTier || "default",
+                stream: true,
+                strict: Boolean(strict),
+                count: 3,
+                parallel: 1,
+                timeout: remainSec,
+              },
+              ch,
+            ),
+            combinedSignal,
           );
           if (!combinedSignal.aborted && (sample.state === "complete" || sample.state === "truncated")) {
             await this.lookupRouteProvenance(routeEntry.provenance);

@@ -1,263 +1,24 @@
 import { EventEmitter } from "node:events";
 import { stripProviderPrefix } from "./config.js";
+import { buildJobDetailRecord, evaluateFingerprintJob, isModelMatch, makeErrorEvaluation } from "./evaluator.js";
 import { sleepAbortable } from "./local-detector.js";
 import { isQuotaExhausted } from "./magpie-client.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
+import { computeNextPatrolTimeMs, getBeijingHour, isWithinScheduleWindow } from "./scheduler.js";
 import { scanUsageSpeedAsync } from "./speed-watch.js";
 
-export { stripProviderPrefix };
+export { computeNextPatrolTimeMs, evaluateFingerprintJob, isModelMatch, isWithinScheduleWindow, stripProviderPrefix };
 
 function norm(s) {
   return String(s || "").trim().toLowerCase();
 }
 
-export function isModelMatch(expectedModel, prediction, predictionName = "", allowedPredictions = []) {
-  const expectedBase = norm(stripProviderPrefix(expectedModel));
-  const expectedFull = norm(expectedModel);
-  const pred = norm(prediction);
-  const predName = norm(predictionName);
-
-  if (!pred) return false;
-  if (pred === expectedBase || pred === expectedFull) return true;
-  if (predName && (predName === expectedBase || predName === expectedFull)) return true;
-
-  if (predName.includes("/")) {
-    const parts = predName.split("/").map(norm).filter(Boolean);
-    if (parts.includes(expectedBase)) return true;
-    const prefixMatch = parts[0]?.match(/^([a-z]+-)/);
-    if (prefixMatch) {
-      const prefix = prefixMatch[1];
-      for (const p of parts.slice(1)) {
-        if (!p.startsWith(prefix) && `${prefix}${p}` === expectedBase) return true;
-      }
-    }
-  }
-
-  for (const allow of allowedPredictions || []) {
-    const a = norm(allow);
-    if (a && (a === pred || a === predName || stripProviderPrefix(a) === pred)) return true;
-  }
-  return false;
-}
-
-function makeErrorEvaluation(expectedModel, reason, extra = {}) {
-  return {
-    verdict: "error",
-    jobId: "",
-    expectedModel,
-    expectedBase: stripProviderPrefix(expectedModel),
-    prediction: null,
-    predictionName: null,
-    probability: null,
-    decision: null,
-    topCandidates: [],
-    provenanceMismatch: false,
-    responseModels: [],
-    reason,
-    ...extra,
-  };
-}
-
-export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 85, allowedPredictions = [] } = {}) {
-  const jobId = job?.id || "";
-  const result = Array.isArray(job?.results) ? job.results[0] : null;
-  const provenanceMismatch = Boolean(result?.provenance?.some((p) => p?.mismatch));
-  const responseModels = [...new Set((result?.samples || []).map((s) => s?.response_model).filter(Boolean))];
-
-  if (!job || job.state !== "completed" || !result || result.state !== "completed") {
-    const samples = Array.isArray(result?.samples) ? result.samples : [];
-    const okSamples = samples.filter((s) => s?.state === "complete" || s?.state === "truncated").length;
-    const sampleErrs = [...new Set(samples.map((s) => String(s?.error || "").trim()).filter(Boolean))];
-    let errMsg = result?.error || job?.error || "";
-    if (!errMsg && sampleErrs.length > 0) {
-      errMsg = `采样部分失败 (${okSamples}/${samples.length} 成功)：${sampleErrs.slice(0, 2).join("；")}`;
-    } else if (!errMsg) {
-      errMsg = `检测未完成 (job=${job?.state || "unknown"}, target=${result?.state || "none"})`;
-    }
-    const partialPred = result?.analysis?.decision === "partial" ? result?.analysis?.prediction : null;
-    if (partialPred) errMsg += `（已有样本偏向 ${partialPred}）`;
-
-    return makeErrorEvaluation(expectedModel, errMsg, {
-      jobId,
-      prediction: partialPred,
-      predictionName: result?.analysis?.prediction_name || partialPred,
-      decision: result?.analysis?.decision || null,
-      provenanceMismatch,
-      responseModels,
-    });
-  }
-
-  const analysis = result.analysis;
-  const resultsList = Array.isArray(analysis?.results) ? analysis.results : [];
-  const top = resultsList[0] || null;
-  const prediction = analysis?.prediction || top?.model || null;
-  const predictionName = analysis?.prediction_name || top?.display_name || prediction;
-  const probability = Number.isFinite(Number(top?.probability)) ? Number(top.probability) : null;
-  const topCandidates = resultsList.slice(0, 3).map((r) => ({
-    model: r.model,
-    displayName: r.display_name || r.model,
-    probability: Number(r.probability || 0),
-    score: Number(r.score || 0),
-  }));
-
-  const base = {
-    jobId,
-    expectedModel,
-    expectedBase: stripProviderPrefix(expectedModel),
-    prediction,
-    predictionName,
-    probability,
-    decision: analysis?.decision || "unscored",
-    topCandidates,
-    provenanceMismatch,
-    responseModels,
-  };
-
-  if (!analysis || analysis.decision !== "scored" || !prediction) {
-    return { ...base, verdict: "uncertain", reason: `指纹未能给出有效评分 (decision=${analysis?.decision || "none"})` };
-  }
-
-  const pct = probability !== null ? probability * 100 : 0;
-  if (isModelMatch(expectedModel, prediction, predictionName, allowedPredictions)) {
-    return { ...base, verdict: "ok", reason: `指纹一致：${prediction} (${pct.toFixed(2)}%)` };
-  }
-  if (pct >= confidenceThreshold) {
-    return {
-      ...base,
-      verdict: "degraded",
-      reason: `疑似模型替换/降智：预期 ${base.expectedBase}，实际指纹 ${prediction} (${pct.toFixed(2)}% >= ${confidenceThreshold}%)`,
-    };
-  }
-  return {
-    ...base,
-    verdict: "uncertain",
-    reason: `预测为 ${prediction}，但置信度 ${pct.toFixed(2)}% 低于阈值 ${confidenceThreshold}%，暂不判定降智`,
-  };
-}
-
-function buildJobDetailRecord(job, evaluation, meta = {}) {
-  const id = String(meta.id || evaluation?.jobId || job?.id || "").trim();
-  if (!id) return null;
-  const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
-  const challenges = Array.isArray(targetRes?.challenges) ? targetRes.challenges : [];
-  const rawSamples = Array.isArray(targetRes?.samples) ? targetRes.samples : [];
-  const samples = rawSamples.map((s, idx) => ({
-    index: idx + 1,
-    state: s?.state || "unknown",
-    prompt: typeof s?.prompt === "string" && s.prompt ? s.prompt : String(challenges[idx]?.prompt || ""),
-    rawText: typeof s?.raw_text === "string" ? s.raw_text : typeof s?.rawText === "string" ? s.rawText : "",
-    text: typeof s?.text === "string" ? s.text : "",
-    count: Number.isFinite(Number(s?.count)) ? Number(s.count) : 0,
-    expected: Number.isFinite(Number(s?.expected_count ?? s?.expected)) ? Number(s.expected_count ?? s.expected) : 0,
-    firstByteMs: s?.first_byte_ms ?? s?.firstByteMs ?? null,
-    responseModel: s?.response_model || s?.responseModel || null,
-    responseId: s?.response_id || s?.responseId || null,
-    error: s?.error || null,
-  }));
-
-  const createdMs = Date.parse(job?.createdAt || "");
-  const finishedMs = Date.parse(job?.finishedAt || "");
-  const durationMs = Number.isFinite(meta.durationMs)
-    ? meta.durationMs
-    : Number.isFinite(createdMs) && Number.isFinite(finishedMs) && finishedMs >= createdMs
-      ? finishedMs - createdMs
-      : null;
-
-  return {
-    id,
-    at: meta.at || job?.finishedAt || new Date().toISOString(),
-    startedAt: job?.createdAt || null,
-    durationMs,
-    kind: meta.kind || "check",
-    provider: meta.provider || "",
-    account: meta.account || "",
-    model: meta.model || evaluation?.expectedModel || "",
-    api: targetRes?.api || meta.api || "auto",
-    bankBuiltAt: job?.bank?.builtAt || null,
-    sdkVersion: job?.bank?.sdk || null,
-    verdict: meta.verdict || evaluation?.verdict || "error",
-    prediction: evaluation?.prediction || null,
-    predictionName: evaluation?.predictionName || null,
-    probability: evaluation?.probability ?? null,
-    reason: meta.reason || evaluation?.reason || "",
-    topCandidates: Array.isArray(evaluation?.topCandidates) ? evaluation.topCandidates : [],
-    samples,
-  };
-}
-
-function getZonedDayAndHour(now = new Date()) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: process.env.MAGPIE_GUARD_TZ || "Asia/Shanghai",
-      weekday: "short",
-      hour: "2-digit",
-      hour12: false,
-      hourCycle: "h23",
-    }).formatToParts(now);
-    const wd = parts.find((p) => p.type === "weekday")?.value || "";
-    const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-    const day = Object.hasOwn(dayMap, wd) ? dayMap[wd] : now.getDay();
-    const h = Number(parts.find((p) => p.type === "hour")?.value);
-    const hour = Number.isFinite(h) ? h % 24 : now.getHours();
-    return { day, hour };
-  } catch {
-    return { day: now.getDay(), hour: now.getHours() };
-  }
-}
-
-export function isWithinScheduleWindow(scheduleCfg, now = new Date()) {
-  if (!scheduleCfg) return true;
-  const { day, hour } = getZonedDayAndHour(now);
-  if (scheduleCfg.workDaysOnly && (day === 0 || day === 6)) return false;
-  if (scheduleCfg.onlyWorkHours) {
-    const start = Number(scheduleCfg.workStartHour ?? 8);
-    const end = Number(scheduleCfg.workEndHour ?? 22);
-    if (start < end && (hour < start || hour >= end)) return false;
-    if (start > end && hour < start && hour >= end) return false;
-  }
-  return true;
-}
-
-export function computeNextPatrolTimeMs(
-  scheduleCfg,
-  lastPatrolAt,
-  nowMs = Date.now(),
-  { minDelayMs = 15000, overdueDelayMs = 60000, overrideDelayMs = null } = {},
-) {
-  const intervalMs = Math.max(5, Number(scheduleCfg?.intervalMinutes || 120)) * 60 * 1000;
-  let targetMs;
-  if (overrideDelayMs !== null && Number.isFinite(Number(overrideDelayMs))) {
-    targetMs = nowMs + Math.max(minDelayMs, Number(overrideDelayMs));
-  } else {
-    const last = lastPatrolAt ? Date.parse(lastPatrolAt) : NaN;
-    if (Number.isFinite(last)) {
-      const elapsed = nowMs - last;
-      targetMs = elapsed >= intervalMs ? nowMs + overdueDelayMs : nowMs + Math.max(minDelayMs, intervalMs - elapsed);
-    } else {
-      targetMs = nowMs + intervalMs;
-    }
-  }
-
-  if (isWithinScheduleWindow(scheduleCfg, new Date(targetMs))) {
-    return targetMs;
-  }
-
-  // Advance in 30-min steps (handles half-hour timezones too) to the start of the next eligible window.
-  const stepMs = 30 * 60 * 1000;
-  let probe = Math.floor(targetMs / stepMs) * stepMs + stepMs + 5000;
-  for (let i = 0; i < 8 * 48; i++) {
-    if (isWithinScheduleWindow(scheduleCfg, new Date(probe))) return probe;
-    probe += stepMs;
-  }
-  return nowMs + intervalMs;
-}
-
-function getBeijingHour(now = new Date()) {
-  return getZonedDayAndHour(now).hour;
-}
-
 function stateKey(provider, account, model) {
   return `${provider}::${account || "_default"}::${model}`;
+}
+
+function canonicalRecheckKey(provider, account, model) {
+  return `${norm(provider)}::${norm(account || "_default")}::${norm(model)}`;
 }
 
 function fuseKey(provider, account) {
@@ -295,6 +56,7 @@ export class GuardEngine extends EventEmitter {
     this.cooldownScanInFlight = false;
     this.pendingRechecks = new Map();
     this.notificationBatches = new Map();
+    this.activeRecheckBatchId = null;
     this.runningTask = null;
     this.pendingTaskCount = 0;
     this.queue = Promise.resolve();
@@ -410,20 +172,23 @@ export class GuardEngine extends EventEmitter {
     const saved = this.stateStore.state.pendingRechecks || {};
     const now = Date.now();
     const maxStaleMs = 30 * 60 * 1000;
+    const normalized = {};
     let changed = false;
 
-    for (const [key, entry] of Object.entries(saved)) {
+    for (const [rawKey, entry] of Object.entries(saved)) {
       const dueMs = Date.parse(entry?.dueAt || "");
       if (!entry?.model || !Number.isFinite(dueMs) || now - dueMs > maxStaleMs) {
-        delete saved[key];
         changed = true;
         continue;
       }
+      const key = canonicalRecheckKey(entry.provider, entry.account, entry.model);
+      if (key !== rawKey) changed = true;
+      normalized[key] = entry;
       this.armRecheckTimer(key, entry, Math.max(5000, dueMs - now));
     }
 
     if (changed) {
-      this.stateStore.state.pendingRechecks = saved;
+      this.stateStore.state.pendingRechecks = normalized;
       this.stateStore.save();
     }
   }
@@ -592,8 +357,9 @@ export class GuardEngine extends EventEmitter {
         continue;
       }
 
-      const key = stateKey(anom.provider, anom.account, rule.model);
-      if (this.pendingRechecks.has(key) || this.stateStore.state.accountStates[key]?.status === "degraded") continue;
+      const key = this.resolveStateKey(anom.provider, anom.account, rule.model);
+      const rkey = canonicalRecheckKey(anom.provider, anom.account, rule.model);
+      if (this.pendingRechecks.has(rkey) || this.stateStore.state.accountStates[key]?.status === "degraded") continue;
 
       const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
       if (Date.now() - lastTrig < cooldownMs) continue;
@@ -817,6 +583,7 @@ export class GuardEngine extends EventEmitter {
         lastProbability: evaluation.probability,
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
+        lastCheckError: null,
         consecutiveDegraded: 0,
       });
 
@@ -1151,7 +918,7 @@ export class GuardEngine extends EventEmitter {
         for (let i = 0; i < items.length; i++) {
           if (abortController.signal.aborted || this.stopped) break;
           const item = items[i];
-          if (this.pendingRechecks.has(stateKey(item.provider, item.account, item.model))) {
+          if (this.pendingRechecks.has(canonicalRecheckKey(item.provider, item.account, item.model))) {
             summary.suspect++;
             this.runningTask.progress = i + 1;
             this.emitUpdate("patrol_progress");
@@ -1442,10 +1209,18 @@ export class GuardEngine extends EventEmitter {
 
   hasPendingRechecksForBatch(batchId) {
     if (!batchId) return false;
+    if (this.activeRecheckBatchId === batchId) return true;
     for (const item of this.pendingRechecks.values()) {
       if (item.batchId === batchId) return true;
     }
     return false;
+  }
+
+  pruneStaleNotificationBatches() {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const [k, bucket] of this.notificationBatches.entries()) {
+      if ((bucket?.createdAt || 0) < cutoff) this.notificationBatches.delete(k);
+    }
   }
 
   async sendOrBufferNotification(cfg, alertEvent, notifyBatchKey = null) {
@@ -1454,16 +1229,18 @@ export class GuardEngine extends EventEmitter {
         { channel: "dispatch", ok: false, error: e?.message || String(e) },
       ]);
     }
-    const list = this.notificationBatches.get(notifyBatchKey) || [];
-    list.push(alertEvent);
-    this.notificationBatches.set(notifyBatchKey, list);
+    this.pruneStaleNotificationBatches();
+    const bucket = this.notificationBatches.get(notifyBatchKey) || { createdAt: Date.now(), items: [] };
+    bucket.items.push(alertEvent);
+    this.notificationBatches.set(notifyBatchKey, bucket);
     return [];
   }
 
   async flushNotificationBatch(notifyBatchKey) {
     if (!notifyBatchKey) return [];
-    const items = this.notificationBatches.get(notifyBatchKey);
+    const bucket = this.notificationBatches.get(notifyBatchKey);
     this.notificationBatches.delete(notifyBatchKey);
+    const items = bucket?.items;
     if (!items || items.length === 0) return [];
 
     const cfg = this.configStore.get();
@@ -1570,6 +1347,7 @@ export class GuardEngine extends EventEmitter {
         }
 
         const abortController = new AbortController();
+        this.activeRecheckBatchId = batchId;
         this.runningTask = {
           type: "recheck",
           startedAt: new Date().toISOString(),
@@ -1621,6 +1399,7 @@ export class GuardEngine extends EventEmitter {
             },
           );
         } finally {
+          if (this.activeRecheckBatchId === batchId) this.activeRecheckBatchId = null;
           if (recheckBatchKey && !this.hasPendingRechecksForBatch(batchId)) {
             await this.flushNotificationBatch(recheckBatchKey);
           }
@@ -1651,9 +1430,32 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
+  cancelPendingRecheckKey(provider, account, model) {
+    const key = canonicalRecheckKey(provider, account, model);
+    let affectedBatchId = null;
+    let changed = false;
+    const item = this.pendingRechecks.get(key);
+    if (item) {
+      if (item.timer) clearTimeout(item.timer);
+      affectedBatchId = item.batchId || null;
+      this.pendingRechecks.delete(key);
+      changed = true;
+    }
+    for (const [k, entry] of Object.entries(this.stateStore.state.pendingRechecks || {})) {
+      if (k === key || canonicalRecheckKey(entry?.provider, entry?.account, entry?.model) === key) {
+        delete this.stateStore.state.pendingRechecks[k];
+        changed = true;
+      }
+    }
+    if (changed) this.stateStore.save();
+    if (affectedBatchId && !this.hasPendingRechecksForBatch(affectedBatchId)) {
+      this.flushNotificationBatch(`recheck:${affectedBatchId}`).catch(() => {});
+    }
+  }
+
   scheduleRecheck(item, firstEval, { batchId = null } = {}) {
     const cfg = this.configStore.get();
-    const key = stateKey(item.provider, item.account, item.model);
+    const key = canonicalRecheckKey(item.provider, item.account, item.model);
     const delayMs = Math.max(1000, Math.round(cfg.recheck.delayMinutes * 60 * 1000));
     const dueAt = new Date(Date.now() + delayMs).toISOString();
 
@@ -1711,6 +1513,7 @@ export class GuardEngine extends EventEmitter {
     const prevState = this.stateStore.state.accountStates[key] || {};
 
     if (evaluation.verdict === "ok") {
+      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
       const wasSuspect = phase === "recheck";
       const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
       const fk = item.account ? this.resolveFuseKey(item.provider, item.account) : "";
@@ -1725,6 +1528,7 @@ export class GuardEngine extends EventEmitter {
         lastProbability: evaluation.probability,
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
+        lastCheckError: null,
         recheckDueAt: null,
         consecutiveDegraded: 0,
       });
@@ -1919,6 +1723,7 @@ export class GuardEngine extends EventEmitter {
       return { status: "suspect", evaluation, recheckDueAt: dueAt, proxyRisk };
     }
 
+    this.cancelPendingRecheckKey(item.provider, item.account, item.model);
     const fuseResult = await this.maybeFuseAccount(item, evaluation, { allowFuse, nowIso });
     const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;

@@ -27,6 +27,8 @@
     "保存规则": "Save Rule",
     "取消": "Cancel",
     "加载中…": "Loading…",
+    "搜索账号 / 套餐…": "Search account / plan…",
+    "新增监控规则": "Add Monitoring Rule",
 
     // Quick Probe
     "只读探测任意模型，不影响账号状态与群告警。": "Read-only probe on any model without altering accounts or sending alerts.",
@@ -41,12 +43,20 @@
     "选择模型后点击「开始校验」。": "Choose a model and click Run Probe.",
 
     // Policy
+    "快速方案": "Presets",
+    "均衡推荐": "Balanced (Rec.)",
+    "严格防降智": "Strict Guard",
+    "静默省额度": "Quiet / Alert-only",
+    "点选后自动填入下方表单，需点底部「保存策略」生效": "Click a preset to fill the form below; save to apply",
     "定时巡检": "Scheduled Patrol",
     "开启": "On",
     "巡检周期（分钟）": "Interval (min)",
     "目标间延迟（秒）": "Delay between targets (sec)",
+    "逐个账号错峰检测，降低同 IP 并发风控": "Staggers checks across accounts to reduce shared-IP risk",
     "仅工作日（周一至周五）": "Weekdays only (Mon–Fri)",
     "仅在指定时段": "Active hours only",
+    "开始时间（北京时间）": "Start time (UTC+8)",
+    "结束时间（北京时间）": "End time (UTC+8)",
     "开始小时（0-23）": "Start hour (0–23)",
     "结束小时（1-24）": "End hour (1–24)",
 
@@ -101,10 +111,13 @@
     "单样本重试（0-3）": "Sample retries (0–3)",
     "● 有未保存更改": "● Unsaved changes",
     "修改后保存生效": "Save to apply changes",
+    "修改后保存生效（Ctrl+S）": "Save to apply (Ctrl+S)",
+    "放弃修改": "Discard",
     "保存策略": "Save Policy",
 
     // Alerts
     "触发事件": "Alert Triggers",
+    "同轮巡检多个账号异常会自动合并成 1 条消息推送，避免刷屏。": "Multiple anomalies in the same patrol automatically merge into 1 concise alert.",
     "确认降智": "Confirmed degradation",
     "首次疑似降智": "Initial suspected degradation",
     "复测恢复正常": "Recheck recovered",
@@ -133,18 +146,22 @@
     "HMAC Secret（可选）": "HMAC Secret (optional)",
     "自定义 Headers JSON（可选）": "Custom Headers JSON (optional)",
     "已存密钥脱敏显示，留原掩码不会覆盖": "Saved secrets are masked; leaving •••••••• preserves them",
+    "已存密钥脱敏显示，留原掩码不会覆盖（Ctrl+S）": "Saved secrets stay masked; Ctrl+S to save",
     "保存推送": "Save Alerts",
     "显示/隐藏": "Show / Hide",
 
     // Events
     "巡检日志": "Event Log",
+    "搜索账号 / 模型 / 详情…": "Search account / model / detail…",
     "全部账号": "All accounts",
     "全部": "All",
     "仅异常": "Alerts",
     "清空": "Clear",
+    "加载更多": "Load more",
 
     // Detail modal
     "检测详情": "Check Details",
+    "← → 切题 · Esc 关闭": "← → samples · Esc close",
     "关闭": "Close",
   };
 

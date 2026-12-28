@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI, writeFileAtomic } from "./config.js";
+import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI, validateConfigPatch, writeFileAtomic } from "./config.js";
 import { NOTIFICATION_CHANNELS, testNotificationChannel } from "./notifier.js";
 import { isValidJobId } from "./storage.js";
 
@@ -133,6 +133,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
     ...extraHeaders,
   });
   res.end(JSON.stringify(data));
@@ -335,6 +336,7 @@ export async function startGuardServer({
             res.writeHead(200, {
               "Content-Type": MIME[ext] || "application/octet-stream",
               "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
               ...corsHeaders,
             });
             res.end(buf);
@@ -445,7 +447,13 @@ export async function startGuardServer({
         if (pathname === "/api/config" && req.method === "PUT") {
           const prevCfg = configStore.get() || {};
           const prevConn = prevCfg.connection || {};
-          const saved = configStore.save(await readJsonBody(req));
+          const patch = await readJsonBody(req);
+          const validationErr = validateConfigPatch(patch, prevCfg);
+          if (validationErr) {
+            sendJson(res, 400, { error: validationErr }, corsHeaders);
+            return;
+          }
+          const saved = configStore.save(patch);
           const nextConn = saved.connection || {};
           const gatewayChanged = prevConn.gatewayUrl !== nextConn.gatewayUrl || prevConn.gatewayApiKey !== nextConn.gatewayApiKey;
           const bankSourceChanged = prevConn.bankSource !== nextConn.bankSource;

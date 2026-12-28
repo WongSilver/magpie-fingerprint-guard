@@ -1676,4 +1676,147 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("resilience: .bak auto-recovery, config validation, manual-check recheck cancel, abort race, quota coalescing, and utils.js serving", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fg-resilience-"));
+    try {
+      // 1. ConfigStore & StateStore .bak recovery + corrupt quarantine
+      const cs = new ConfigStore(dir);
+      cs.save({ schedule: { intervalMinutes: 90 }, targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra" }] });
+      cs.save({ schedule: { intervalMinutes: 45 } });
+      expect(fs.existsSync(path.join(dir, "config.json.bak"))).toBe(true);
+      fs.writeFileSync(path.join(dir, "config.json"), "{corrupt-json", "utf8");
+      const csRecovered = new ConfigStore(dir);
+      expect(csRecovered.get().targets.length).toBe(1);
+      expect(csRecovered.get().schedule.intervalMinutes).toBe(90);
+      expect(fs.readdirSync(dir).some((f) => f.startsWith("config.json.corrupt-"))).toBe(true);
+
+      const ss = new StateStore(dir);
+      ss.addEvent({ type: "check_ok", level: "success", title: "first" });
+      ss.addEvent({ type: "check_ok", level: "success", title: "second" });
+      expect(fs.existsSync(path.join(dir, "state.json.bak"))).toBe(true);
+      fs.writeFileSync(path.join(dir, "state.json"), "{{broken", "utf8");
+      const ssRecovered = new StateStore(dir);
+      expect(ssRecovered.state.events.length).toBeGreaterThanOrEqual(1);
+      expect(fs.readdirSync(dir).some((f) => f.startsWith("state.json.corrupt-"))).toBe(true);
+
+      // 2. Manual check returning ok cancels stale pending recheck (case-insensitive key)
+      let verdict = "degraded";
+      const eng = new GuardEngine({
+        configStore: csRecovered,
+        stateStore: ssRecovered,
+        fpClient: {
+          checkHealth: async () => ({ ok: true }),
+          getModelsAndAccounts: async () => ({ models: [{ id: "codex/gpt-6.3-astra", provider: "codex" }], accounts: [] }),
+          runSingleDetection: async () =>
+            makeJob({
+              id: `job-${Date.now()}-${Math.random()}`,
+              prediction: verdict === "degraded" ? "gpt-5.6-luna" : "gpt-6.3-astra",
+              probability: 0.99,
+            }),
+        },
+        magpieClient: {
+          getSubscriptionProviders: async () => [
+            { id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "Alice@Example.com", enabled: true }] },
+          ],
+        },
+        notifyFn: async () => [],
+      });
+      try {
+        await eng.runSingleCheckNow({ provider: "codex", account: "Alice@Example.com", model: "codex/gpt-6.3-astra" });
+        expect(eng.pendingRechecks.size).toBe(1);
+        verdict = "ok";
+        await eng.runSingleCheckNow({ provider: "codex", account: "alice@example.com", model: "codex/gpt-6.3-astra" });
+        expect(eng.pendingRechecks.size).toBe(0);
+        expect(Object.keys(ssRecovered.state.pendingRechecks).length).toBe(0);
+      } finally {
+        eng.stop();
+      }
+
+      // 3. Instant abort race even if requestSampleImpl hangs forever
+      const det = new LocalFingerprintDetector({
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:1", bankSource: dir }, bank: { autoCheck: false } }),
+        dataDir: dir,
+        loadDetectorImpl: async () => ({ builtAt: "2026-12-28", analyze: () => ({ decision: "scored", prediction: "gpt-6.3-astra", results: [] }) }),
+        generateChallengesImpl: () => [{ id: "c1", prompt: "p1", expected_count: 10 }, { id: "c2", prompt: "p2", expected_count: 10 }, { id: "c3", prompt: "p3", expected_count: 10 }],
+        requestSampleImpl: () => new Promise(() => {}),
+      });
+      try {
+        const ctrl = new AbortController();
+        const t0 = Date.now();
+        setTimeout(() => ctrl.abort(), 40);
+        const job = await det.runSingleDetection({ model: "codex/gpt-6.3-astra", api: "responses", deadlineSeconds: 60 }, { signal: ctrl.signal });
+        expect(job.state).toBe("cancelled");
+        expect(Date.now() - t0).toBeLessThan(1500);
+      } finally {
+        await det.close();
+      }
+
+      // 4. MagpieClient coalesces concurrent getQuotasMap calls
+      let quotaHits = 0;
+      const mc = new MagpieClient({
+        getConfig: () => ({ connection: { magpieWebUrl: "http://127.0.0.1:29999", magpieWebKey: "" } }),
+        fetchImpl: async (url) => {
+          if (String(url).includes("/api/providers")) {
+            return new Response(JSON.stringify({ providers: [] }), { status: 200 });
+          }
+          if (String(url).includes("/api/usage/quotas")) {
+            quotaHits++;
+            await new Promise((r) => setTimeout(r, 40));
+            return new Response(
+              JSON.stringify([{ provider: "codex", user: "a@example.com", windows: [{ name: "7 days", used: 10, remaining: 90 }] }]),
+              { status: 200 },
+            );
+          }
+          return new Response("{}", { status: 404 });
+        },
+      });
+      const [m1, m2, m3] = await Promise.all([mc.getQuotasMap(), mc.getQuotasMap(), mc.getQuotasMap()]);
+      expect(quotaHits).toBe(1);
+      expect(m1.size).toBe(1);
+      expect(m2.size).toBe(1);
+      expect(m3.size).toBe(1);
+
+      // 5. Server validates PUT /api/config and serves ui/utils.js with nosniff
+      const srv = await startGuardServer({
+        port: 0,
+        configStore: csRecovered,
+        stateStore: ssRecovered,
+        fpClient: { checkHealth: async () => ({ ok: true }), getModelsAndAccounts: async () => ({ models: [] }) },
+        magpieClient: { checkHealth: async () => ({ ok: true }), getSubscriptionProviders: async () => [] },
+        engine: eng,
+      });
+      try {
+        const base = `http://127.0.0.1:${srv.port}`;
+        const utilsRes = await fetch(`${base}/utils.js`);
+        expect(utilsRes.status).toBe(200);
+        expect(utilsRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+        const badHeadersRes = await fetch(`${base}/api/config`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ notifications: { webhook: { headersJson: "{bad-json" } } }),
+        });
+        expect(badHeadersRes.status).toBe(400);
+
+        const badHoursRes = await fetch(`${base}/api/config`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ schedule: { onlyWorkHours: true, workStartHour: 10, workEndHour: 10 } }),
+        });
+        expect(badHoursRes.status).toBe(400);
+
+        const badUrlRes = await fetch(`${base}/api/config`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ connection: { gatewayUrl: "ftp://invalid" } }),
+        });
+        expect(badUrlRes.status).toBe(400);
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
