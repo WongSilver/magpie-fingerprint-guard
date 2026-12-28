@@ -631,7 +631,7 @@ export class GuardEngine extends EventEmitter {
     if (evaluation.verdict === "ok") {
       const autoRestore = Boolean(cfg.cooldownRecheck?.autoRestore);
       let restored = false;
-      let actionText = "已冷却恢复真模型，可前往「指纹哨兵」一键恢复启用";
+      let actionText = "可前往面板恢复启用";
 
       if (autoRestore) {
         try {
@@ -639,10 +639,10 @@ export class GuardEngine extends EventEmitter {
           rec.restoredAt = nowIso;
           rec.recoveredReady = false;
           restored = true;
-          actionText = "已自动重新启用并放回可用池";
+          actionText = "已自动重新启用";
         } catch (err) {
           rec.recoveredReady = true;
-          actionText = `已恢复真模型，但自动启用失败（${err?.message || err}），请手动恢复`;
+          actionText = `自动启用失败，请手动恢复`;
         }
       } else {
         rec.recoveredReady = true;
@@ -673,7 +673,7 @@ export class GuardEngine extends EventEmitter {
           prediction: evaluation.prediction,
           probability: evaluation.probability,
           jobId: evaluation.jobId,
-          title: restored ? "✅ 熔断账号已冷却恢复并自动启用" : "✅ 熔断账号已冷却恢复（可手动启用）",
+          title: restored ? "✅ 账号已恢复并启用" : "✅ 熔断账号已恢复",
           shortAction: actionText,
         }).catch(() => []);
       }
@@ -734,7 +734,7 @@ export class GuardEngine extends EventEmitter {
     if (affected.size < 2) return null;
 
     const accounts = [...affected];
-    const hint = `⚠️ 同供应商 ${accounts.length} 个账号并发降智，疑似共用出口代理/IP 触发风控，请优先排查节点`;
+    const hint = `同组 ${accounts.length} 号并发降智，请排查代理`;
     this.stateStore.state.proxyRiskAlerts[provider] = {
       at: new Date(nowMs).toISOString(),
       provider,
@@ -784,17 +784,23 @@ export class GuardEngine extends EventEmitter {
     }
 
     const activeFused = Object.values(this.stateStore.state.fusedAccounts || {}).filter((x) => !x.restoredAt).length;
+    const statsParts = [`正常 ${okCount}`, `降智 ${degradedCount}`];
+    if (fusedCount) statsParts.push(`熔断 ${fusedCount}`);
+    if (recoveredCount) statsParts.push(`恢复 ${recoveredCount}`);
     const customLines = [
-      `**近 24 小时**：检测 ${okCount + degradedCount} 次（正常 ${okCount} · 降智 ${degradedCount} · 熔断 ${fusedCount}${recoveredCount ? ` · 恢复 ${recoveredCount}` : ""}）`,
-      `**账号池**：启用中 ${enabledTotal} 个 · 熔断中 ${activeFused} 个（总暂停 ${pausedTotal} 个）`,
+      `**24h 巡检**：${okCount + degradedCount} 次（${statsParts.join(" · ")}）`,
+      `**账号池**：在线 ${enabledTotal} · 熔断 ${activeFused}${pausedTotal > activeFused ? ` · 暂停 ${pausedTotal - activeFused}` : ""}`,
     ];
-    if (lowestQuota) customLines.push(`**最低额度**：${lowestQuota.account}（${lowestQuota.window} 剩 ${lowestQuota.remaining}%）`);
+    if (lowestQuota) {
+      const win = lowestQuota.window === "7 days" ? "7d" : lowestQuota.window === "5 hours" ? "5h" : lowestQuota.window || "";
+      customLines.push(`**最低额度**：${lowestQuota.account}（${win ? `${win} ` : ""}剩 ${lowestQuota.remaining}%）`);
+    }
 
     const notifyResults = await this.notifyFn(cfg.notifications, {
       type: "daily_digest",
       level: activeFused > 0 ? "warning" : "info",
       at: nowIso,
-      title: "📊 指纹哨兵每日简报",
+      title: "📊 每日巡检简报",
       customLines,
     }).catch((e) => [{ channel: "dispatch", ok: false, error: e?.message || String(e) }]);
 
@@ -1389,7 +1395,7 @@ export class GuardEngine extends EventEmitter {
           probability: evaluation.probability,
           jobId: evaluation.jobId,
           title: "✅ 复测恢复正常",
-          shortAction: "已解除预警，未触发熔断",
+          shortAction: "已解除预警",
         }).catch(() => {});
       }
       return { status: "ok", evaluation };
@@ -1518,7 +1524,7 @@ export class GuardEngine extends EventEmitter {
           probability: evaluation.probability,
           jobId: evaluation.jobId,
           title: "⚠️ 疑似降智（待复测）",
-          shortAction: `${cfg.recheck.delayMinutes} 分钟后自动二次确认，暂未停用`,
+          shortAction: `${cfg.recheck.delayMinutes} 分钟后复测，暂未停用`,
           proxyRiskHint: proxyRisk?.hint || null,
         }).catch(() => {});
       }
@@ -1535,10 +1541,10 @@ export class GuardEngine extends EventEmitter {
     if (shouldAlert) {
       const alertTitle =
         fuseResult.action === "fused"
-          ? "🚨 账号降智已自动熔断"
+          ? "🚨 账号降智已熔断"
           : fuseResult.action === "protected_last_account"
-            ? "🚨 账号降智（保底未停用）"
-            : "🚨 账号确认降智告警";
+            ? "🚨 账号降智（保底未停）"
+            : "🚨 账号确认降智";
 
       notifyResults = await this.notifyFn(cfg.notifications, {
         type: "confirmed_degraded",
@@ -1601,10 +1607,10 @@ export class GuardEngine extends EventEmitter {
   async maybeFuseAccount(item, evaluation, { allowFuse = true, nowIso }) {
     const cfg = this.configStore.get();
     if (!allowFuse || !cfg.fuse.enabled) {
-      return { action: "disabled", shortSummary: "仅告警（未开启自动熔断）", summary: "自动熔断未开启（仅告警）" };
+      return { action: "disabled", shortSummary: "仅告警（未开熔断）", summary: "自动熔断未开启（仅告警）" };
     }
     if (!item.account) {
-      return { action: "no_account", shortSummary: "非订阅账号目标，不支持熔断", summary: "非订阅账号目标，不支持账号级熔断" };
+      return { action: "no_account", shortSummary: "API 通道，未停用", summary: "非订阅账号目标，不支持账号级熔断" };
     }
 
     try {
@@ -1623,7 +1629,7 @@ export class GuardEngine extends EventEmitter {
       if (enabledOthers.length < minKeep) {
         return {
           action: "protected_last_account",
-          shortSummary: `⚠️ 池内仅剩 ${enabledOthers.length + 1} 个可用号，保底未停用，请尽快处理`,
+          shortSummary: `保底未停 · 仅剩 ${enabledOthers.length + 1} 个可用`,
           summary: `⚠️ 触发保底保护：停用后剩余可用账号仅 ${enabledOthers.length} 个（低于保底阈值 ${minKeep} 个），已跳过停用，请及时补号或手动处理`,
         };
       }
@@ -1643,7 +1649,7 @@ export class GuardEngine extends EventEmitter {
       if (disableErr) throw disableErr;
 
       const durationText = hours > 0 ? `停用 ${hours} 小时后自动恢复` : "停用直到手动恢复";
-      const shortDuration = hours > 0 ? `停 ${hours} 小时` : "手动恢复";
+      const shortAction = hours > 0 ? `已停 ${hours}h · 剩 ${enabledOthers.length} 个可用` : `已停用 · 剩 ${enabledOthers.length} 个可用`;
       this.stateStore.state.fusedAccounts[fuseKey(item.provider, targetAcc.user)] = {
         provider: item.provider,
         providerName: pInfo.name,
@@ -1665,7 +1671,7 @@ export class GuardEngine extends EventEmitter {
 
       return {
         action: "fused",
-        shortSummary: `已自动停用（${shortDuration}，池内剩 ${enabledOthers.length} 个可用）`,
+        shortSummary: shortAction,
         summary: `已自动熔断停用账号 ${targetAcc.user}（${durationText}，池内仍保留 ${enabledOthers.length} 个正常可用账号）`,
       };
     } catch (err) {

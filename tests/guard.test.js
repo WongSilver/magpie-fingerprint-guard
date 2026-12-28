@@ -329,7 +329,7 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     expect(out[0].status).toBe("recovered");
     expect(out[0].restored).toBe(true);
     expect(enabledCalls).toEqual([{ agent: "codex", user: "cooled@example.com" }]);
-    expect(alerts[0].title).toContain("冷却恢复");
+    expect(alerts[0].title).toContain("恢复");
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -801,12 +801,13 @@ describe("Notifier signing & dispatch", () => {
       probability: 0.9993,
       firstCheck: { prediction: "gpt-5.6-luna", probability: 1.0 },
       secondCheck: { prediction: "gpt-5.6-luna", probability: 0.9993 },
-      shortAction: "已自动停用（手动恢复，池内剩 1 个可用）",
-      title: "🚨 账号降智已自动熔断",
+      shortAction: "已停用 · 剩 1 个可用",
+      title: "🚨 账号降智已熔断",
     });
-    expect(content.lines.length).toBe(4);
+    expect(content.lines.length).toBe(5);
     expect(content.markdown).toContain("gpt-6.3-astra → **gpt-5.6-luna**");
-    expect(content.markdown).toContain("12-25 22:06:17");
+    expect(content.markdown).toContain("100% / 99.9%");
+    expect(content.markdown).toContain("12-25 22:06");
 
     const sent = [];
     const mockFetch = async (url, init) => {

@@ -19,7 +19,8 @@ export function signWebhookBody(secret, rawBody) {
 
 function fmtPct(prob) {
   if (prob === null || prob === undefined || !Number.isFinite(Number(prob))) return "-";
-  return `${(Number(prob) * 100).toFixed(1)}%`;
+  const pct = Number(prob) * 100;
+  return `${pct.toFixed(1).replace(/\.0$/, "")}%`;
 }
 
 export function fmtBeijingTime(iso, { dateOnly = false } = {}) {
@@ -31,13 +32,12 @@ export function fmtBeijingTime(iso, { dateOnly = false } = {}) {
       day: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
-      second: "2-digit",
       hour12: false,
     }).formatToParts(new Date(iso || Date.now()));
     const get = (t) => parts.find((p) => p.type === t)?.value || "00";
     return dateOnly
       ? `${get("year")}-${get("month")}-${get("day")}`
-      : `${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
+      : `${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
   } catch {
     return String(iso || "");
   }
@@ -102,44 +102,45 @@ async function postJson(url, payload, { headers = {}, fetchImpl = globalThis.fet
   throw lastErr || new Error("网络请求失败");
 }
 
+function renderMarkdown(title, lines) {
+  return `#### ${title}\n\n${lines.join("  \n")}`;
+}
+
 export function buildNotificationContent(event) {
   const level = event.level || "critical";
   const timeStr = fmtBeijingTime(event.at);
 
   if (event.type === "test") {
     const title = "✅ 指纹哨兵通知已连通";
-    const lines = [`**状态**：推送通道配置正常`, `**时间**：${timeStr}`];
-    return { title, level: "info", lines, plainLines: lines.map(stripMdBold), markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}` };
+    const lines = [`**状态**：推送配置正常`, `**时间**：${timeStr}`];
+    return { title, level: "info", lines, plainLines: lines.map(stripMdBold), markdown: renderMarkdown(title, lines) };
   }
 
   if (event.type === "daily_digest" && Array.isArray(event.customLines)) {
-    const title = event.title || "📊 指纹哨兵每日简报";
+    const title = event.title || "📊 每日巡检简报";
     const lines = [...event.customLines, `**时间**：${timeStr}`];
-    return { title, level: event.level || "info", lines, plainLines: lines.map(stripMdBold), markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}` };
+    return { title, level: event.level || "info", lines, plainLines: lines.map(stripMdBold), markdown: renderMarkdown(title, lines) };
   }
 
   const icon = level === "critical" ? "🚨" : level === "warning" ? "⚠️" : level === "success" ? "✅" : "ℹ️";
   const title = event.title || `${icon} 模型指纹异常`;
   const lines = [];
 
-  const who = event.account
-    ? event.providerName && event.providerName !== event.account
-      ? `${event.account}（${event.providerName}）`
-      : event.account
-    : event.providerName || event.provider || "";
+  const who = event.account || event.providerName || event.provider || "";
   if (who) lines.push(`**账号**：${who}`);
 
   const expected = stripProviderPrefix(event.model);
   if (event.prediction) {
-    const confText =
-      event.firstCheck && event.secondCheck
-        ? `复测 ${fmtPct(event.firstCheck.probability)} / ${fmtPct(event.secondCheck.probability)}`
-        : fmtPct(event.probability);
-    lines.push(
-      event.type === "recheck_recovered" || event.type === "cooldown_recovered"
-        ? `**结果**：${expected} 已恢复一致（${fmtPct(event.probability)}）`
-        : `**降智**：${expected} → **${event.prediction}**（${confText}）`,
-    );
+    if (event.type === "recheck_recovered" || event.type === "cooldown_recovered") {
+      lines.push(`**模型**：${expected}（一致 ${fmtPct(event.probability)}）`);
+    } else {
+      lines.push(`**模型**：${expected} → **${event.prediction}**`);
+      const confText =
+        event.firstCheck && event.secondCheck
+          ? `${fmtPct(event.firstCheck.probability)} / ${fmtPct(event.secondCheck.probability)}`
+          : fmtPct(event.probability);
+      lines.push(`**置信**：${confText}`);
+    }
   } else if (expected) {
     lines.push(`**模型**：${expected}`);
   }
@@ -156,7 +157,7 @@ export function buildNotificationContent(event) {
     level,
     lines,
     plainLines: lines.map(stripMdBold),
-    markdown: `### ${title}\n\n${lines.map((l) => `- ${l}`).join("\n")}`,
+    markdown: renderMarkdown(title, lines),
   };
 }
 
