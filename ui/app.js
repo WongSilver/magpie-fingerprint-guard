@@ -118,6 +118,39 @@
     return out;
   }
 
+  const PLAN_NAMES = {
+    self_serve_business_prolite: "Business",
+    self_serve_business_usage_based: "Business",
+    free_workspace: "Free",
+    ent26: "Enterprise",
+    prolite: "Pro 100",
+    promax: "Pro 500",
+    edu_plus: "Edu Plus",
+    edu_pro: "Edu Pro",
+  };
+
+  function formatPlan(plan, providerId = "", agent = "") {
+    const raw = String(plan || "").trim();
+    if (!raw) return "";
+    const low = raw.toLowerCase();
+    const isChatGPT =
+      providerId === "codex" ||
+      providerId === "chatgpt-api" ||
+      agent === "codex" ||
+      agent === "chatgpt-api";
+    if (isChatGPT && low === "pro") return "Pro 200";
+    if (PLAN_NAMES[low]) return PLAN_NAMES[low];
+    if (/^enterprise_cbp_/.test(low)) return "Enterprise";
+    if (raw === low) {
+      return low
+        .split("_")
+        .filter(Boolean)
+        .map((w) => (/^\d+x$/i.test(w) ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1)))
+        .join(" ");
+    }
+    return raw;
+  }
+
   function renderMaskButton() {
     const btn = $("#btn-mask");
     if (!btn) return;
@@ -792,6 +825,7 @@
           ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
           : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
+        const planLabel = formatPlan(acc.plan, p.id, p.agent);
         const orderKey = `${p.id}::${String(acc.user).toLowerCase()}`;
         entries.push({
           key: orderKey,
@@ -800,7 +834,7 @@
             <div class="item-main">
               <div class="item-title">
                 <span>${esc(maskAccount(acc.user))}</span>
-                <span class="acc-plan">${esc(p.name)}${acc.plan ? ` · ${esc(acc.plan)}` : ""}</span>
+                <span class="acc-plan">${esc(p.name)}${planLabel ? ` · ${esc(planLabel)}` : ""}</span>
                 ${primaryBadge}
               </div>
               <div class="item-meta">
