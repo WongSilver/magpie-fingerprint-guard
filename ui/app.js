@@ -1468,9 +1468,11 @@
 
     list.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest?.("button, input, select, a, label")) return;
-      const row = e.target.closest?.(".item-row.is-sortable[data-order-key]");
+      const handle = e.target.closest?.(".drag-handle");
+      if (!handle || !list.contains(handle)) return;
+      const row = handle.closest?.(".item-row.is-sortable[data-order-key]");
       if (!row || !list.contains(row)) return;
+      e.preventDefault();
 
       const pointerId = e.pointerId;
       const startY = e.clientY;
@@ -1488,11 +1490,11 @@
       const onMove = (ev) => {
         if (ev.pointerId !== pointerId) return;
         if (!started) {
-          if (Math.abs(ev.clientY - startY) < 5) return;
+          if (Math.abs(ev.clientY - startY) < 3) return;
           started = true;
           isDraggingAccounts = true;
           try {
-            row.setPointerCapture?.(pointerId);
+            handle.setPointerCapture?.(pointerId);
           } catch {}
           offsetY = startY - row.getBoundingClientRect().top;
           row.classList.add("is-dragging");
@@ -1533,7 +1535,7 @@
         if (!started) return;
 
         try {
-          row.releasePointerCapture?.(pointerId);
+          handle.releasePointerCapture?.(pointerId);
         } catch {}
         row.style.transform = "";
         row.classList.remove("is-dragging");

@@ -448,39 +448,47 @@ details[open] > .details-summary::before {
   opacity: 0.6;
 }
 
-.item-row.is-sortable {
-  cursor: grab;
-}
-
 .drag-handle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 24px;
-  margin-left: -4px;
+  width: 22px;
+  height: 28px;
+  margin-left: -6px;
   margin-right: -4px;
+  border-radius: 6px;
   color: var(--muted);
-  opacity: 0.35;
+  opacity: 0.4;
   flex-shrink: 0;
+  cursor: grab;
   touch-action: none;
-  transition: opacity 0.15s, color 0.15s;
+  user-select: none;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
 }
 
 .drag-handle svg {
   width: 14px;
   height: 14px;
+  pointer-events: none;
 }
 
 .item-row.is-sortable:hover .drag-handle {
-  opacity: 0.85;
-  color: var(--fg2);
+  opacity: 0.7;
+}
+
+.drag-handle:hover {
+  opacity: 1 !important;
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+.drag-handle:active {
+  cursor: grabbing;
 }
 
 .item-row.is-dragging {
   position: relative;
   z-index: 10;
-  cursor: grabbing;
   margin: 0 -8px;
   padding-left: 12px;
   padding-right: 12px;
@@ -493,6 +501,7 @@ details[open] > .details-summary::before {
 .item-row.is-dragging .drag-handle {
   opacity: 1;
   color: var(--accent);
+  cursor: grabbing;
 }
 
 body.is-reordering,
