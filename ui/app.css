@@ -89,7 +89,7 @@ body {
 .shell {
   max-width: 960px;
   margin: 0 auto;
-  padding: 20px 24px 72px;
+  padding: 20px 24px 28px;
 }
 
 /* Topbar */
@@ -251,6 +251,14 @@ body {
 
 .tab:hover {
   color: var(--fg);
+}
+
+.tab:focus-visible,
+.seg-btn:focus-visible,
+.pill-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+  border-radius: 5px;
 }
 
 .tab.active {
@@ -466,6 +474,11 @@ body {
   justify-content: space-between;
   gap: 8px 14px;
   user-select: none;
+}
+
+.group-summary:hover .caret,
+.details-summary:hover {
+  color: var(--fg);
 }
 
 .group-summary::-webkit-details-marker,
@@ -800,17 +813,17 @@ body.is-reordering * {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 31px;
+  min-height: 30px;
   border: 1px solid var(--line);
   background: var(--card);
   color: var(--fg);
   padding: 0 12px;
   border-radius: 7px;
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 550;
   cursor: pointer;
-  transition: opacity 0.15s, background 0.15s, border-color 0.15s;
+  transition: opacity 0.15s, background 0.15s, border-color 0.15s, color 0.15s;
 }
 
 .btn:hover:not(:disabled) {
@@ -872,20 +885,22 @@ body.is-reordering * {
 
 .btn.danger {
   background: transparent;
-  color: var(--red);
+  color: color-mix(in srgb, var(--red) 88%, var(--fg));
   border-color: color-mix(in srgb, var(--red) 32%, transparent);
 }
 
 .btn.ghost.danger {
   border-color: transparent;
+  color: var(--muted);
 }
 
 .btn.danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: color-mix(in srgb, var(--red) 90%, var(--fg));
 }
 
 .btn.small {
-  min-height: 27px;
+  min-height: 28px;
   padding: 0 9px;
   font-size: 12px;
 }
@@ -956,11 +971,11 @@ body.is-reordering * {
 
 /* Forms */
 .subform {
-  border: 1px dashed var(--line);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 14px;
   margin-bottom: 12px;
-  background: color-mix(in srgb, var(--accent) 4%, var(--card));
+  background: color-mix(in srgb, var(--fg) 2%, var(--bg));
 }
 
 .subform-actions {
@@ -1346,6 +1361,11 @@ select:focus {
   transition: transform 0.16s;
 }
 
+.switch input[type="checkbox"]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+}
+
 .switch input[type="checkbox"]:checked {
   background: var(--accent);
   border-color: var(--accent);
@@ -1593,7 +1613,8 @@ select:focus {
   gap: 14px;
   padding: 10px 14px;
   border-radius: 8px;
-  background: var(--accent-soft);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--fg) 2.5%, var(--bg));
   font-size: 13px;
 }
 
@@ -1643,7 +1664,7 @@ select:focus {
 }
 
 .probe-hist-row.active {
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
 /* Footer, Banners, Toast, Empty */
@@ -1694,7 +1715,7 @@ select:focus {
 }
 
 .shell.has-sticky-footer .notice-dock {
-  bottom: 76px;
+  bottom: 86px;
 }
 
 .float-notice {
@@ -1704,7 +1725,7 @@ select:focus {
   flex-direction: column;
   gap: 4px;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--radius);
   background: color-mix(in srgb, var(--card) 95%, var(--fg) 5%);
   border: 1px solid color-mix(in srgb, var(--fg) 14%, var(--line));
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.30);
@@ -2017,7 +2038,7 @@ select:focus {
 }
 
 .qa-pre.response {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--code);
   max-height: 220px;
 }
 

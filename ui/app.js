@@ -1978,12 +1978,14 @@
       jobDetailState.loading = false;
       jobDetailState.job = cached;
       renderJobDetailModal();
+      $("#btn-close-job-detail")?.focus?.();
       return;
     }
 
     jobDetailState.loading = true;
     jobDetailState.job = null;
     renderJobDetailModal();
+    $("#btn-close-job-detail")?.focus?.();
 
     try {
       const res = await api(`jobs/${encodeURIComponent(id)}`);

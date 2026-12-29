@@ -256,6 +256,10 @@
       .replace(/^模型指纹库已更新（(.+?) 个模型）$/, "Reference bank updated ($1 models)")
       .replace(/^构建时间：(.+?)\s*·\s*来源：(.+)$/, "Built $1 · Source $2")
       .replace(/^速度\/模型异常，提前触发指纹精测：/, "Speed/model anomaly triggered probe: ")
+      .replace(/^近期\s+(\d+)\s+次请求的后端实际模型漂移为\s+(.+)$/, "Served model drifted to $2 across $1 recent requests")
+      .replace(/^近期吐字速度\s+([\d.]+)\s+tok\/s（较(自身 24h 基线|同池账号基线)\s+([\d.]+)\s+tok\/s\s+飙升\s+\+([\d.]+)%\s*>=\s*([\d.]+)%）$/, (_, cur, src, base, pct, thr) =>
+        `Recent speed ${cur} tok/s (+${pct}% >= ${thr}% vs ${src === "自身 24h 基线" ? "own 24h baseline" : "peer baseline"} ${base} tok/s)`,
+      )
       .replace(/^测试推送成功（(.+)）$/, "Test sent ($1)")
       .replace(/^已手动取消本次单次校验$/, "Probe cancelled")
       .replace(/^单次校验完成：(.+?)\s*→\s*指纹一致\s*/, "Probe matched ($1): ")

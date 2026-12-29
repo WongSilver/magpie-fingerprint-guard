@@ -403,15 +403,19 @@ export async function startGuardServer({
         }
 
         if (pathname === "/api/bootstrap" && req.method === "GET") {
-          const [magpieBundle, detectorHealth, catalog] = await Promise.all([
+          const [magpieBundle, detectorBundle] = await Promise.all([
             typeof magpieClient.getHealthAndProviders === "function"
               ? magpieClient.getHealthAndProviders()
               : Promise.all([
                   magpieClient.checkHealth(),
                   magpieClient.getSubscriptionProviders().catch(() => []),
                 ]).then(([health, subscriptionProviders]) => ({ health, subscriptionProviders })),
-            fpClient.checkHealth(),
-            fpClient.getModelsAndAccounts().catch(() => ({ models: [] })),
+            typeof fpClient.getHealthAndCatalog === "function"
+              ? fpClient.getHealthAndCatalog()
+              : Promise.all([
+                  fpClient.checkHealth(),
+                  fpClient.getModelsAndAccounts().catch(() => ({ models: [] })),
+                ]).then(([health, catalog]) => ({ health, catalog })),
           ]);
           if (magpieBundle.health?.ok) {
             engine.reconcileFusedAccounts?.(magpieBundle.subscriptionProviders);
@@ -423,10 +427,10 @@ export async function startGuardServer({
               version,
               config: sanitizeConfigForUI(configStore.get()),
               runtime: engine.getRuntimeSnapshot(),
-              health: { detector: detectorHealth, magpie: magpieBundle.health },
+              health: { detector: detectorBundle.health, magpie: magpieBundle.health },
               catalog: {
                 subscriptionProviders: magpieBundle.subscriptionProviders,
-                models: Array.isArray(catalog?.models) ? catalog.models : [],
+                models: Array.isArray(detectorBundle.catalog?.models) ? detectorBundle.catalog.models : [],
               },
             },
             corsHeaders,

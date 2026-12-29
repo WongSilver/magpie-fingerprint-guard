@@ -317,7 +317,9 @@ export class MagpieClient {
       if (map.size === 0 && this.quotaCache?.map?.size > 0) {
         return this.quotaCache.map;
       }
-      this.quotaCache = { at: Date.now(), map };
+      if (map.size > 0) {
+        this.quotaCache = { at: Date.now(), map };
+      }
       return map;
     })();
 

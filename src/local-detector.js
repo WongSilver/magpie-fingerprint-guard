@@ -42,7 +42,7 @@ function raceWithSignal(promise, signal) {
 }
 
 export function isNonRetryableSampleError(error) {
-  return /\b(401|403|404|429)\b|usage_limit|insufficient_quota|quota.*exceeded|rate.?limit|invalid_api_key|token.*expired|model_not_found|unknown model/i.test(
+  return /\b(401|403|404|429)\b|usage_limit|insufficient_quota|quota.*exceeded|rate.?limit|invalid_api_key|token.*expired|token_revoked|invalidated oauth|account.*deactivat|billing_hard_limit|permission_denied|model_not_found|unknown model/i.test(
     String(error || ""),
   );
 }
@@ -554,6 +554,7 @@ export class LocalFingerprintDetector {
     this.ensureDetectorPromise = null;
     this.lastBankSourceKey = "";
     this.catalogCache = { at: 0, url: "", apiKey: "", models: [], accounts: [] };
+    this.catalogPromise = null;
 
     this.proxy = new ScopedGatewayProxy({
       getGatewayInfo: () => this.getGatewayInfo(),
@@ -936,65 +937,115 @@ export class LocalFingerprintDetector {
     ) {
       return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
     }
+    if (!force && this.catalogPromise && this.catalogPromise.url === url && this.catalogPromise.apiKey === apiKey) {
+      return this.catalogPromise.task;
+    }
 
-    let res;
-    let fetchErr = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+    const task = (async () => {
+      let res;
+      let fetchErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+        try {
+          res = await this.fetch(`${url}/v1/models`, {
+            method: "GET",
+            headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
+            signal: AbortSignal.timeout(6000),
+            redirect: "error",
+          });
+          if (res.ok) {
+            fetchErr = null;
+            break;
+          }
+          fetchErr = new Error(`Magpie 网关模型目录返回 HTTP ${res.status}`);
+          await res.body?.cancel?.().catch(() => {});
+        } catch (err) {
+          fetchErr = err;
+        }
+      }
+      if (fetchErr || !res?.ok) {
+        if (this.catalogCache.models.length > 0 && this.catalogCache.url === url) {
+          return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
+        }
+        throw fetchErr || new Error("无法获取 Magpie 网关模型目录");
+      }
+      const models = filterCatalogModels((await res.json())?.data);
+
+      const accounts = [];
       try {
-        res = await this.fetch(`${url}/v1/models`, {
+        const qRes = await this.fetch(`${url}/v1/magpie/quotas?kept=1`, {
           method: "GET",
-          headers: this.gatewayHeaders({ "X-Magpie-Drawers": "1", "User-Agent": "magpie" }),
-          signal: AbortSignal.timeout(6000),
+          headers: this.gatewayHeaders(),
+          signal: AbortSignal.timeout(2500),
           redirect: "error",
         });
-        if (res.ok) {
-          fetchErr = null;
-          break;
-        }
-        fetchErr = new Error(`Magpie 网关模型目录返回 HTTP ${res.status}`);
-        await res.body?.cancel?.().catch(() => {});
-      } catch (err) {
-        fetchErr = err;
-      }
-    }
-    if (fetchErr || !res?.ok) {
-      if (this.catalogCache.models.length > 0 && this.catalogCache.url === url) {
-        return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
-      }
-      throw fetchErr || new Error("无法获取 Magpie 网关模型目录");
-    }
-    const models = filterCatalogModels((await res.json())?.data);
-
-    const accounts = [];
-    try {
-      const qRes = await this.fetch(`${url}/v1/magpie/quotas?kept=1`, {
-        method: "GET",
-        headers: this.gatewayHeaders(),
-        signal: AbortSignal.timeout(2500),
-        redirect: "error",
-      });
-      if (qRes.ok) {
-        for (const item of (await qRes.json())?.data || []) {
-          if (
-            typeof item?.provider === "string" &&
-            typeof item?.user === "string" &&
-            item.user &&
-            (!item.kind || item.kind === "subscription") &&
-            !accounts.some((a) => a.provider === item.provider && a.id === item.user)
-          ) {
-            accounts.push({ id: item.user, name: String(item.alias || item.user), provider: item.provider });
+        if (qRes.ok) {
+          for (const item of (await qRes.json())?.data || []) {
+            if (
+              typeof item?.provider === "string" &&
+              typeof item?.user === "string" &&
+              item.user &&
+              (!item.kind || item.kind === "subscription") &&
+              !accounts.some((a) => a.provider === item.provider && a.id === item.user)
+            ) {
+              accounts.push({ id: item.user, name: String(item.alias || item.user), provider: item.provider });
+            }
           }
+        } else {
+          await qRes.body?.cancel?.().catch(() => {});
         }
-      } else {
-        await qRes.body?.cancel?.().catch(() => {});
+      } catch {
+        // optional
       }
-    } catch {
-      // optional
-    }
 
-    this.catalogCache = { at: Date.now(), url, apiKey, models, accounts };
-    return { models, accounts };
+      this.catalogCache = { at: Date.now(), url, apiKey, models, accounts };
+      return { models, accounts };
+    })();
+
+    const slot = { url, apiKey, task };
+    this.catalogPromise = slot;
+    try {
+      return await task;
+    } finally {
+      if (this.catalogPromise === slot) this.catalogPromise = null;
+    }
+  }
+
+  async getHealthAndCatalog() {
+    const { url } = this.getGatewayInfo();
+    await this.refreshLocalBankMeta().catch(() => {});
+    try {
+      const catalog = await this.getModelsAndAccounts();
+      return {
+        health: {
+          ok: true,
+          mode: "builtin",
+          url,
+          version: SDK_VERSION,
+          sdkVersion: SDK_VERSION,
+          gatewayReachable: true,
+          bankBuiltAt: this.bankStatus.builtAt,
+          bank: this.getBankStatus(),
+          error: null,
+        },
+        catalog,
+      };
+    } catch (err) {
+      return {
+        health: {
+          ok: false,
+          mode: "builtin",
+          url,
+          version: SDK_VERSION,
+          sdkVersion: SDK_VERSION,
+          gatewayReachable: false,
+          bankBuiltAt: this.bankStatus.builtAt,
+          bank: this.getBankStatus(),
+          error: `无法连接 Magpie 本地网关 (${url})：${err?.message || String(err)}`,
+        },
+        catalog: { models: [], accounts: [] },
+      };
+    }
   }
 
   async lookupRouteProvenance(provenance) {
@@ -1077,12 +1128,19 @@ export class LocalFingerprintDetector {
     const provenanceList = challenges.map(() => ({ session: "", requestedModel: model, mismatch: false }));
 
     const deadlineController = new AbortController();
+    const fatalController = new AbortController();
     const deadlineTimer = setTimeout(() => deadlineController.abort(new Error("检测超时")), Math.max(1000, deadlineMs - Date.now()));
     if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
 
-    const combinedSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
+    const signals = [deadlineController.signal, fatalController.signal];
+    if (signal) signals.push(signal);
+    const combinedSignal = AbortSignal.any(signals);
     let completedSamples = 0;
     let fatalError = null;
+    const triggerFatal = (msg) => {
+      if (!fatalError) fatalError = msg;
+      if (!fatalController.signal.aborted) fatalController.abort(new Error(msg));
+    };
 
     const emitProgress = (sampleIndex, attempt, state) => {
       onProgress?.({
@@ -1168,13 +1226,13 @@ export class LocalFingerprintDetector {
           lastProv = { ...routeEntry.provenance };
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
           if (sample.error && isNonRetryableSampleError(sample.error)) {
-            fatalError = sample.error;
+            triggerFatal(sample.error);
             break;
           }
         } catch (err) {
           const isUserCancel = Boolean(signal?.aborted);
           const isTimeout = !isUserCancel && (deadlineController.signal.aborted || Date.now() >= deadlineMs);
-          const errMsg = isUserCancel ? "已取消" : isTimeout ? "检测超过设定时限" : err?.message || String(err);
+          const errMsg = isUserCancel ? "已取消" : fatalError || (isTimeout ? "检测超过设定时限" : err?.message || String(err));
           lastSample = {
             state: isUserCancel ? "cancelled" : "failed",
             challenge_id: ch.id || null,
@@ -1190,7 +1248,7 @@ export class LocalFingerprintDetector {
           };
           lastProv = { ...routeEntry.provenance };
           if (!isUserCancel && !isTimeout && isNonRetryableSampleError(errMsg)) {
-            fatalError = errMsg;
+            triggerFatal(errMsg);
             break;
           }
         } finally {

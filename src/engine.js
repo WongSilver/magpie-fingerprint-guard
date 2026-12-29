@@ -2003,6 +2003,13 @@ export class GuardEngine extends EventEmitter {
     const pInfo = subs.find((p) => p.id === provider);
     await this.magpieClient.disableAccount({ agent: agent || pInfo?.agent || provider, user: account, hours });
     this.cancelPendingRechecksForAccount(provider, account);
+    for (const [k, st] of Object.entries(this.stateStore.state.accountStates || {})) {
+      if (st && st.provider === provider && norm(st.account) === norm(account)) {
+        if (st.recheckDueAt) st.recheckDueAt = null;
+        if (st.status === "suspect") st.status = null;
+        this.stateStore.state.accountStates[k] = st;
+      }
+    }
     this.stateStore.addEvent({
       type: "account_paused_manual",
       level: "info",

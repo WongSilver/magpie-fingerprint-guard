@@ -1209,11 +1209,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
         fs.rmSync(qDir, { recursive: true, force: true });
       }
 
-      // 10. Non-retryable 429/401 errors short-circuit immediately without wasting retries or extra samples
+      // 10. Non-retryable 429/401/token_revoked errors short-circuit immediately & abort parallel sibling samples
       expect(isNonRetryableSampleError("HTTP 429: usage_limit_reached")).toBe(true);
       expect(isNonRetryableSampleError("HTTP 401 Unauthorized")).toBe(true);
+      expect(isNonRetryableSampleError("Encountered invalidated oauth token (token_revoked)")).toBe(true);
       expect(isNonRetryableSampleError("Post .../responses: EOF (502)")).toBe(false);
       let fatalCalls = 0;
+      let siblingAborted = false;
       const fatalDet = new LocalFingerprintDetector({
         getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
         dataDir: dir,
@@ -1222,9 +1224,13 @@ describe("Schedule window, HTTP server, and persistence", () => {
           { id: "c2", expected_count: 300, prompt: "p2" },
           { id: "c3", expected_count: 300, prompt: "p3" },
         ],
-        requestSampleImpl: async () => {
+        requestSampleImpl: async (_cfg, ch) => {
           fatalCalls++;
-          return { state: "failed", text: "", raw_text: "", count: 0, expected_count: 300, error: "HTTP 429 usage_limit_reached" };
+          if (ch.id === "c1") {
+            return { state: "failed", text: "", raw_text: "", count: 0, expected_count: 300, error: "HTTP 429 usage_limit_reached" };
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          return { state: "complete", text: "1 2 3", raw_text: "1 2 3", count: 300, expected_count: 300 };
         },
       });
       fatalDet.detector = { builtAt: "2026-12-22T00:00:00Z", analyze: () => ({ decision: "scored", results: [] }) };
@@ -1237,6 +1243,16 @@ describe("Schedule window, HTTP server, and persistence", () => {
         );
         expect(fJob.state).toBe("failed");
         expect(fatalCalls).toBe(1);
+
+        // Parallel mode: fatal error in c1 aborts sibling c2 fast without waiting 500ms
+        const t0 = Date.now();
+        const fJobPar = await fatalDet.runSingleDetection(
+          { model: "codex/gpt-6.3-astra", sampleParallel: 2, retryOnError: 2 },
+          { sampleRetryDelayMs: 5 },
+        );
+        siblingAborted = Date.now() - t0 < 350;
+        expect(fJobPar.state).toBe("failed");
+        expect(siblingAborted).toBe(true);
       } finally {
         await fatalDet.close();
       }
