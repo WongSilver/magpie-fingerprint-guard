@@ -2370,6 +2370,81 @@ describe("Schedule window, HTTP server, and persistence", () => {
       } finally {
         fs.rmSync(hDir, { recursive: true, force: true });
       }
+
+      // 6. Same-round cooldown recoveries merge into 1 concise notification (symmetric with fuse batching)
+      const cdDir = makeTmpDir();
+      try {
+        const cdCs = new ConfigStore(cdDir);
+        cdCs.save({
+          schedule: { enabled: false },
+          fuse: { enabled: true, durationHours: 0 },
+          cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+          targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+        });
+        const cdSs = new StateStore(cdDir);
+        const oldIso = new Date(Date.now() - 14 * 3600 * 1000).toISOString();
+        cdSs.state.fusedAccounts["codex::a1@icloud.com"] = {
+          provider: "codex",
+          providerName: "ChatGPT",
+          agent: "codex",
+          account: "a1@icloud.com",
+          model: "codex/gpt-6.3-astra",
+          fusedAt: oldIso,
+          restoredAt: null,
+        };
+        cdSs.state.fusedAccounts["codex::a2@icloud.com"] = {
+          provider: "codex",
+          providerName: "ChatGPT",
+          agent: "codex",
+          account: "a2@icloud.com",
+          model: "codex/gpt-6.3-astra",
+          fusedAt: oldIso,
+          restoredAt: null,
+        };
+        cdSs.save();
+
+        const sentPayloads = [];
+        const enabledUsers = [];
+        const cdEng = new GuardEngine({
+          configStore: cdCs,
+          stateStore: cdSs,
+          fpClient: {
+            handlesSampleRetries: true,
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async ({ account }) => makeJob({ id: `j-${account}`, prediction: "gpt-6.3-astra", probability: account === "a1@icloud.com" ? 0.994 : 0.997 }),
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{
+              id: "codex",
+              name: "ChatGPT",
+              agent: "codex",
+              accounts: [
+                { user: "a1@icloud.com", enabled: false },
+                { user: "a2@icloud.com", enabled: false },
+              ],
+            }],
+            enableAccount: async ({ user }) => { enabledUsers.push(user); },
+          },
+          notifyFn: async (_cfg, payload) => {
+            sentPayloads.push(payload);
+            return [{ channel: "dingtalk", ok: true }];
+          },
+        });
+        const cdOut = await cdEng.runDueCooldownRechecks();
+        expect(cdOut.length).toBe(2);
+        expect(enabledUsers).toEqual(["a1@icloud.com", "a2@icloud.com"]);
+        expect(sentPayloads.length).toBe(1);
+        expect(sentPayloads[0].title).toBe("✅ 本轮 2 个账号已恢复并启用");
+        expect(sentPayloads[0].batchItems.length).toBe(2);
+        const rendered = buildNotificationContent(sentPayloads[0]);
+        expect(rendered.markdown).toContain("a1@icloud.com");
+        expect(rendered.markdown).toContain("a2@icloud.com");
+        expect(rendered.markdown).toContain("已自动重新启用");
+        expect(cdSs.state.events[0].notifyResults).toEqual([{ channel: "dingtalk", ok: true }]);
+        cdEng.stop();
+      } finally {
+        fs.rmSync(cdDir, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

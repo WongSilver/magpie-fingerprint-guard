@@ -473,66 +473,72 @@ export class GuardEngine extends EventEmitter {
       if (!subProviders.length) return [];
 
       const checked = [];
+      const cooldownBatchKey = `cooldown:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
-      for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
-        const liveCfg = this.configStore.get();
-        if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !liveCfg.cooldownRecheck?.enabled))) break;
-        if (!rec || rec.restoredAt) continue;
+      try {
+        for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
+          const liveCfg = this.configStore.get();
+          if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !liveCfg.cooldownRecheck?.enabled))) break;
+          if (!rec || rec.restoredAt) continue;
 
-        const intervalMs = Math.max(1, Number(liveCfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
-        const pInfo = subProviders.find((p) => p.id === rec.provider);
-        const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
-        if (!accInfo || accInfo.enabled) {
-          rec.restoredAt = new Date().toISOString();
-          rec.recoveredReady = false;
-          this.stateStore.state.fusedAccounts[fk] = rec;
-          this.stateStore.save();
-          continue;
-        }
-        if (isQuotaExhausted(accInfo)) continue;
-
-        const lastTs = Date.parse(rec.lastCooldownCheckAt || rec.fusedAt || "");
-        if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
-
-        const outcome = await this.enqueue(async () => {
-          const curCfg = this.configStore.get();
-          if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !curCfg.cooldownRecheck?.enabled))) return { status: "cancelled" };
-          const abortController = new AbortController();
-          this.runningTask = {
-            type: "cooldown_recheck",
-            startedAt: new Date().toISOString(),
-            total: 1,
-            progress: 0,
-            current: { provider: rec.provider, account: rec.account, model: rec.model },
-            cancelling: false,
-            abortController,
-          };
-          this.emitUpdate("cooldown_start");
-          try {
-            const rule = (curCfg.targets || []).find((r) => r.model === rec.model && r.provider === rec.provider) || {
-              provider: rec.provider,
-              model: rec.model,
-              allowedPredictions: [],
-            };
-            return await this.executeCooldownCheck(
-              {
-                rule,
-                provider: rec.provider,
-                providerName: rec.providerName || pInfo?.name || rec.provider,
-                agent: rec.agent || pInfo?.agent || rec.provider,
-                account: rec.account,
-                model: rec.model,
-              },
-              fk,
-              abortController.signal,
-            );
-          } finally {
-            this.runningTask = null;
-            this.emitUpdate("cooldown_done");
+          const intervalMs = Math.max(1, Number(liveCfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
+          const pInfo = subProviders.find((p) => p.id === rec.provider);
+          const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
+          if (!accInfo || accInfo.enabled) {
+            rec.restoredAt = new Date().toISOString();
+            rec.recoveredReady = false;
+            this.stateStore.state.fusedAccounts[fk] = rec;
+            this.stateStore.save();
+            continue;
           }
-        });
+          if (isQuotaExhausted(accInfo)) continue;
 
-        checked.push({ account: rec.account, ...outcome });
+          const lastTs = Date.parse(rec.lastCooldownCheckAt || rec.fusedAt || "");
+          if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
+
+          const outcome = await this.enqueue(async () => {
+            const curCfg = this.configStore.get();
+            if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !curCfg.cooldownRecheck?.enabled))) return { status: "cancelled" };
+            const abortController = new AbortController();
+            this.runningTask = {
+              type: "cooldown_recheck",
+              startedAt: new Date().toISOString(),
+              total: 1,
+              progress: 0,
+              current: { provider: rec.provider, account: rec.account, model: rec.model },
+              cancelling: false,
+              abortController,
+            };
+            this.emitUpdate("cooldown_start");
+            try {
+              const rule = (curCfg.targets || []).find((r) => r.model === rec.model && r.provider === rec.provider) || {
+                provider: rec.provider,
+                model: rec.model,
+                allowedPredictions: [],
+              };
+              return await this.executeCooldownCheck(
+                {
+                  rule,
+                  provider: rec.provider,
+                  providerName: rec.providerName || pInfo?.name || rec.provider,
+                  agent: rec.agent || pInfo?.agent || rec.provider,
+                  account: rec.account,
+                  model: rec.model,
+                },
+                fk,
+                abortController.signal,
+                { notifyBatchKey: cooldownBatchKey },
+              );
+            } finally {
+              this.runningTask = null;
+              this.emitUpdate("cooldown_done");
+            }
+          });
+
+          checked.push({ account: rec.account, ...outcome });
+        }
+      } finally {
+        await this.flushNotificationBatch(cooldownBatchKey);
       }
       return checked;
     } finally {
@@ -611,7 +617,7 @@ export class GuardEngine extends EventEmitter {
     return lastEval;
   }
 
-  async executeCooldownCheck(item, fk, signal) {
+  async executeCooldownCheck(item, fk, signal, { notifyBatchKey = null } = {}) {
     const cfg = this.configStore.get();
     const rec = this.stateStore.state.fusedAccounts[fk];
     if (!rec) return { status: "skipped" };
@@ -668,20 +674,25 @@ export class GuardEngine extends EventEmitter {
       let notifyResults = [];
       if (restored || !rec.recoveryNotifiedAt) {
         rec.recoveryNotifiedAt = nowIso;
-        notifyResults = await this.notifyFn(cfg.notifications, {
-          type: "cooldown_recovered",
-          level: "success",
-          at: nowIso,
-          provider: item.provider,
-          providerName: item.providerName,
-          account: item.account,
-          model: item.model,
-          prediction: evaluation.prediction,
-          probability: evaluation.probability,
-          jobId: evaluation.jobId,
-          title: restored ? "✅ 账号已恢复并启用" : "✅ 熔断账号已恢复",
-          shortAction: actionText,
-        }).catch(() => []);
+        notifyResults = await this.sendOrBufferNotification(
+          cfg,
+          {
+            type: "cooldown_recovered",
+            level: "success",
+            at: nowIso,
+            provider: item.provider,
+            providerName: item.providerName,
+            account: item.account,
+            model: item.model,
+            prediction: evaluation.prediction,
+            probability: evaluation.probability,
+            jobId: evaluation.jobId,
+            restored,
+            title: restored ? "✅ 账号已恢复并启用" : "✅ 熔断账号已恢复",
+            shortAction: actionText,
+          },
+          notifyBatchKey,
+        );
       }
 
       this.stateStore.addEvent({
@@ -1362,6 +1373,15 @@ export class GuardEngine extends EventEmitter {
         } else if (type === "recheck_recovered") {
           level = "success";
           title = `✅ 本轮 ${n} 个账号复测恢复`;
+        } else if (type === "cooldown_recovered") {
+          level = "success";
+          const restoredCount = group.filter((x) => x.restored).length;
+          title =
+            restoredCount === n
+              ? `✅ 本轮 ${n} 个账号已恢复并启用`
+              : restoredCount > 0
+                ? `✅ 本轮 ${n} 个熔断账号已恢复（${restoredCount} 已启用）`
+                : `✅ 本轮 ${n} 个熔断账号已恢复`;
         } else if (type === "check_error") {
           title = `⚠️ 本轮 ${n} 个账号巡检出错`;
         } else {
@@ -1393,7 +1413,7 @@ export class GuardEngine extends EventEmitter {
       if (Array.isArray(res)) allResults.push(...res);
     }
 
-    if (allResults.length > 0 && items.length > 1) {
+    if (allResults.length > 0 && items.length >= 1) {
       const latestEvt = this.stateStore.state.events[0];
       if (latestEvt && (!latestEvt.notifyResults || latestEvt.notifyResults.length === 0)) {
         latestEvt.notifyResults = allResults;
