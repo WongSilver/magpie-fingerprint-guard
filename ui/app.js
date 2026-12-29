@@ -2862,6 +2862,11 @@
       if (onlyWorkHours && workStartHour === workEndHour) {
         return showToast(tr("指定巡检时段的开始小时与结束小时不能相同", "Start hour and end hour cannot be the same"), "warn");
       }
+      const minActiveAccounts = Math.round(Number($("#cfg-fuse-min-active").value));
+      if (!Number.isFinite(minActiveAccounts) || minActiveAccounts < 1) {
+        $("#cfg-fuse-min-active").value = "1";
+        return showToast(tr("保底保留账号数至少为 1（Magpie 同供应商至少需保留 1 个启用账号）", "Min active accounts must be at least 1 (Magpie requires ≥1 enabled account)"), "warn");
+      }
 
       const recMode = $("#cfg-fuse-recovery")?.value || "recheck_notify";
       const fuseDurationHours = recMode === "timed" ? Math.max(1, Number($("#cfg-fuse-duration").value) || 24) : 0;

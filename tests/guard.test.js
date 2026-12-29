@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { ConfigStore, MASKED_PLACEHOLDER, getFuseRecoveryMode, sanitizeConfigForUI } from "../src/config.js";
+import { ConfigStore, MASKED_PLACEHOLDER, getFuseRecoveryMode, sanitizeConfigForUI, validateConfigPatch } from "../src/config.js";
 import { GuardEngine, computeNextPatrolTimeMs, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
 import {
   LocalFingerprintDetector,
@@ -470,7 +470,7 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     configStore.save({
       schedule: { enabled: false },
       recheck: { enabled: true, delayMinutes: 3 },
-      fuse: { enabled: true, minActiveAccounts: 0, durationHours: 0 },
+      fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0 },
     });
     const stateStore = new StateStore(dir);
 
@@ -2149,9 +2149,12 @@ describe("Schedule window, HTTP server, and persistence", () => {
       expect(cs.get().fuse.durationHours).toBe(0);
       expect(cs.get().cooldownRecheck.intervalHours).toBe(8);
 
-      cs.save({ fuse: { durationHours: 0 }, cooldownRecheck: { enabled: false, autoRestore: true } });
+      cs.save({ fuse: { durationHours: 0, minActiveAccounts: 0 }, cooldownRecheck: { enabled: false, autoRestore: true } });
       expect(getFuseRecoveryMode(cs.get())).toBe("manual");
       expect(cs.get().cooldownRecheck.autoRestore).toBe(false);
+      expect(cs.get().fuse.minActiveAccounts).toBe(1);
+      expect(validateConfigPatch({ fuse: { minActiveAccounts: 0 } })).toContain("至少为 1");
+      expect(validateConfigPatch({ fuse: { minActiveAccounts: 1 } })).toBeNull();
 
       // 2. Mid-recheck process stop preserves pendingRechecks on disk so next boot resumes cleanly
       const recDir = makeTmpDir();

@@ -143,6 +143,13 @@ export function validateConfigPatch(patch, existing = null) {
     }
   }
 
+  if (patch.fuse && typeof patch.fuse === "object" && patch.fuse.minActiveAccounts !== undefined) {
+    const minKeep = Number(patch.fuse.minActiveAccounts);
+    if (!Number.isFinite(minKeep) || Math.round(minKeep) < 1) {
+      return "保底保留账号数至少为 1（Magpie 同供应商至少需保留 1 个启用账号）";
+    }
+  }
+
   const c = patch.connection;
   if (c && typeof c === "object") {
     if (c.gatewayUrl !== undefined && !isValidOptionalHttpUrl(c.gatewayUrl)) {
@@ -453,7 +460,7 @@ export function normalizeConfig(input, existing = null) {
     },
     fuse: {
       enabled: pickBool(f.enabled, prev.fuse.enabled),
-      minActiveAccounts: clampInt(f.minActiveAccounts ?? prev.fuse.minActiveAccounts, 0, 50, def.fuse.minActiveAccounts),
+      minActiveAccounts: clampInt(f.minActiveAccounts ?? prev.fuse.minActiveAccounts, 1, 50, def.fuse.minActiveAccounts),
       durationHours: recovery.durationHours,
       alertCooldownMinutes: clampInt(
         f.alertCooldownMinutes ?? prev.fuse.alertCooldownMinutes,
