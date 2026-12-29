@@ -188,11 +188,11 @@
       ${topCandidates
         .map((c, i) => {
           const pct = Math.max(0, Math.min(100, Number(c.probability || 0) * 100));
-          const isBadBar = i === 0 && verdict === "degraded";
+          const barCls = i === 0 ? (verdict === "degraded" ? " bad" : "") : " muted";
           return `
             <div class="probe-bar-row">
               <span class="mono" title="${esc(c.displayName || c.model)}">#${i + 1} ${esc(c.displayName || c.model)}</span>
-              <div class="probe-bar-track"><div class="probe-bar-fill${isBadBar ? " bad" : ""}" style="width:${pct.toFixed(1)}%"></div></div>
+              <div class="probe-bar-track"><div class="probe-bar-fill${barCls}" style="width:${pct.toFixed(1)}%"></div></div>
               <span class="probe-bar-pct">${pct.toFixed(1)}%</span>
             </div>
           `;

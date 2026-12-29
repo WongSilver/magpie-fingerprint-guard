@@ -208,7 +208,7 @@
       } else {
         banner.innerHTML =
           `<span>⏸ <strong>${esc(tr("自动守护已暂停", "Auto Guard paused"))}</strong> — ${esc(tr("定时巡检、速度突变预检、熔断冷却复测与每日简报均已停止（手动单次校验与手动检测仍可用）。", "Scheduled patrols, speed watch, cooldown rechecks, and daily digests are paused (manual checks still work)."))}</span>` +
-          `<button class="btn primary small" type="button" data-resume-guard="1">${esc(tr("重新开启", "Resume"))}</button>`;
+          `<button class="btn small" type="button" data-resume-guard="1">${esc(tr("重新开启", "Resume"))}</button>`;
         banner.classList.remove("hidden");
       }
     }
@@ -883,14 +883,11 @@
         const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
 
         let primaryBadge = "";
-        let statusTone = "status-ok";
         let category = "online";
         if (isRecoveredReady) {
-          statusTone = "status-ok";
           category = "issues";
           primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
         } else if (isFusedByGuard) {
-          statusTone = "status-bad";
           category = "issues";
           const detailTag =
             latest?.status === "error"
@@ -900,12 +897,10 @@
                 : tr("确认降智", "degraded");
           primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
         } else if (!acc.enabled) {
-          statusTone = "status-paused";
           category = "paused";
           const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
           primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
         } else if (isQuotaZero) {
-          statusTone = "status-warn";
           category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
         } else if (!latest || !latest.status) {
@@ -913,17 +908,14 @@
         } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
           primaryBadge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "suspect") {
-          statusTone = "status-warn";
           category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "degraded") {
-          statusTone = "status-bad";
           category = "issues";
           primaryBadge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "restored") {
           primaryBadge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
         } else {
-          statusTone = "status-warn";
           category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
         }
@@ -945,7 +937,7 @@
             `近 45 分钟中位吐字速度（样本 ${sm.recentCount} 条${sm.baselineMedianTps ? `，基线 ${sm.baselineMedianTps} tok/s` : ""}）`,
             `45m median tok/s (${sm.recentCount} samples${sm.baselineMedianTps ? `, baseline ${sm.baselineMedianTps} tok/s` : ""})`,
           );
-          metrics.push(`<span class="${spike ? "text-warn" : ""}" title="${esc(tip)}">${sm.recentMedianTps} tok/s${spike ? ` (+${sm.spikePct}%)` : ""}</span>`);
+          metrics.push(`<span title="${esc(tip)}">${sm.recentMedianTps} tok/s${spike ? ` <span class="text-warn">(+${sm.spikePct}%)</span>` : ""}</span>`);
         }
 
         if (latest?.lastCheckedAt) {
@@ -975,15 +967,14 @@
         const toggleAccBtn = acc.enabled
           ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
           : isRecoveredReady
-            ? `<button class="btn success small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("已恢复 · 立即启用", "Recovered · Enable"))}</button>`
-            : `<button class="btn primary small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
+            ? `<button class="btn small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'><span class="dot ok-dot"></span>${esc(tr("已恢复 · 立即启用", "Recovered · Enable"))}</button>`
+            : `<button class="btn small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
         const planLabel = formatPlan(acc.plan, p.id, p.agent);
         const orderKey = `${p.id}::${String(acc.user).toLowerCase()}`;
         entries.push({
           key: orderKey,
           category,
-          statusTone,
           searchText: `${acc.user} ${p.name} ${p.id} ${planLabel} ${checkModel} ${latest?.lastPrediction || ""}`.toLowerCase(),
           paused: false,
           mainHtml: `
@@ -1019,10 +1010,8 @@
         null;
 
       let badge;
-      let statusTone = "status-ok";
       let category = "online";
       if (!r.enabled) {
-        statusTone = "status-paused";
         category = "paused";
         badge = `<span class="badge muted">${esc(tr("规则已停用", "Disabled"))}</span>`;
       } else if (!latest) {
@@ -1030,15 +1019,12 @@
       } else if (latest.status === "healthy") {
         badge = `<span class="badge ok">${esc(tr("正常", "OK"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "suspect") {
-        statusTone = "status-warn";
         category = "issues";
         badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else if (latest.status === "degraded") {
-        statusTone = "status-bad";
         category = "issues";
         badge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
       } else {
-        statusTone = "status-warn";
         category = "issues";
         badge = `<span class="badge warn">${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
       }
@@ -1057,7 +1043,6 @@
       entries.push({
         key: `api::${r.provider}::${String(r.model).toLowerCase()}`,
         category,
-        statusTone,
         searchText: `${r.model} ${r.provider} api ${latest?.lastPrediction || ""}`.toLowerCase(),
         paused: !r.enabled,
         mainHtml: `
@@ -1123,7 +1108,7 @@
       ? filtered
           .map(
             (e) =>
-              `<div class="item-row ${e.statusTone}${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
+              `<div class="item-row${e.paused ? " is-paused" : ""}${sortable ? " is-sortable" : ""}" data-order-key="${esc(e.key)}">${handleHtml}${e.mainHtml}</div>`,
           )
           .join("")
       : entries.length > 0
@@ -1287,7 +1272,7 @@
     const cdAuto = $("#cfg-cooldown-autorestore")?.checked;
     const cdSum = $("#summary-cooldown");
     if (cdSum) {
-      cdSum.className = `badge ${cdOn ? (guardOn ? "ok" : "warn") : "muted"}`;
+      cdSum.className = `badge ${cdOn ? (guardOn ? "info" : "warn") : "muted"}`;
       cdSum.textContent = cdOn
         ? guardOn
           ? tr(`每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}`, `Every ${cdHours}h · ${cdAuto ? "Auto-enable" : "Notify only"}`)
@@ -1300,7 +1285,7 @@
     const spPct = $("#cfg-speed-spike")?.value || 25;
     const spSum = $("#summary-speed");
     if (spSum) {
-      spSum.className = `badge ${spOn ? (guardOn ? "ok" : "warn") : "muted"}`;
+      spSum.className = `badge ${spOn ? (guardOn ? "info" : "warn") : "muted"}`;
       spSum.textContent = spOn
         ? guardOn
           ? tr(`每 ${spInt}m · ≥${spPct}%`, `Every ${spInt}m · ≥${spPct}%`)
@@ -1312,7 +1297,7 @@
     const dgHr = String($("#cfg-digest-hour")?.value ?? 9).padStart(2, "0");
     const dgSum = $("#summary-digest");
     if (dgSum) {
-      dgSum.className = `badge ${dgOn ? (guardOn ? "ok" : "warn") : "muted"}`;
+      dgSum.className = `badge ${dgOn ? (guardOn ? "info" : "warn") : "muted"}`;
       dgSum.textContent = dgOn
         ? guardOn
           ? tr(`每天 ${dgHr}:00`, `Daily ${dgHr}:00`)

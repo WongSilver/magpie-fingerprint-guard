@@ -102,9 +102,51 @@ body {
   gap: 12px;
 }
 
+.topbar-actions {
+  gap: 6px;
+}
+
+.topbar-actions .btn {
+  min-height: 30px;
+  height: 30px;
+  font-size: 12.5px;
+}
+
+.topbar-actions .btn.icon-btn {
+  width: 30px;
+}
+
+.topbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.topbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.topbar-tools .btn.ghost {
+  color: var(--muted);
+  padding: 0 9px;
+}
+
+.topbar-tools .btn.ghost.icon-btn {
+  padding: 0;
+}
+
+.topbar-tools .btn.ghost:hover:not(:disabled) {
+  color: var(--fg);
+}
+
 .master-switch {
-  padding: 4px 10px;
-  border-radius: 999px;
+  height: 30px;
+  padding: 0 10px 0 8px;
+  border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--card);
   font-size: 12.5px;
@@ -113,10 +155,14 @@ body {
   transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
 
+.master-switch:hover {
+  border-color: color-mix(in srgb, var(--fg) 18%, var(--line));
+}
+
 .master-switch.is-paused {
-  border-color: color-mix(in srgb, var(--amber) 50%, var(--line));
-  background: color-mix(in srgb, var(--amber) 10%, var(--card));
-  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 30%, var(--line));
+  background: var(--card);
+  color: color-mix(in srgb, var(--amber) 86%, var(--fg));
 }
 
 .brand-icon {
@@ -153,7 +199,7 @@ body {
 }
 
 .status-item.ok .dot {
-  color: var(--green);
+  color: color-mix(in srgb, var(--green) 78%, transparent);
 }
 
 .status-item.info .dot {
@@ -301,8 +347,8 @@ body {
 }
 
 .warn-card {
-  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
-  background: color-mix(in srgb, var(--amber) 5%, var(--card));
+  border-color: color-mix(in srgb, var(--amber) 28%, var(--line));
+  background: color-mix(in srgb, var(--amber) 3.5%, var(--card));
 }
 
 .card-head {
@@ -476,31 +522,14 @@ details[open] > .details-summary::before {
   align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
-  padding: 12px 6px 12px 10px;
+  padding: 12px 8px;
   border-top: 1px solid var(--line);
-  border-left: 3px solid transparent;
   border-radius: 4px;
   transition: background 0.12s;
 }
 
 .item-row:hover {
   background: color-mix(in srgb, var(--fg) 2%, transparent);
-}
-
-.item-row.status-ok {
-  border-left-color: color-mix(in srgb, var(--green) 72%, transparent);
-}
-
-.item-row.status-warn {
-  border-left-color: color-mix(in srgb, var(--amber) 82%, transparent);
-}
-
-.item-row.status-bad {
-  border-left-color: color-mix(in srgb, var(--red) 82%, transparent);
-}
-
-.item-row.status-paused {
-  border-left-color: color-mix(in srgb, var(--muted) 35%, transparent);
 }
 
 .flat-list > .item-row:first-child,
@@ -640,19 +669,19 @@ body.is-reordering * {
 }
 
 .event-row.critical {
-  border-left-color: var(--red);
+  border-left-color: color-mix(in srgb, var(--red) 70%, transparent);
 }
 
 .event-row.warning {
-  border-left-color: var(--amber);
+  border-left-color: color-mix(in srgb, var(--amber) 70%, transparent);
 }
 
 .event-row.success {
-  border-left-color: var(--green);
+  border-left-color: color-mix(in srgb, var(--green) 45%, transparent);
 }
 
 .event-row.info {
-  border-left-color: var(--accent);
+  border-left-color: color-mix(in srgb, var(--fg) 14%, transparent);
 }
 
 .event-head {
@@ -678,48 +707,57 @@ body.is-reordering * {
 }
 
 .text-bad {
-  color: var(--red);
-  font-weight: 550;
+  color: color-mix(in srgb, var(--red) 88%, var(--fg));
+  font-weight: 500;
 }
 
 .text-warn {
-  color: var(--amber);
-  font-weight: 550;
+  color: color-mix(in srgb, var(--amber) 86%, var(--fg));
+  font-weight: 500;
 }
 
 .badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1px 7px;
+  padding: 1px 8px;
   border-radius: 999px;
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 520;
   border: 1px solid transparent;
-  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  background: color-mix(in srgb, var(--fg) 5.5%, transparent);
   color: var(--muted);
-  line-height: 1.45;
+  line-height: 1.48;
   font-variant-numeric: tabular-nums;
 }
 
 .badge.ok {
-  color: var(--green);
-  background: color-mix(in srgb, var(--green) 11%, transparent);
+  color: var(--fg2);
+  background: color-mix(in srgb, var(--fg) 5.5%, transparent);
+}
+
+.badge.ok::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--green) 80%, transparent);
+  flex-shrink: 0;
 }
 
 .badge.warn {
-  color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 13%, transparent);
+  color: color-mix(in srgb, var(--amber) 88%, var(--fg));
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
 }
 
 .badge.bad {
-  color: var(--red);
-  background: color-mix(in srgb, var(--red) 13%, transparent);
+  color: color-mix(in srgb, var(--red) 88%, var(--fg));
+  background: color-mix(in srgb, var(--red) 10%, transparent);
 }
 
 .badge.info {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--fg2);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
 .dot {
@@ -728,6 +766,11 @@ body.is-reordering * {
   border-radius: 50%;
   display: inline-block;
   background: currentColor;
+  flex-shrink: 0;
+}
+
+.dot.ok-dot {
+  background: color-mix(in srgb, var(--green) 80%, transparent);
 }
 
 /* Buttons */
@@ -781,8 +824,8 @@ body.is-reordering * {
 }
 
 .btn.ghost.is-active {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 9%, transparent);
 }
 
 .btn.primary {
@@ -794,17 +837,6 @@ body.is-reordering * {
 .btn.primary:hover:not(:disabled) {
   opacity: 0.9;
   background: var(--accent);
-}
-
-.btn.success {
-  background: var(--green);
-  border-color: var(--green);
-  color: #fff;
-}
-
-.btn.success:hover:not(:disabled) {
-  opacity: 0.92;
-  background: var(--green);
 }
 
 .btn.is-confirming {
@@ -1079,15 +1111,15 @@ select.is-invalid {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: var(--accent);
+  background: color-mix(in srgb, var(--fg) 36%, transparent);
 }
 
 .quota-bar-fill.warn {
-  background: var(--amber);
+  background: color-mix(in srgb, var(--amber) 84%, transparent);
 }
 
 .quota-bar-fill.bad {
-  background: var(--red);
+  background: color-mix(in srgb, var(--red) 84%, transparent);
 }
 
 /* Live Probe 3-Step Strip */
@@ -1176,13 +1208,13 @@ select.is-invalid {
 }
 
 .notify-chip.ok {
-  color: var(--green);
-  background: color-mix(in srgb, var(--green) 11%, transparent);
+  color: var(--fg2);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
 .notify-chip.fail {
-  color: var(--red);
-  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: color-mix(in srgb, var(--red) 88%, var(--fg));
+  background: color-mix(in srgb, var(--red) 10%, transparent);
 }
 
 .events-more {
@@ -1423,8 +1455,12 @@ select:focus {
   background: var(--accent);
 }
 
+.probe-bar-fill.muted {
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
+}
+
 .probe-bar-fill.bad {
-  background: var(--red);
+  background: color-mix(in srgb, var(--red) 85%, transparent);
 }
 
 .probe-bar-pct {
@@ -1646,13 +1682,13 @@ select:focus {
 }
 
 .banner.warn {
-  background: color-mix(in srgb, var(--amber) 11%, var(--card));
-  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+  background: color-mix(in srgb, var(--amber) 5.5%, var(--card));
+  border-color: color-mix(in srgb, var(--amber) 24%, var(--line));
 }
 
 .banner.danger {
-  background: color-mix(in srgb, var(--red) 11%, var(--card));
-  border-color: color-mix(in srgb, var(--red) 40%, transparent);
+  background: color-mix(in srgb, var(--red) 6.5%, var(--card));
+  border-color: color-mix(in srgb, var(--red) 28%, var(--line));
 }
 
 .toast {
@@ -1661,31 +1697,55 @@ select:focus {
   left: 50%;
   transform: translateX(-50%);
   z-index: 999;
-  padding: 9px 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
   border-radius: 999px;
-  background: var(--fg);
-  color: var(--bg);
+  background: color-mix(in srgb, var(--card) 92%, var(--fg) 8%);
+  color: var(--fg);
+  border: 1px solid color-mix(in srgb, var(--fg) 15%, var(--line));
   font-size: 13px;
   font-weight: 500;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   max-width: min(480px, calc(100vw - 32px));
   text-align: center;
   pointer-events: none;
 }
 
-.toast.err {
-  background: var(--red);
-  color: #fff;
+:root:not([data-theme="dark"]) .toast {
+  background: var(--card);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
 }
 
-.toast.ok {
+.toast.ok::before,
+.toast.warn::before,
+.toast.err::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.toast.ok::before {
   background: var(--green);
-  color: #fff;
 }
 
 .toast.warn {
+  border-color: color-mix(in srgb, var(--amber) 35%, var(--line));
+}
+
+.toast.warn::before {
   background: var(--amber);
-  color: #111;
+}
+
+.toast.err {
+  border-color: color-mix(in srgb, var(--red) 40%, var(--line));
+}
+
+.toast.err::before {
+  background: var(--red);
 }
 
 .empty {
