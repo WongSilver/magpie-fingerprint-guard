@@ -762,31 +762,41 @@
 
   function renderRecheckQueue() {
     const list = state.runtime?.pendingRechecks || [];
-    const box = $("#recheck-box");
+    const el = $("#recheck-notice");
+    if (!el) return;
     if (list.length === 0) {
-      box.classList.add("hidden");
+      el.classList.add("hidden");
       return;
     }
-    box.classList.remove("hidden");
-    $("#recheck-list").innerHTML = list
-      .map(
-        (item) => `
-        <div class="item-row">
-          <div class="item-main">
-            <div class="item-title">
-              <span class="badge ${item.queued ? "info" : "warn"}">${esc(item.queued ? tr("排队复测中", "Queued") : tr("等待二次确认", "Pending Recheck"))}</span>
-              <span>${esc(item.account ? maskAccount(item.account) : item.provider)}</span>
-              <span class="mono muted">${esc(item.model)}</span>
-            </div>
-            <div class="item-meta">
-              <span>${esc(tr("首次预测：", "First check: "))}<strong>${esc(item.firstPrediction || "-")}</strong> (${esc(fmtPct(item.firstProbability))})</span>
-              <span>${esc(item.queued ? tr("已到期，等待当前任务完成后立即执行", "Due — waiting for active task") : `${tr("计划复测：", "Due: ")}${fmtTime(item.dueAt)} (${fmtCountdown(item.dueAt)})`)}</span>
-            </div>
-          </div>
+    const sorted = [...list].sort((a, b) => {
+      if (a.queued !== b.queued) return a.queued ? -1 : 1;
+      return String(a.dueAt || "").localeCompare(String(b.dueAt || ""));
+    });
+    const first = sorted[0];
+    const who = first.account ? maskAccount(first.account) : first.provider;
+    const timing = first.queued
+      ? tr("排队复测中", "Recheck queued")
+      : tr(`${fmtCountdown(first.dueAt)}复测`, `recheck ${fmtCountdown(first.dueAt)}`);
+    const detail =
+      sorted.length === 1
+        ? `${esc(who)} · ${esc(first.firstPrediction || "-")} (${esc(fmtPct(first.firstProbability))}) · ${esc(timing)}`
+        : esc(
+            tr(
+              `${who} 等 ${sorted.length} 个账号 · 最快${timing}`,
+              `${who} + ${sorted.length - 1} more · next ${timing}`,
+            ),
+          );
+    const titleText = tr(`待二次确认 (${sorted.length})`, `Pending Recheck (${sorted.length})`);
+    el.innerHTML = `
+      <div class="notice-head">
+        <span class="notice-title"><span class="notice-dot"></span>${esc(titleText)}</span>
+        <div class="notice-actions">
+          <button class="btn ghost small" type="button" data-focus-rechecks="1">${esc(tr("查看", "View"))}</button>
         </div>
-      `,
-      )
-      .join("");
+      </div>
+      <div class="notice-detail">${detail}</div>
+    `;
+    el.classList.remove("hidden");
   }
 
   function renderRules() {
@@ -893,6 +903,7 @@
     const statesMap = state.runtime?.accountStates || {};
     const fusedMap = state.runtime?.fusedAccounts || {};
     const speedMap = state.runtime?.speedMetrics || {};
+    const pendingList = state.runtime?.pendingRechecks || [];
     const rules = state.config?.targets || [];
     const el = $("#accounts-list");
 
@@ -979,6 +990,15 @@
               ? `<button type="button" class="meta-link" data-open-job="${esc(latest.lastJobId)}" title="${esc(tr("查看最近一次检测的题目与回复", "View latest check prompt & response"))}">${esc(checkLabel)} ›</button>`
               : `<span>${esc(checkLabel)}</span>`,
           );
+        }
+        const pendingRecheck = pendingList.find(
+          (r) => r.provider === p.id && String(r.account || "").toLowerCase() === String(acc.user).toLowerCase(),
+        );
+        if (pendingRecheck) {
+          const recText = pendingRecheck.queued
+            ? tr("排队复测中", "Recheck queued")
+            : tr(`${fmtCountdown(pendingRecheck.dueAt)}复测`, `recheck ${fmtCountdown(pendingRecheck.dueAt)}`);
+          metrics.push(`<span class="text-warn" title="${esc(`${tr("计划复测：", "Due: ")}${fmtTime(pendingRecheck.dueAt)}`)}">${esc(recText)}</span>`);
         }
         if (acc.offUntil) {
           metrics.push(`<span>${esc(tr(`自动恢复：${fmtTime(acc.offUntil)}`, `Auto-resume: ${fmtTime(acc.offUntil)}`))}</span>`);
@@ -2466,9 +2486,10 @@
       } else if (act === "events") {
         activateTab("events");
       } else if (act === "recheck") {
-        const box = $("#recheck-box");
-        if (box && !box.classList.contains("hidden")) {
-          box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if ((state.runtime?.pendingRechecks || []).length > 0) {
+          accountFilter = "issues";
+          renderAccounts();
+          $("#accounts-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         } else {
           activateTab("policy");
         }
@@ -3040,6 +3061,14 @@
           showToast(err.message, "err");
         }
       });
+    });
+
+    $("#recheck-notice")?.addEventListener("click", (e) => {
+      if (!e.target.closest?.("[data-focus-rechecks]")) return;
+      activateTab("overview");
+      accountFilter = "issues";
+      renderAccounts();
+      $("#accounts-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
 
     $("#proxy-risk-banner").addEventListener("click", async (e) => {

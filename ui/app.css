@@ -37,6 +37,7 @@
 }
 
 html {
+  overflow-x: clip;
   overflow-y: scroll;
   scrollbar-width: none;
 }
@@ -82,7 +83,6 @@ body {
   color: var(--fg);
   font: 13.5px/1.5 var(--font);
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
   accent-color: var(--accent);
 }
 
@@ -372,11 +372,6 @@ body {
 
 .stack .card {
   margin-bottom: 0;
-}
-
-.warn-card {
-  border-color: color-mix(in srgb, var(--amber) 28%, var(--line));
-  background: color-mix(in srgb, var(--amber) 3.5%, var(--card));
 }
 
 .card-head {

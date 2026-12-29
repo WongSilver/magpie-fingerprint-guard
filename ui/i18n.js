@@ -14,7 +14,6 @@
     "日志": "Events",
 
     // Overview
-    "待二次确认": "Pending Recheck",
     "账号与模型": "Accounts & Models",
     "监控规则": "Monitoring Rules",
     "+ 添加模型": "+ Add Rule",
