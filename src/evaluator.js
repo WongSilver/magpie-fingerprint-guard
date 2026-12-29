@@ -1,8 +1,4 @@
-import { stripProviderPrefix } from "./config.js";
-
-function norm(s) {
-  return String(s || "").trim().toLowerCase();
-}
+import { norm, stripProviderPrefix } from "./config.js";
 
 export function isModelMatch(expectedModel, prediction, predictionName = "", allowedPredictions = []) {
   const expectedBase = norm(stripProviderPrefix(expectedModel));

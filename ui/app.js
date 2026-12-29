@@ -50,6 +50,7 @@
   let lastSeenCompletionId = null;
   let bootstrapLoadedOnce = false;
   const dirty = { policy: false, notify: false };
+  const formSnapshots = { policy: "", notify: "" };
   let activeTabName = "overview";
   let accountFilter = "all";
   let accountSearch = "";
@@ -199,10 +200,57 @@
     return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   }
 
+  function serializeFormState(which) {
+    const form = $(`#${which}-form`);
+    if (!form) return "";
+    return [...form.querySelectorAll("input, select, textarea")]
+      .filter((el) => el.id)
+      .map((el) => `${el.id}=${el.type === "checkbox" ? (el.checked ? "1" : "0") : String(el.value ?? "")}`)
+      .join("\n");
+  }
+
+  function captureFormSnapshot(which) {
+    formSnapshots[which] = serializeFormState(which);
+    setDirty(which, false);
+  }
+
+  function refreshDirty(which) {
+    if (!formSnapshots[which]) {
+      setDirty(which, true);
+      return;
+    }
+    setDirty(which, serializeFormState(which) !== formSnapshots[which]);
+  }
+
+  function buildEvidenceTargetRecord(src, masked) {
+    return {
+      id: src.id || "",
+      kind: src.kind || "probe",
+      startedAt: src.startedAt || null,
+      finishedAt: src.at || null,
+      durationMs: src.durationMs ?? null,
+      provider: src.provider || "",
+      account: src.account ? (masked ? maskAccount(src.account) : src.account) : "",
+      expectedModel: src.model || "",
+      api: src.api || "auto",
+      headerPreset: src.headerPreset || "none",
+      requestHeaders: src.requestHeaders || {},
+      actualProvider: src.actualProvider || null,
+      actualModel: src.actualModel || null,
+      actualAccount: src.actualAccount ? (masked ? maskAccount(src.actualAccount) : src.actualAccount) : null,
+      provenanceMismatch: Boolean(src.provenanceMismatch),
+      verdict: src.verdict || "error",
+      prediction: src.prediction || null,
+      predictionName: src.predictionName || null,
+      probability: src.probability ?? null,
+      reason: masked ? maskText(src.reason || "") : src.reason || "",
+      topCandidates: Array.isArray(src.topCandidates) ? src.topCandidates : [],
+      samples: Array.isArray(src.samples) ? src.samples : [],
+    };
+  }
+
   function buildSingleEvidencePayload(job) {
     const masked = isMaskEnabled();
-    const acc = job.account ? (masked ? maskAccount(job.account) : job.account) : "";
-    const actAcc = job.actualAccount ? (masked ? maskAccount(job.actualAccount) : job.actualAccount) : null;
     return {
       schemaVersion: "magpie-fingerprint-guard/evidence-v1",
       exportedAt: new Date().toISOString(),
@@ -212,30 +260,7 @@
         sdkVersion: job.sdkVersion || state.runtime?.bankStatus?.sdkVersion || "0.4.0",
         builtAt: job.bankBuiltAt || state.runtime?.bankStatus?.builtAt || null,
       },
-      check: {
-        id: job.id || "",
-        kind: job.kind || "probe",
-        startedAt: job.startedAt || null,
-        finishedAt: job.at || null,
-        durationMs: job.durationMs ?? null,
-        provider: job.provider || "",
-        account: acc,
-        expectedModel: job.model || "",
-        api: job.api || "auto",
-        headerPreset: job.headerPreset || "none",
-        requestHeaders: job.requestHeaders || {},
-        actualProvider: job.actualProvider || null,
-        actualModel: job.actualModel || null,
-        actualAccount: actAcc,
-        provenanceMismatch: Boolean(job.provenanceMismatch),
-        verdict: job.verdict || "error",
-        prediction: job.prediction || null,
-        predictionName: job.predictionName || null,
-        probability: job.probability ?? null,
-        reason: masked ? maskText(job.reason || "") : job.reason || "",
-        topCandidates: Array.isArray(job.topCandidates) ? job.topCandidates : [],
-        samples: Array.isArray(job.samples) ? job.samples : [],
-      },
+      check: buildEvidenceTargetRecord(job, masked),
     };
   }
 
@@ -308,26 +333,7 @@
     const detailedItems = await Promise.all(
       (batch.items || []).map(async (it) => {
         const full = it?.id && it.verdict !== "cancelled" ? await fetchJobDetailCached(it.id) : null;
-        const src = full || it;
-        return {
-          id: src.id || "",
-          provider: src.provider || "",
-          account: src.account ? (masked ? maskAccount(src.account) : src.account) : "",
-          expectedModel: src.model || "",
-          api: src.api || batch.api || "auto",
-          actualProvider: src.actualProvider || null,
-          actualModel: src.actualModel || null,
-          actualAccount: src.actualAccount ? (masked ? maskAccount(src.actualAccount) : src.actualAccount) : null,
-          provenanceMismatch: Boolean(src.provenanceMismatch),
-          verdict: src.verdict || "error",
-          prediction: src.prediction || null,
-          predictionName: src.predictionName || null,
-          probability: src.probability ?? null,
-          durationMs: src.durationMs ?? null,
-          reason: masked ? maskText(src.reason || "") : src.reason || "",
-          topCandidates: Array.isArray(src.topCandidates) ? src.topCandidates : [],
-          samples: Array.isArray(src.samples) ? src.samples : [],
-        };
+        return buildEvidenceTargetRecord({ api: batch.api, headerPreset: batch.headerPreset, ...(full || it) }, masked);
       }),
     );
     const payload = {
@@ -382,7 +388,9 @@
       runBtn.textContent =
         compareQueue.length >= 2
           ? tr(`开始同题对比 (${compareQueue.length})`, `Run Compare (${compareQueue.length})`)
-          : tr("开始校验", "Run Probe");
+          : compareQueue.length === 1
+            ? tr("校验列表 (1)", "Run Queue (1)")
+            : tr("开始校验", "Run Probe");
     }
   }
 
@@ -1103,11 +1111,18 @@
     })();
 
     const guardOn = isGuardEnabled();
+    const scheduleSub = !guardOn
+      ? tr("右上角开关可一键恢复", "Toggle switch above to resume")
+      : cfg.schedule.enabled
+        ? rt.nextPatrolAt
+          ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`)
+          : tr("已启用 · 即将排程", "Enabled · Scheduling")
+        : tr("点击前往策略页开启", "Click to enable in Policy");
     $("#kpi-grid").innerHTML = `
       <button type="button" class="kpi" data-kpi-action="policy" title="${esc(tr("前往策略页调整巡检周期", "Open Policy settings"))}">
         <div class="kpi-label">${esc(tr("定时巡检", "Patrol Schedule"))}</div>
         <div class="kpi-value">${esc(!guardOn ? tr("总开关已暂停", "Guard paused") : cfg.schedule.enabled ? fmtIntervalHuman(cfg.schedule.intervalMinutes) : tr("已暂停", "Paused"))}</div>
-        <div class="kpi-sub">${esc(!guardOn ? tr("右上角开关可一键恢复", "Toggle switch above to resume") : cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("点击前往策略页开启", "Click to enable in Policy"))}</div>
+        <div class="kpi-sub">${esc(scheduleSub)}</div>
       </button>
       <button type="button" class="kpi" data-kpi-action="recheck" title="${esc(tr("查看待二次确认队列", "Jump to recheck queue"))}">
         <div class="kpi-label">${esc(tr("二次确认队列", "Pending Rechecks"))}</div>
@@ -1201,6 +1216,81 @@
     return `<span class="quota-pill ${level ? `text-${level}` : ""}" title="${esc(resetTip)}">${esc(wName)} <span class="quota-bar"><span class="quota-bar-fill ${level}" style="width:${pct}%"></span></span> ${pct}%</span>`;
   }
 
+  const NOTE_STATUSES = new Set(["error", "uncertain", "auth_invalid", "route_drift"]);
+
+  function resolveSubscriptionPresentation(acc, latest, fuseInfo) {
+    const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
+    const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
+    const isManualRecovered = Boolean(!acc.enabled && !isFusedByGuard && latest?.status === "recovered_ready");
+    const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
+    const degradedDetail = latest?.lastPrediction
+      ? `${tr("降智 ", "degraded ")}${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
+      : tr("确认降智", "degraded");
+
+    let category = "online";
+    let badge = "";
+    if (isRecoveredReady) {
+      category = "issues";
+      badge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+    } else if (isFusedByGuard) {
+      category = "issues";
+      const detailTag =
+        fuseInfo?.reasonType === "auth_invalid" || latest?.status === "auth_invalid"
+          ? tr("凭证失效 · 需重登", "Auth invalid · Re-login")
+          : latest?.status === "error"
+            ? tr("采样出错", "error")
+            : degradedDetail;
+      badge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
+    } else if (!acc.enabled) {
+      category = "paused";
+      if (isManualRecovered) {
+        badge = `<span class="badge ok">${esc(tr("已暂停 · 已恢复", "Paused · Recovered"))} ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+      } else if (latest?.status === "auth_invalid") {
+        category = "issues";
+        badge = `<span class="badge bad">${esc(tr("已暂停 · 凭证失效", "Paused · Auth invalid"))}</span>`;
+      } else if (latest?.status === "degraded") {
+        badge = `<span class="badge bad">${esc(tr("已暂停", "Paused"))} · ${esc(degradedDetail)}</span>`;
+      } else if (latest?.status === "route_drift") {
+        badge = `<span class="badge warn">${esc(tr("已暂停 · 路由漂移", "Paused · Route drift"))}</span>`;
+      } else if (latest?.status === "error" || latest?.status === "uncertain") {
+        badge = `<span class="badge warn">${esc(tr("已暂停", "Paused"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
+      } else if (latest?.status === "healthy" && latest.lastPrediction) {
+        badge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))} · ${esc(latest.lastPrediction)} (${esc(fmtPct(latest.lastProbability))})</span>`;
+      } else {
+        badge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}</span>`;
+      }
+    } else if (isQuotaZero) {
+      category = "issues";
+      badge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
+    } else if (!latest || !latest.status) {
+      badge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
+    } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
+      badge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
+    } else if (latest.status === "suspect") {
+      category = "issues";
+      badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+    } else if (latest.status === "auth_invalid") {
+      category = "issues";
+      badge = `<span class="badge bad">${esc(tr("凭证失效 · 需重登", "Auth invalid · Re-login"))}</span>`;
+    } else if (latest.status === "route_drift") {
+      category = "issues";
+      badge = `<span class="badge warn">${esc(tr("启用中 · 路由漂移", "Active · Route drift"))}</span>`;
+    } else if (latest.status === "degraded") {
+      category = "issues";
+      const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
+      badge =
+        latest.lastFuseAction === "protected_last_account"
+          ? `<span class="badge bad"${fuseTip}>${esc(tr("保底未停", "Kept (min active)"))} · ${esc(degradedDetail)}</span>`
+          : `<span class="badge bad"${fuseTip}>${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+    } else if (latest.status === "restored") {
+      badge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
+    } else {
+      category = "issues";
+      badge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
+    }
+    return { category, badge, isRecoveredReady, isManualRecovered, isQuotaZero };
+  }
+
   function renderAccounts() {
     if (isDraggingAccounts) {
       pendingAccountsRender = true;
@@ -1228,77 +1318,8 @@
           .sort((a, b) => String(b.lastCheckedAt || "").localeCompare(String(a.lastCheckedAt || "")));
         const latest = matchingStates[0] || null;
         const fuseInfo = findFusedInfo(fusedMap, p.id, acc.user);
-        const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
-        const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
-        const isManualRecovered = Boolean(!acc.enabled && !isFusedByGuard && latest?.status === "recovered_ready");
-        const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
-        const degradedDetail = latest?.lastPrediction
-          ? `${tr("降智 ", "degraded ")}${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
-          : tr("确认降智", "degraded");
-
-        let primaryBadge = "";
-        let category = "online";
-        if (isRecoveredReady) {
-          category = "issues";
-          primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
-        } else if (isFusedByGuard) {
-          category = "issues";
-          const detailTag =
-            fuseInfo?.reasonType === "auth_invalid" || latest?.status === "auth_invalid"
-              ? tr("凭证失效 · 需重登", "Auth invalid · Re-login")
-              : latest?.status === "error"
-                ? tr("采样出错", "error")
-                : degradedDetail;
-          primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
-        } else if (!acc.enabled) {
-          category = "paused";
-          if (isManualRecovered) {
-            primaryBadge = `<span class="badge ok">${esc(tr("已暂停 · 已恢复", "Paused · Recovered"))} ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
-          } else if (latest?.status === "auth_invalid") {
-            category = "issues";
-            primaryBadge = `<span class="badge bad">${esc(tr("已暂停 · 凭证失效", "Paused · Auth invalid"))}</span>`;
-          } else if (latest?.status === "degraded") {
-            primaryBadge = `<span class="badge bad">${esc(tr("已暂停", "Paused"))} · ${esc(degradedDetail)}</span>`;
-          } else if (latest?.status === "route_drift") {
-            primaryBadge = `<span class="badge warn">${esc(tr("已暂停 · 路由漂移", "Paused · Route drift"))}</span>`;
-          } else if (latest?.status === "error" || latest?.status === "uncertain") {
-            const errTag = latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain");
-            primaryBadge = `<span class="badge warn">${esc(tr("已暂停", "Paused"))} · ${esc(errTag)}</span>`;
-          } else if (latest?.status === "healthy" && latest.lastPrediction) {
-            primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))} · ${esc(latest.lastPrediction)} (${esc(fmtPct(latest.lastProbability))})</span>`;
-          } else {
-            primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}</span>`;
-          }
-        } else if (isQuotaZero) {
-          category = "issues";
-          primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
-        } else if (!latest || !latest.status) {
-          primaryBadge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
-        } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
-          primaryBadge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
-        } else if (latest.status === "suspect") {
-          category = "issues";
-          primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-        } else if (latest.status === "auth_invalid") {
-          category = "issues";
-          primaryBadge = `<span class="badge bad">${esc(tr("凭证失效 · 需重登", "Auth invalid · Re-login"))}</span>`;
-        } else if (latest.status === "route_drift") {
-          category = "issues";
-          primaryBadge = `<span class="badge warn">${esc(tr("启用中 · 路由漂移", "Active · Route drift"))}</span>`;
-        } else if (latest.status === "degraded") {
-          category = "issues";
-          const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
-          if (latest.lastFuseAction === "protected_last_account") {
-            primaryBadge = `<span class="badge bad"${fuseTip}>${esc(tr("保底未停", "Kept (min active)"))} · ${esc(degradedDetail)}</span>`;
-          } else {
-            primaryBadge = `<span class="badge bad"${fuseTip}>${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-          }
-        } else if (latest.status === "restored") {
-          primaryBadge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
-        } else {
-          category = "issues";
-          primaryBadge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
-        }
+        const { category, badge: primaryBadge, isRecoveredReady, isManualRecovered, isQuotaZero } =
+          resolveSubscriptionPresentation(acc, latest, fuseInfo);
 
         const metrics = [];
         const checkModel = latest?.model || defaultModel;
@@ -1341,19 +1362,14 @@
           metrics.push(`<span>${esc(tr(`自动恢复：${fmtTime(acc.offUntil)}`, `Auto-resume: ${fmtTime(acc.offUntil)}`))}</span>`);
         }
 
-        const showNote =
-          latest?.lastReason &&
-          (latest.status === "error" ||
-            latest.status === "uncertain" ||
-            latest.status === "auth_invalid" ||
-            latest.status === "route_drift");
+        const showNote = Boolean(latest?.lastReason && NOTE_STATUSES.has(latest.status));
 
         const fpReady = state.health?.detector?.ok !== false;
         const checkTip = !fpReady
           ? tr("Magpie 本地网关未连接", "Local gateway offline")
           : isQuotaZero
-            ? tr("当前账号额度已耗尽，仍可手动检测", "Quota exhausted; manual check still available")
-            : "";
+            ? tr("当前账号额度已耗尽，仍可手动检测（记入监控状态）", "Quota exhausted; manual check still available")
+            : tr("单账号巡检（记入状态并按策略触发告警/熔断）", "Run guarded check on this account");
         const checkBtn = checkModel
           ? `<button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(checkTip)}">${esc(tr("检测", "Check"))}</button>`
           : "";
@@ -1438,12 +1454,7 @@
             : `<span>${esc(checkLabel)}</span>`,
         );
       }
-      const showNote =
-        latest?.lastReason &&
-        (latest.status === "error" ||
-          latest.status === "uncertain" ||
-          latest.status === "auth_invalid" ||
-          latest.status === "route_drift");
+      const showNote = Boolean(latest?.lastReason && NOTE_STATUSES.has(latest.status));
 
       entries.push({
         key: `api::${r.provider}::${String(r.model).toLowerCase()}`,
@@ -1588,6 +1599,7 @@
     if ($("#cfg-custom-headers")) $("#cfg-custom-headers").value = cfg.detection.customHeaders || "";
     syncPolicyVisualStates();
     syncProbeHeaderUi();
+    captureFormSnapshot("policy");
   }
 
   function applyPolicyPreset(presetId) {
@@ -1621,7 +1633,7 @@
     $("#cfg-speed-cooldown").value = preset.speedWatch.cooldownMinutes;
 
     syncPolicyVisualStates();
-    setDirty("policy", true);
+    refreshDirty("policy");
     showToast(
       tr(`已填入「${preset.labelZh}」，点击底部「保存策略」生效`, `Applied "${preset.labelEn}" preset — click Save Policy to apply`),
       "ok",
@@ -1855,6 +1867,7 @@
     validateWebhookHeadersInput();
     renderNotifyBadges();
     sortNotifyChannels();
+    captureFormSnapshot("notify");
   }
 
   const CHANNEL_LABEL_MAP = {
@@ -2095,6 +2108,10 @@
       failedCount > 0 && !running && detReady
         ? `<button class="btn ghost small" type="button" data-compare-retry="${esc(batch.id)}">${esc(tr(`仅重测失败项 (${failedCount})`, `Retry failed (${failedCount})`))}</button>`
         : "";
+    const rerunAllBtnHtml =
+      !running && detReady && items.length >= 2
+        ? `<button class="btn ghost small" type="button" data-compare-rerun="${esc(batch.id)}">${esc(tr("再测本组", "Re-run"))}</button>`
+        : "";
     const exportBtnHtml = `<button class="btn ghost small" type="button" data-export-probe="${esc(batch.id)}">${esc(tr("导出证据 JSON", "Export JSON"))}</button>`;
     const copyBtnHtml = `<button class="btn ghost small" type="button" data-copy-probe-summary="${esc(batch.id)}">${esc(tr("复制摘要", "Copy Summary"))}</button>`;
 
@@ -2166,6 +2183,7 @@
         <div class="row-gap">
           <span class="muted small">${esc(batch.api || "auto")}${esc(hdrTag)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(batch.at))}</span>
           ${retryBtnHtml}
+          ${rerunAllBtnHtml}
           ${exportBtnHtml}
           ${copyBtnHtml}
         </div>
@@ -2197,7 +2215,9 @@
             : tr("校验中…", "Probing…")
         : compareQueue.length >= 2
           ? tr(`开始同题对比 (${compareQueue.length})`, `Run Compare (${compareQueue.length})`)
-          : tr("开始校验", "Run Probe");
+          : compareQueue.length === 1
+            ? tr("校验列表 (1)", "Run Queue (1)")
+            : tr("开始校验", "Run Probe");
       btn.title = !detReady
         ? tr("Magpie 本地网关未连接", "Local gateway offline")
         : !hasModels
@@ -2576,6 +2596,7 @@
     renderRules();
     populateAddRuleDropdown();
     populateProbeDropdown();
+    renderCompareBar();
     if (forceForms || !dirty.policy) fillPolicyForm();
     if (forceForms || !dirty.notify) fillNotifyForm();
     renderRuntimeViews();
@@ -2890,10 +2911,10 @@
       });
     });
 
-    $("#policy-form").addEventListener("input", () => setDirty("policy", true));
-    $("#policy-form").addEventListener("change", () => setDirty("policy", true));
-    $("#notify-form").addEventListener("input", () => setDirty("notify", true));
-    $("#notify-form").addEventListener("change", () => setDirty("notify", true));
+    $("#policy-form").addEventListener("input", () => refreshDirty("policy"));
+    $("#policy-form").addEventListener("change", () => refreshDirty("policy"));
+    $("#notify-form").addEventListener("input", () => refreshDirty("notify"));
+    $("#notify-form").addEventListener("change", () => refreshDirty("notify"));
 
     $("#btn-run-patrol").addEventListener("click", () => {
       withButtonLoading($("#btn-run-patrol"), tr("启动中…", "Starting…"), async () => {
@@ -3083,6 +3104,18 @@
             showToast(err.message, "err");
           }
         });
+        return;
+      }
+      const rerunAllBtn = e.target.closest?.("[data-compare-rerun]");
+      if (rerunAllBtn) {
+        const batchId = rerunAllBtn.dataset.compareRerun;
+        const allProbes = Array.isArray(state.runtime?.probeHistory) ? state.runtime.probeHistory : [];
+        const target = (state.runtime?.lastProbe?.id === batchId ? state.runtime.lastProbe : null) || allProbes.find((p) => p.id === batchId);
+        if (!target || target.kind !== "compare" || !Array.isArray(target.items)) return;
+        compareQueue = target.items.slice(0, 8).map((it) => ({ model: it.model, account: it.account || "" }));
+        if ($("#probe-api") && target.api) $("#probe-api").value = target.api;
+        renderCompareBar();
+        $("#btn-run-probe")?.click();
         return;
       }
       const exportBtn = e.target.closest?.("[data-export-probe]");
@@ -3440,7 +3473,7 @@
       btn.addEventListener("click", () => {
         $("#cfg-interval").value = btn.dataset.interval;
         syncPolicyVisualStates();
-        setDirty("policy", true);
+        refreshDirty("policy");
       });
     });
 

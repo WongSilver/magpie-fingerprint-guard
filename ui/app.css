@@ -1537,24 +1537,6 @@ select:focus {
   transform: translateX(15px);
 }
 
-.checkbox-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 20px;
-}
-
-.inline-check {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 7px;
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--fg2);
-  user-select: none;
-}
-
-.inline-check input[type="checkbox"],
 .chip-check input[type="checkbox"] {
   appearance: none;
   width: 15px;
@@ -1569,7 +1551,6 @@ select:focus {
   place-content: center;
 }
 
-.inline-check input[type="checkbox"]::after,
 .chip-check input[type="checkbox"]::after {
   content: "";
   width: 8px;
@@ -1579,20 +1560,13 @@ select:focus {
   clip-path: polygon(14% 48%, 0 62%, 41% 100%, 100% 22%, 85% 8%, 40% 72%);
 }
 
-.inline-check input[type="checkbox"]:checked,
 .chip-check input[type="checkbox"]:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
 
-.inline-check input[type="checkbox"]:checked::after,
 .chip-check input[type="checkbox"]:checked::after {
   transform: scale(1);
-}
-
-.inline-check input[type="checkbox"]:disabled {
-  opacity: 0.55;
-  cursor: default;
 }
 
 .chip-list {
@@ -1829,30 +1803,31 @@ select:focus {
   background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
-/* Footer, Banners, Toast, Empty */
+/* Footer (sits cleanly at bottom when clean; sticks to viewport only when unsaved edits exist) */
 .form-footer {
-  position: sticky;
-  bottom: 14px;
-  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 16px;
+  padding: 12px 18px;
   border-radius: var(--radius);
-  background: color-mix(in srgb, var(--card) 96%, var(--fg) 4%);
-  border: 1px solid color-mix(in srgb, var(--fg) 14%, var(--line));
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
-}
-
-:root:not([data-theme="dark"]) .form-footer {
   background: var(--card);
-  border-color: color-mix(in srgb, var(--fg) 13%, var(--line));
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  border: 1px solid var(--line);
+  transition: border-color 0.16s, box-shadow 0.16s;
 }
 
 .form-footer.is-dirty {
+  position: sticky;
+  bottom: 14px;
+  z-index: 20;
+  background: color-mix(in srgb, var(--card) 96%, var(--fg) 4%);
   border-color: color-mix(in srgb, var(--amber) 55%, var(--line));
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+}
+
+:root:not([data-theme="dark"]) .form-footer.is-dirty {
+  background: var(--card);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
 }
 
 .dirty-hint {

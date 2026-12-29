@@ -1,6 +1,6 @@
 {
   "name": "magpie-fingerprint-guard",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "指纹哨兵 · 独立开箱即用的 Magpie 模型降智巡检与自动熔断插件。内置 lm-detector (lmfpd-sdk v0.4.0) 引擎与云端指纹库每日自动热更，提供定时巡检、速度突变预检、二次确认、7 渠道异常推送、自动熔断与冷却自动复测。Standalone model fingerprint patrol, cloud reference-bank auto-update, speed-spike pre-check, two-step confirmation, multi-channel alerts, and automatic account circuit breaker for Magpie.",
   "type": "module",
   "license": "MIT",

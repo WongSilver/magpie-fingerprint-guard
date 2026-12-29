@@ -113,8 +113,8 @@
               <p class="muted small">只读探测任意模型，支持同题多目标对比与证据导出，不影响账号状态与群告警。</p>
             </div>
             <div class="row-gap">
-              <button id="btn-add-compare" class="btn ghost" type="button" title="加入同题横向对比列表（最多 8 项）">+ 加入对比</button>
-              <button id="btn-add-provider-compare" class="btn ghost hidden" type="button" title="将该供应商全部启用账号加入同题对比">+ 全账号</button>
+              <button id="btn-add-compare" class="btn" type="button" title="加入同题横向对比列表（最多 8 项）">+ 加入对比</button>
+              <button id="btn-add-provider-compare" class="btn hidden" type="button" title="将该供应商全部启用账号加入同题对比">+ 全账号</button>
               <button id="btn-run-probe" class="btn primary" type="button">开始校验</button>
             </div>
           </div>
@@ -452,23 +452,27 @@
                 <span>单样本重试（0-3）</span>
                 <input id="cfg-retry-on-error" type="number" min="0" max="3" />
               </label>
-              <label>
-                <span>客户端请求头预设</span>
-                <select id="cfg-header-preset">
-                  <option value="none">默认（不伪装）</option>
-                  <option value="codex-cli">Codex CLI</option>
-                  <option value="opencode">OpenCode</option>
-                  <option value="cline">Cline</option>
-                  <option value="roo-code">Roo Code</option>
-                  <option value="custom">自定义请求头</option>
-                </select>
-                <small id="cfg-header-preset-hint" class="muted">还原特定客户端流量，排查中转站按 UA 区别对待</small>
-              </label>
-              <label id="field-cfg-custom-headers" class="span-2 hidden">
-                <span>自定义请求头（每行 "Key: Value" 或 JSON）</span>
-                <textarea id="cfg-custom-headers" rows="2" placeholder="User-Agent: codex_cli_rs/0.169.0&#10;originator: codex_cli_rs"></textarea>
-                <small class="muted">额外请求头需在 Magpie 供应商中开启 passHeaders</small>
-              </label>
+            </div>
+            <div class="divider-row">
+              <div class="form-grid cols-2">
+                <label>
+                  <span>客户端请求头预设</span>
+                  <select id="cfg-header-preset">
+                    <option value="none">默认（不伪装）</option>
+                    <option value="codex-cli">Codex CLI</option>
+                    <option value="opencode">OpenCode</option>
+                    <option value="cline">Cline</option>
+                    <option value="roo-code">Roo Code</option>
+                    <option value="custom">自定义请求头</option>
+                  </select>
+                  <small id="cfg-header-preset-hint" class="muted">还原特定客户端流量，排查中转站按 UA 区别对待</small>
+                </label>
+                <label id="field-cfg-custom-headers" class="hidden">
+                  <span>自定义请求头（每行 "Key: Value" 或 JSON）</span>
+                  <textarea id="cfg-custom-headers" rows="2" placeholder="User-Agent: codex_cli_rs/0.169.0&#10;originator: codex_cli_rs"></textarea>
+                  <small class="muted">额外请求头需在 Magpie 供应商中开启 passHeaders</small>
+                </label>
+              </div>
             </div>
           </details>
 
@@ -495,12 +499,12 @@
                 <p class="muted small">同轮巡检多个账号异常会自动合并成 1 条消息推送，避免刷屏。</p>
               </div>
             </div>
-            <div class="checkbox-row">
-              <label class="inline-check"><input id="cfg-notify-degraded" type="checkbox" /> 确认降智</label>
-              <label class="inline-check"><input id="cfg-notify-auth-invalid" type="checkbox" /> 账号掉线 / 凭证失效</label>
-              <label class="inline-check"><input id="cfg-notify-suspect" type="checkbox" /> 首次疑似降智</label>
-              <label class="inline-check"><input id="cfg-notify-fp" type="checkbox" /> 复测恢复正常</label>
-              <label class="inline-check"><input id="cfg-notify-error" type="checkbox" /> 检测出错 / 超时</label>
+            <div class="control-strip">
+              <label class="switch"><input id="cfg-notify-degraded" type="checkbox" /><span>确认降智</span></label>
+              <label class="switch"><input id="cfg-notify-auth-invalid" type="checkbox" /><span>账号掉线 / 凭证失效</span></label>
+              <label class="switch"><input id="cfg-notify-suspect" type="checkbox" /><span>首次疑似降智</span></label>
+              <label class="switch"><input id="cfg-notify-fp" type="checkbox" /><span>复测恢复正常</span></label>
+              <label class="switch"><input id="cfg-notify-error" type="checkbox" /><span>检测出错 / 超时</span></label>
             </div>
           </div>
 

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { getFuseRecoveryMode, stripProviderPrefix } from "./config.js";
+import { getFuseRecoveryMode, norm, stripProviderPrefix } from "./config.js";
 import { buildJobDetailRecord, evaluateFingerprintJob, isAuthCredentialError, isModelMatch, makeErrorEvaluation } from "./evaluator.js";
 import { resolveRequestHeaders } from "./headers.js";
 import { sleepAbortable } from "./local-detector.js";
@@ -10,9 +10,7 @@ import { scanUsageSpeedAsync } from "./speed-watch.js";
 
 export { computeNextPatrolTimeMs, evaluateFingerprintJob, isAuthCredentialError, isModelMatch, isWithinScheduleWindow, stripProviderPrefix };
 
-function norm(s) {
-  return String(s || "").trim().toLowerCase();
-}
+const RETRYABLE_COMPARE_VERDICTS = new Set(["error", "cancelled", "route_drift", "auth_invalid"]);
 
 function stateKey(provider, account, model) {
   return `${provider}::${account || "_default"}::${model}`;
@@ -1362,6 +1360,86 @@ export class GuardEngine extends EventEmitter {
     return "uncertain";
   }
 
+  async runProbeSequence({ targets, mode, api, headerPreset, customHeaders, requestHeaders, sharedChallenges = null, cfg, kind = "probe" }) {
+    const startedAt = Date.now();
+    const abortController = new AbortController();
+    const first = targets[0];
+    const firstProv = first?.model?.includes("/") ? first.model.split("/")[0] : "";
+    this.runningTask = {
+      type: "probe_only",
+      mode,
+      startedAt: new Date(startedAt).toISOString(),
+      total: targets.length,
+      progress: 0,
+      current: targets.length === 1 && first ? { provider: firstProv, account: first.account || "", model: first.model } : null,
+      cancelling: false,
+      abortController,
+    };
+    this.emitUpdate("probe_start");
+
+    const onProgress = (progress) => {
+      if (this.runningTask) {
+        this.runningTask.sampleProgress = progress;
+        this.emitUpdate("sample_progress");
+      }
+    };
+
+    const results = [];
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        const provider = t.model.includes("/") ? t.model.split("/")[0] : "";
+        if (abortController.signal.aborted || this.stopped) {
+          results.push({
+            id: `probe-cancel-${i}-${Date.now().toString(36)}`,
+            at: new Date().toISOString(),
+            durationMs: 0,
+            provider,
+            account: t.account || "",
+            model: t.model,
+            api,
+            headerPreset,
+            requestHeaders: requestHeaders || {},
+            actualProvider: null,
+            actualModel: null,
+            actualAccount: null,
+            provenanceMismatch: false,
+            verdict: "cancelled",
+            prediction: null,
+            predictionName: null,
+            probability: null,
+            reason: targets.length > 1 ? "已手动取消本次对比校验" : "已手动取消本次单次校验",
+            topCandidates: [],
+            samples: [],
+          });
+          continue;
+        }
+        if (targets.length > 1) {
+          this.runningTask.current = { provider, account: t.account || "", model: t.model };
+          this.runningTask.sampleProgress = null;
+          this.emitUpdate("patrol_progress");
+        }
+        const res = await this.executeSingleProbeTarget(
+          {
+            model: t.model,
+            account: t.account || "",
+            api,
+            headerPreset,
+            customHeaders,
+            sharedChallenges,
+          },
+          { cfg, signal: abortController.signal, onProgress, kind },
+        );
+        results.push(res);
+        this.runningTask.progress = i + 1;
+        if (targets.length > 1) this.emitUpdate("patrol_progress");
+      }
+      return { results, startedAt, durationMs: Date.now() - startedAt, wasCancelled: abortController.signal.aborted };
+    } finally {
+      this.runningTask = null;
+    }
+  }
+
   async runProbeOnly({
     model = "",
     account = "",
@@ -1381,19 +1459,14 @@ export class GuardEngine extends EventEmitter {
       const resolvedHeaders = this.resolveProbeHeaders(cfg, headerPreset, customHeaders);
       if (resolvedHeaders.error) throw new Error(resolvedHeaders.error);
 
-      const rawTargets =
-        Array.isArray(targets) && targets.length > 0
-          ? targets
-          : model
-            ? [{ model, account }]
-            : [];
+      const rawTargets = Array.isArray(targets) && targets.length > 0 ? targets : model ? [{ model, account }] : [];
       const seenKeys = new Set();
       const targetList = [];
       for (const t of rawTargets) {
         const m = String(t?.model || "").trim();
         const a = String(t?.account || "").trim();
         if (!m) continue;
-        const k = `${m.toLowerCase()}::${a.toLowerCase()}`;
+        const k = `${norm(m)}::${norm(a)}`;
         if (seenKeys.has(k)) continue;
         seenKeys.add(k);
         targetList.push({ model: m, account: a });
@@ -1401,6 +1474,7 @@ export class GuardEngine extends EventEmitter {
       }
       if (targetList.length === 0) throw new Error("缺少校验目标模型");
 
+      const effectiveApi = api || cfg.detection.api || "auto";
       const effectiveCustomHeaders =
         resolvedHeaders.presetId === "custom"
           ? headerPreset === "inherit"
@@ -1408,181 +1482,79 @@ export class GuardEngine extends EventEmitter {
             : customHeaders
           : "";
 
-      if (targetList.length === 1) {
-        const single = targetList[0];
-        const provider = single.model.includes("/") ? single.model.split("/")[0] : "";
-        const abortController = new AbortController();
-        this.runningTask = {
-          type: "probe_only",
-          mode: "single",
-          startedAt: new Date().toISOString(),
-          total: 1,
-          progress: 0,
-          current: { provider, account: single.account, model: single.model },
-          cancelling: false,
-          abortController,
-        };
-        this.emitUpdate("probe_start");
-
-        const onProgress = (progress) => {
-          if (this.runningTask) {
-            this.runningTask.sampleProgress = progress;
-            this.emitUpdate("sample_progress");
-          }
-        };
-
-        let finalProbe = null;
-        try {
-          finalProbe = await this.executeSingleProbeTarget(
-            {
-              model: single.model,
-              account: single.account,
-              api: api || cfg.detection.api || "auto",
-              headerPreset: resolvedHeaders.presetId,
-              customHeaders: effectiveCustomHeaders,
-            },
-            { cfg, signal: abortController.signal, onProgress, kind: "probe" },
-          );
-          this.saveProbeResult(finalProbe);
-          return finalProbe;
-        } finally {
-          this.runningTask = null;
-          if (finalProbe) {
-            const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
-            const map = {
-              ok: { level: "success", message: `单次校验完成：${single.model} → 指纹一致 ${finalProbe.prediction || ""}${pct}` },
-              degraded: { level: "warning", message: `单次校验完成：${single.model} → 疑似降智 ${finalProbe.prediction || ""}${pct}` },
-              auth_invalid: { level: "error", message: `单次校验发现凭证失效：${single.account || single.model}` },
-              route_drift: { level: "warning", message: `单次校验路由漂移：${finalProbe.reason}` },
-              uncertain: { level: "info", message: `单次校验完成：${single.model} → 置信度不足` },
-              cancelled: { level: "info", message: `已取消单次校验：${single.model}` },
-              error: { level: "error", message: `单次校验出错：${finalProbe.reason}` },
-            };
-            this.recordCompletion({ type: "probe_only", ...(map[finalProbe.verdict] || map.error) });
-          }
-          this.emitUpdate("probe_done");
-        }
-      }
-
-      // Shared-challenge multi-target comparison (2..8 targets)
-      const startedAt = Date.now();
-      const abortController = new AbortController();
+      const isCompare = targetList.length >= 2;
       const sharedChallenges =
-        typeof this.fpClient?.generateSharedChallenges === "function"
+        isCompare && typeof this.fpClient?.generateSharedChallenges === "function"
           ? this.fpClient.generateSharedChallenges(3)
           : null;
 
-      this.runningTask = {
-        type: "probe_only",
-        mode: "compare",
-        startedAt: new Date(startedAt).toISOString(),
-        total: targetList.length,
-        progress: 0,
-        current: null,
-        cancelling: false,
-        abortController,
-      };
-      this.emitUpdate("probe_start");
+      const { results, durationMs, wasCancelled } = await this.runProbeSequence({
+        targets: targetList,
+        mode: isCompare ? "compare" : "single",
+        api: effectiveApi,
+        headerPreset: resolvedHeaders.presetId,
+        customHeaders: effectiveCustomHeaders,
+        requestHeaders: resolvedHeaders.headers,
+        sharedChallenges,
+        cfg,
+        kind: isCompare ? "compare" : "probe",
+      });
 
-      const onProgress = (progress) => {
-        if (this.runningTask) {
-          this.runningTask.sampleProgress = progress;
-          this.emitUpdate("sample_progress");
-        }
-      };
-
-      const items = [];
-      try {
-        for (let i = 0; i < targetList.length; i++) {
-          const t = targetList[i];
-          const provider = t.model.includes("/") ? t.model.split("/")[0] : "";
-          if (abortController.signal.aborted || this.stopped) {
-            items.push({
-              id: `probe-cancel-${i}-${Date.now().toString(36)}`,
-              at: new Date().toISOString(),
-              durationMs: 0,
-              provider,
-              account: t.account,
-              model: t.model,
-              api: api || cfg.detection.api || "auto",
-              headerPreset: resolvedHeaders.presetId,
-              requestHeaders: resolvedHeaders.headers,
-              actualProvider: null,
-              actualModel: null,
-              actualAccount: null,
-              provenanceMismatch: false,
-              verdict: "cancelled",
-              prediction: null,
-              predictionName: null,
-              probability: null,
-              reason: "已手动取消本次对比校验",
-              topCandidates: [],
-              samples: [],
-            });
-            continue;
-          }
-          this.runningTask.current = { provider, account: t.account, model: t.model };
-          this.runningTask.sampleProgress = null;
-          this.emitUpdate("patrol_progress");
-
-          const res = await this.executeSingleProbeTarget(
-            {
-              model: t.model,
-              account: t.account,
-              api: api || cfg.detection.api || "auto",
-              headerPreset: resolvedHeaders.presetId,
-              customHeaders: effectiveCustomHeaders,
-              sharedChallenges,
-            },
-            { cfg, signal: abortController.signal, onProgress, kind: "compare" },
-          );
-          items.push(res);
-          this.runningTask.progress = i + 1;
-          this.emitUpdate("patrol_progress");
-        }
-
-        const wasCancelled = abortController.signal.aborted;
-        const firstBank = items.find((x) => x.bankBuiltAt || x.sdkVersion) || null;
-        const batch = {
-          id: `cmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          kind: "compare",
-          at: new Date().toISOString(),
-          durationMs: Date.now() - startedAt,
-          api: api || cfg.detection.api || "auto",
-          headerPreset: resolvedHeaders.presetId,
-          requestHeaders: resolvedHeaders.headers,
-          bankBuiltAt: firstBank?.bankBuiltAt || this.fpClient?.getBankStatus?.()?.builtAt || null,
-          sdkVersion: firstBank?.sdkVersion || this.fpClient?.getBankStatus?.()?.sdkVersion || null,
-          sharedChallenges: Array.isArray(sharedChallenges)
-            ? sharedChallenges.map((c, idx) => ({
-                index: idx + 1,
-                id: c.id || null,
-                prompt: c.prompt || "",
-                expected_count: c.expected_count,
-              }))
-            : [],
-          verdict: this.summarizeCompareVerdict(items, wasCancelled),
-          items,
+      if (!isCompare) {
+        const finalProbe = results[0];
+        this.saveProbeResult(finalProbe);
+        const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
+        const map = {
+          ok: { level: "success", message: `单次校验完成：${finalProbe.model} → 指纹一致 ${finalProbe.prediction || ""}${pct}` },
+          degraded: { level: "warning", message: `单次校验完成：${finalProbe.model} → 疑似降智 ${finalProbe.prediction || ""}${pct}` },
+          auth_invalid: { level: "error", message: `单次校验发现凭证失效：${finalProbe.account || finalProbe.model}` },
+          route_drift: { level: "warning", message: `单次校验路由漂移：${finalProbe.reason}` },
+          uncertain: { level: "info", message: `单次校验完成：${finalProbe.model} → 置信度不足` },
+          cancelled: { level: "info", message: `已取消单次校验：${finalProbe.model}` },
+          error: { level: "error", message: `单次校验出错：${finalProbe.reason}` },
         };
-        this.saveProbeResult(batch);
-        return batch;
-      } finally {
-        const wasCancelled = abortController.signal.aborted;
-        this.runningTask = null;
-        const okCount = items.filter((x) => x.verdict === "ok").length;
-        const degCount = items.filter((x) => x.verdict === "degraded").length;
-        const failCount = items.filter((x) => ["error", "auth_invalid", "route_drift", "cancelled"].includes(x.verdict)).length;
-        if (wasCancelled) {
-          this.recordCompletion({ type: "probe_only", level: "info", message: `已取消同题对比（已完成 ${okCount + degCount}/${targetList.length}）` });
-        } else {
-          this.recordCompletion({
-            type: "probe_only",
-            level: degCount > 0 || failCount > 0 ? "warning" : "success",
-            message: `同题对比完成（${items.length} 项）：一致 ${okCount} · 疑似降智 ${degCount}${failCount ? ` · 异常 ${failCount}` : ""}`,
-          });
-        }
+        this.recordCompletion({ type: "probe_only", ...(map[finalProbe.verdict] || map.error) });
         this.emitUpdate("probe_done");
+        return finalProbe;
       }
+
+      const firstBank = results.find((x) => x.bankBuiltAt || x.sdkVersion) || null;
+      const batch = {
+        id: `cmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: "compare",
+        at: new Date().toISOString(),
+        durationMs,
+        api: effectiveApi,
+        headerPreset: resolvedHeaders.presetId,
+        requestHeaders: resolvedHeaders.headers,
+        bankBuiltAt: firstBank?.bankBuiltAt || this.fpClient?.getBankStatus?.()?.builtAt || null,
+        sdkVersion: firstBank?.sdkVersion || this.fpClient?.getBankStatus?.()?.sdkVersion || null,
+        sharedChallenges: Array.isArray(sharedChallenges)
+          ? sharedChallenges.map((c, idx) => ({
+              index: idx + 1,
+              id: c.id || null,
+              prompt: c.prompt || "",
+              expected_count: c.expected_count,
+            }))
+          : [],
+        verdict: this.summarizeCompareVerdict(results, wasCancelled),
+        items: results,
+      };
+      this.saveProbeResult(batch);
+      const okCount = results.filter((x) => x.verdict === "ok").length;
+      const degCount = results.filter((x) => x.verdict === "degraded").length;
+      const failCount = results.filter((x) => RETRYABLE_COMPARE_VERDICTS.has(x.verdict)).length;
+      this.recordCompletion(
+        wasCancelled
+          ? { type: "probe_only", level: "info", message: `已取消同题对比（已完成 ${okCount + degCount}/${targetList.length}）` }
+          : {
+              type: "probe_only",
+              level: degCount > 0 || failCount > 0 ? "warning" : "success",
+              message: `同题对比完成（${results.length} 项）：一致 ${okCount} · 疑似降智 ${degCount}${failCount ? ` · 异常 ${failCount}` : ""}`,
+            },
+      );
+      this.emitUpdate("probe_done");
+      return batch;
     });
   }
 
@@ -1595,14 +1567,11 @@ export class GuardEngine extends EventEmitter {
         throw new Error("未找到对应的同题对比记录");
       }
 
-      const retryableVerdicts = new Set(["error", "cancelled", "route_drift", "auth_invalid"]);
       const failedIndices = [];
       batch.items.forEach((it, idx) => {
-        if (retryableVerdicts.has(it?.verdict)) failedIndices.push(idx);
+        if (RETRYABLE_COMPARE_VERDICTS.has(it?.verdict)) failedIndices.push(idx);
       });
-      if (failedIndices.length === 0) {
-        throw new Error("该对比批次没有需要重试的失败项");
-      }
+      if (failedIndices.length === 0) throw new Error("该对比批次没有需要重试的失败项");
 
       if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
@@ -1612,94 +1581,56 @@ export class GuardEngine extends EventEmitter {
       const cfg = this.configStore.get();
       const sharedChallenges =
         Array.isArray(batch.sharedChallenges) && batch.sharedChallenges.length > 0
-          ? batch.sharedChallenges.map((c) => ({
-              id: c.id || null,
-              prompt: c.prompt || "",
-              expected_count: c.expected_count,
-            }))
+          ? batch.sharedChallenges.map((c) => ({ id: c.id || null, prompt: c.prompt || "", expected_count: c.expected_count }))
           : null;
       const customHeadersStr =
         batch.headerPreset === "custom" && batch.requestHeaders && Object.keys(batch.requestHeaders).length > 0
           ? JSON.stringify(batch.requestHeaders)
           : "";
 
-      const abortController = new AbortController();
-      this.runningTask = {
-        type: "probe_only",
+      const retryTargets = failedIndices.map((idx) => ({ model: batch.items[idx].model, account: batch.items[idx].account || "" }));
+      const { results, wasCancelled } = await this.runProbeSequence({
+        targets: retryTargets,
         mode: "compare_retry",
-        startedAt: new Date().toISOString(),
-        total: failedIndices.length,
-        progress: 0,
-        current: null,
-        cancelling: false,
-        abortController,
-      };
-      this.emitUpdate("probe_start");
-
-      const onProgress = (progress) => {
-        if (this.runningTask) {
-          this.runningTask.sampleProgress = progress;
-          this.emitUpdate("sample_progress");
-        }
-      };
+        api: batch.api || cfg.detection.api || "auto",
+        headerPreset: batch.headerPreset || "none",
+        customHeaders: customHeadersStr,
+        requestHeaders: batch.requestHeaders || {},
+        sharedChallenges,
+        cfg,
+        kind: "compare",
+      });
 
       const nextItems = [...batch.items];
       let retriedOk = 0;
-      try {
-        for (let step = 0; step < failedIndices.length; step++) {
-          if (abortController.signal.aborted || this.stopped) break;
-          const idx = failedIndices[step];
-          const prevItem = batch.items[idx];
-          const provider = prevItem.model.includes("/") ? prevItem.model.split("/")[0] : "";
-          this.runningTask.current = { provider, account: prevItem.account || "", model: prevItem.model };
-          this.runningTask.sampleProgress = null;
-          this.emitUpdate("patrol_progress");
+      failedIndices.forEach((idx, step) => {
+        const res = results[step];
+        if (res && res.verdict !== "cancelled") {
+          nextItems[idx] = res;
+          if (res.verdict === "ok" || res.verdict === "degraded" || res.verdict === "uncertain") retriedOk++;
+        }
+      });
 
-          const res = await this.executeSingleProbeTarget(
-            {
-              model: prevItem.model,
-              account: prevItem.account || "",
-              api: batch.api || prevItem.api || cfg.detection.api || "auto",
-              headerPreset: batch.headerPreset || "none",
-              customHeaders: customHeadersStr,
-              sharedChallenges,
-            },
-            { cfg, signal: abortController.signal, onProgress, kind: "compare" },
-          );
-          if (res.verdict !== "cancelled") {
-            nextItems[idx] = res;
-            if (res.verdict === "ok" || res.verdict === "degraded" || res.verdict === "uncertain") retriedOk++;
-          }
-          this.runningTask.progress = step + 1;
-          this.emitUpdate("patrol_progress");
-        }
-
-        const updatedBatch = {
-          ...batch,
-          at: new Date().toISOString(),
-          items: nextItems,
-          verdict: this.summarizeCompareVerdict(nextItems, abortController.signal.aborted),
-        };
-        if (foundIdx >= 0) {
-          this.stateStore.state.probeHistory[foundIdx] = updatedBatch;
-          this.stateStore.save();
-        }
-        if (this.lastProbeResult?.id === updatedBatch.id || !this.lastProbeResult) {
-          this.lastProbeResult = updatedBatch;
-        }
-        return updatedBatch;
-      } finally {
-        const wasCancelled = abortController.signal.aborted;
-        this.runningTask = null;
-        this.recordCompletion({
-          type: "probe_only",
-          level: wasCancelled ? "info" : retriedOk === failedIndices.length ? "success" : "warning",
-          message: wasCancelled
-            ? "已取消重测失败项"
-            : `已重测 ${failedIndices.length} 个失败项（成功恢复 ${retriedOk} 项）`,
-        });
-        this.emitUpdate("probe_done");
+      const updatedBatch = {
+        ...batch,
+        at: new Date().toISOString(),
+        items: nextItems,
+        verdict: this.summarizeCompareVerdict(nextItems, wasCancelled),
+      };
+      if (foundIdx >= 0) {
+        this.stateStore.state.probeHistory[foundIdx] = updatedBatch;
+        this.stateStore.save();
       }
+      if (this.lastProbeResult?.id === updatedBatch.id || !this.lastProbeResult) {
+        this.lastProbeResult = updatedBatch;
+      }
+      this.recordCompletion({
+        type: "probe_only",
+        level: wasCancelled ? "info" : retriedOk === failedIndices.length ? "success" : "warning",
+        message: wasCancelled ? "已取消重测失败项" : `已重测 ${failedIndices.length} 个失败项（成功恢复 ${retriedOk} 项）`,
+      });
+      this.emitUpdate("probe_done");
+      return updatedBatch;
     });
   }
 
@@ -1989,32 +1920,40 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  cancelPendingRecheckKey(provider, account, model) {
-    const key = canonicalRecheckKey(provider, account, model);
-    let affectedBatchId = null;
+  clearPendingRechecks(matchFn) {
+    const affectedBatches = new Set();
     let changed = false;
-    const item = this.pendingRechecks.get(key);
-    if (item) {
-      if (item.timer) clearTimeout(item.timer);
-      affectedBatchId = item.batchId || null;
-      this.pendingRechecks.delete(key);
-      changed = true;
+    for (const [k, item] of this.pendingRechecks.entries()) {
+      if (matchFn(item, k)) {
+        if (item.timer) clearTimeout(item.timer);
+        if (item.batchId) affectedBatches.add(item.batchId);
+        this.pendingRechecks.delete(k);
+        changed = true;
+      }
     }
     for (const [k, entry] of Object.entries(this.stateStore.state.pendingRechecks || {})) {
-      if (k === key || canonicalRecheckKey(entry?.provider, entry?.account, entry?.model) === key) {
+      if (matchFn(entry, k)) {
         delete this.stateStore.state.pendingRechecks[k];
         changed = true;
       }
     }
-    const sk = this.resolveStateKey(provider, account, model);
-    if (this.stateStore.state.accountStates[sk]?.recheckDueAt) {
-      this.stateStore.state.accountStates[sk].recheckDueAt = null;
-      changed = true;
+    for (const st of Object.values(this.stateStore.state.accountStates || {})) {
+      if (st?.recheckDueAt && matchFn(st, "")) {
+        st.recheckDueAt = null;
+        changed = true;
+      }
     }
     if (changed) this.stateStore.save();
-    if (affectedBatchId && !this.hasPendingRechecksForBatch(affectedBatchId)) {
-      this.flushNotificationBatch(`recheck:${affectedBatchId}`).catch(() => {});
+    for (const bid of affectedBatches) {
+      if (!this.hasPendingRechecksForBatch(bid)) {
+        this.flushNotificationBatch(`recheck:${bid}`).catch(() => {});
+      }
     }
+  }
+
+  cancelPendingRecheckKey(provider, account, model) {
+    const key = canonicalRecheckKey(provider, account, model);
+    this.clearPendingRechecks((entry, k) => k === key || canonicalRecheckKey(entry?.provider, entry?.account, entry?.model) === key);
   }
 
   scheduleRecheck(item, firstEval, { batchId = null } = {}) {
@@ -2055,8 +1994,6 @@ export class GuardEngine extends EventEmitter {
   ) {
     const cfg = this.configStore.get();
     const key = this.resolveStateKey(item.provider, item.account, item.model);
-
-    let evaluation;
     const checkKind =
       phase === "recheck"
         ? "recheck"
@@ -2065,6 +2002,8 @@ export class GuardEngine extends EventEmitter {
           : trigger === "speed_watch"
             ? "speed_check"
             : "patrol";
+
+    let evaluation;
     try {
       evaluation = await this.detectAndEvaluateWithRetry(item, { signal, kind: checkKind });
     } catch (err) {
@@ -2073,278 +2012,289 @@ export class GuardEngine extends EventEmitter {
     }
     if (signal?.aborted) return { status: "cancelled" };
 
-    const nowIso = new Date().toISOString();
-    const prevState = this.stateStore.state.accountStates[key] || {};
+    const ctx = {
+      phase,
+      trigger,
+      batchId,
+      notifyBatchKey,
+      firstCheck,
+      allowFuse,
+      nowIso: new Date().toISOString(),
+      prevState: this.stateStore.state.accountStates[key] || {},
+      cfg,
+    };
 
-    if (evaluation.verdict === "ok") {
-      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
-      const wasSuspect = phase === "recheck";
-      const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
-      const fk = item.account ? this.resolveFuseKey(item.provider, item.account) : "";
-      if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
-        this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
-        this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
-      }
-      this.updateAccountState(key, item, {
-        status: isDisabledAcc ? "recovered_ready" : "healthy",
-        lastCheckedAt: nowIso,
-        lastPrediction: evaluation.prediction,
-        lastProbability: evaluation.probability,
-        lastJobId: evaluation.jobId,
-        lastReason: evaluation.reason,
-        lastCheckError: null,
-        recheckDueAt: null,
-        consecutiveDegraded: 0,
-        lastFuseAction: null,
-        lastFuseSummary: null,
-      });
-      this.stateStore.addEvent({
-        type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
-        level: "success",
-        phase,
-        trigger,
-        provider: item.provider,
-        providerName: item.providerName,
-        account: item.account,
-        model: item.model,
-        prediction: evaluation.prediction,
-        probability: evaluation.probability,
-        jobId: evaluation.jobId,
-        title: wasSuspect
-          ? `复测正常（排除误判）：${item.account || item.model}`
-          : isDisabledAcc
-            ? `已停用账号复测恢复真模型（可手动启用）：${item.account}`
-            : `巡检正常：${item.account || item.model}`,
-        detail: evaluation.reason,
-      });
-
-      if (wasSuspect && cfg.notifications.notifyOnFalsePositive) {
-        await this.sendOrBufferNotification(
-          cfg,
-          {
-            type: "recheck_recovered",
-            level: "success",
-            at: nowIso,
-            provider: item.provider,
-            providerName: item.providerName,
-            account: item.account,
-            model: item.model,
-            prediction: evaluation.prediction,
-            probability: evaluation.probability,
-            jobId: evaluation.jobId,
-            title: "✅ 复测恢复正常",
-            shortAction: "已解除预警",
-          },
-          notifyBatchKey,
-        );
-      }
-      return { status: "ok", evaluation };
-    }
-
-    if (evaluation.verdict === "route_drift") {
-      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
-      const keepDegradedOnDisabled = Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
-      if (keepDegradedOnDisabled) {
-        this.updateAccountState(key, item, {
-          lastCheckedAt: nowIso,
-          lastCheckError: evaluation.reason,
-          recheckDueAt: null,
-        });
-      } else {
-        this.updateAccountState(key, item, {
-          status: "route_drift",
-          lastCheckedAt: nowIso,
-          lastJobId: evaluation.jobId,
-          lastReason: evaluation.reason,
-          recheckDueAt: null,
-        });
-      }
-      this.stateStore.addEvent({
-        type: "check_route_drift",
-        level: "warning",
-        phase,
-        trigger,
-        provider: item.provider,
-        providerName: item.providerName,
-        account: item.account,
-        model: item.model,
-        jobId: evaluation.jobId,
-        title: `路由漂移（未命中目标通道，不熔断）：${item.account || item.model}`,
-        detail: evaluation.reason,
-      });
-      return { status: "route_drift", evaluation };
-    }
-
-    if (evaluation.verdict === "auth_invalid") {
-      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
-      const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
-      const canAutoDisable =
-        !isDisabledAcc && allowFuse && cfg.fuse.enabled && Boolean(cfg.fuse.autoDisableAuthInvalid) && Boolean(item.account);
-      const fuseResult = canAutoDisable
-        ? await this.maybeFuseAccount(item, evaluation, { allowFuse: true, nowIso, reasonType: "auth_invalid" })
-        : {
-            action: isDisabledAcc ? "already_disabled" : "disabled",
-            shortSummary: isDisabledAcc ? "账号已处于停用状态" : "请前往 Magpie 重新登录",
-            summary: isDisabledAcc ? "该账号已处于停用状态" : "账号凭证已失效，请前往 Magpie 重新登录或更新密钥",
-          };
-
-      const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
-      const lastAuthAlertAt = prevState.lastAuthAlertAt ? Date.parse(prevState.lastAuthAlertAt) : 0;
-      const shouldAlert =
-        cfg.notifications.notifyOnAuthInvalid !== false &&
-        !isDisabledAcc &&
-        fuseResult.action !== "already_disabled" &&
-        (fuseResult.action === "fused" || Date.now() - lastAuthAlertAt >= cooldownMs);
-
-      let notifyResults = [];
-      if (shouldAlert) {
-        const alertTitle =
-          fuseResult.action === "fused"
-            ? "🔑 账号掉线已停用（需重登）"
-            : fuseResult.action === "protected_last_account"
-              ? "🔑 账号凭证失效（保底未停）"
-              : "🔑 账号凭证失效（需重登）";
-        notifyResults = await this.sendOrBufferNotification(
-          cfg,
-          {
-            type: "auth_invalid",
-            level: "critical",
-            at: nowIso,
-            provider: item.provider,
-            providerName: item.providerName,
-            account: item.account,
-            model: item.model,
-            fuseAction: fuseResult.action,
-            remainingActive: fuseResult.remainingActive,
-            shortAction: fuseResult.shortSummary || fuseResult.summary,
-            fuseSummary: fuseResult.summary,
-            jobId: evaluation.jobId,
-            title: alertTitle,
-            detail: evaluation.authError || evaluation.reason,
-          },
-          notifyBatchKey,
-        );
-      }
-
-      this.updateAccountState(key, item, {
-        status: "auth_invalid",
-        lastCheckedAt: nowIso,
-        lastPrediction: null,
-        lastProbability: null,
-        lastJobId: evaluation.jobId,
-        lastReason: evaluation.reason,
-        lastCheckError: evaluation.authError || evaluation.reason,
-        recheckDueAt: null,
-        lastAuthAlertAt: shouldAlert ? nowIso : prevState.lastAuthAlertAt || null,
-        lastFuseAction: fuseResult.action,
-        lastFuseSummary: fuseResult.summary,
-      });
-
-      this.stateStore.addEvent({
-        type: "auth_invalid",
-        level: "critical",
-        phase,
-        trigger,
-        provider: item.provider,
-        providerName: item.providerName,
-        account: item.account,
-        model: item.model,
-        jobId: evaluation.jobId,
-        fuseAction: fuseResult.action,
-        fuseSummary: fuseResult.summary,
-        notifyResults,
-        title:
-          fuseResult.action === "fused"
-            ? `账号凭证失效并已自动停用（需重登）：${item.account}`
-            : `账号凭证失效（需重新登录）：${item.account || item.model}`,
-        detail: `${evaluation.reason}；${fuseResult.summary}`,
-      });
-      return { status: "auth_invalid", evaluation, fuseResult, notifyResults };
-    }
-
+    if (evaluation.verdict === "ok") return this.handleCheckOk(key, item, evaluation, ctx);
+    if (evaluation.verdict === "route_drift") return this.handleCheckRouteDrift(key, item, evaluation, ctx);
+    if (evaluation.verdict === "auth_invalid") return this.handleCheckAuthInvalid(key, item, evaluation, ctx);
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
-      if (
-        evaluation.verdict === "error" &&
-        Boolean(item.account) &&
-        (trigger === "schedule" || trigger === "manual" || trigger === "recheck") &&
-        isMagpieQuotaCapError(evaluation.reason)
-      ) {
-        if (prevState.recheckDueAt || prevState.status === "suspect") {
-          this.updateAccountState(key, item, {
-            ...(prevState.status === "suspect" ? { status: null } : {}),
-            recheckDueAt: null,
-          });
-        }
-        this.stateStore.addEvent({
-          type: "check_skipped_quota",
-          level: "info",
-          phase,
-          trigger,
+      return this.handleCheckErrorOrUncertain(key, item, evaluation, ctx);
+    }
+    return this.handleCheckDegraded(key, item, evaluation, ctx);
+  }
+
+  async handleCheckOk(key, item, evaluation, { phase, trigger, notifyBatchKey, nowIso, cfg }) {
+    this.cancelPendingRecheckKey(item.provider, item.account, item.model);
+    const wasSuspect = phase === "recheck";
+    const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
+    const fk = item.account ? this.resolveFuseKey(item.provider, item.account) : "";
+    if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
+      this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
+      this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
+    }
+    this.updateAccountState(key, item, {
+      status: isDisabledAcc ? "recovered_ready" : "healthy",
+      lastCheckedAt: nowIso,
+      lastPrediction: evaluation.prediction,
+      lastProbability: evaluation.probability,
+      lastJobId: evaluation.jobId,
+      lastReason: evaluation.reason,
+      lastCheckError: null,
+      lastAuthAlertAt: null,
+      recheckDueAt: null,
+      consecutiveDegraded: 0,
+      lastFuseAction: null,
+      lastFuseSummary: null,
+    });
+    this.stateStore.addEvent({
+      type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
+      level: "success",
+      phase,
+      trigger,
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      prediction: evaluation.prediction,
+      probability: evaluation.probability,
+      jobId: evaluation.jobId,
+      title: wasSuspect
+        ? `复测正常（排除误判）：${item.account || item.model}`
+        : isDisabledAcc
+          ? `已停用账号复测恢复真模型（可手动启用）：${item.account}`
+          : `巡检正常：${item.account || item.model}`,
+      detail: evaluation.reason,
+    });
+
+    if (wasSuspect && cfg.notifications.notifyOnFalsePositive) {
+      await this.sendOrBufferNotification(
+        cfg,
+        {
+          type: "recheck_recovered",
+          level: "success",
+          at: nowIso,
           provider: item.provider,
           providerName: item.providerName,
           account: item.account,
           model: item.model,
+          prediction: evaluation.prediction,
+          probability: evaluation.probability,
           jobId: evaluation.jobId,
-          title: `跳过检测（已达额度上限）：${item.account}`,
-          detail: evaluation.reason,
-        });
-        return { status: "skipped", evaluation };
-      }
-      const keepDegradedOnDisabled =
-        evaluation.verdict === "error" && Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
-      if (keepDegradedOnDisabled) {
+          title: "✅ 复测恢复正常",
+          shortAction: "已解除预警",
+        },
+        notifyBatchKey,
+      );
+    }
+    return { status: "ok", evaluation };
+  }
+
+  handleCheckRouteDrift(key, item, evaluation, { phase, trigger, nowIso, prevState }) {
+    this.cancelPendingRecheckKey(item.provider, item.account, item.model);
+    const keepDegradedOnDisabled = Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+    this.updateAccountState(
+      key,
+      item,
+      keepDegradedOnDisabled
+        ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
+        : { status: "route_drift", lastCheckedAt: nowIso, lastJobId: evaluation.jobId, lastReason: evaluation.reason, recheckDueAt: null },
+    );
+    this.stateStore.addEvent({
+      type: "check_route_drift",
+      level: "warning",
+      phase,
+      trigger,
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      jobId: evaluation.jobId,
+      title: `路由漂移（未命中目标通道，不熔断）：${item.account || item.model}`,
+      detail: evaluation.reason,
+    });
+    return { status: "route_drift", evaluation };
+  }
+
+  async handleCheckAuthInvalid(key, item, evaluation, { phase, trigger, allowFuse, notifyBatchKey, nowIso, prevState, cfg }) {
+    this.cancelPendingRecheckKey(item.provider, item.account, item.model);
+    const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
+    const canAutoDisable =
+      !isDisabledAcc && allowFuse && cfg.fuse.enabled && Boolean(cfg.fuse.autoDisableAuthInvalid) && Boolean(item.account);
+    const fuseResult = canAutoDisable
+      ? await this.maybeFuseAccount(item, evaluation, { allowFuse: true, nowIso, reasonType: "auth_invalid" })
+      : {
+          action: isDisabledAcc ? "already_disabled" : "disabled",
+          shortSummary: isDisabledAcc ? "账号已处于停用状态" : "请前往 Magpie 重新登录",
+          summary: isDisabledAcc ? "该账号已处于停用状态" : "账号凭证已失效，请前往 Magpie 重新登录或更新密钥",
+        };
+
+    const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
+    const lastAuthAlertAt = prevState.lastAuthAlertAt ? Date.parse(prevState.lastAuthAlertAt) : 0;
+    const shouldAlert =
+      cfg.notifications.notifyOnAuthInvalid !== false &&
+      !isDisabledAcc &&
+      fuseResult.action !== "already_disabled" &&
+      (fuseResult.action === "fused" || Date.now() - lastAuthAlertAt >= cooldownMs);
+
+    let notifyResults = [];
+    if (shouldAlert) {
+      const alertTitle =
+        fuseResult.action === "fused"
+          ? "🔑 账号掉线已停用（需重登）"
+          : fuseResult.action === "protected_last_account"
+            ? "🔑 账号凭证失效（保底未停）"
+            : "🔑 账号凭证失效（需重登）";
+      notifyResults = await this.sendOrBufferNotification(
+        cfg,
+        {
+          type: "auth_invalid",
+          level: "critical",
+          at: nowIso,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          fuseAction: fuseResult.action,
+          remainingActive: fuseResult.remainingActive,
+          shortAction: fuseResult.shortSummary || fuseResult.summary,
+          fuseSummary: fuseResult.summary,
+          jobId: evaluation.jobId,
+          title: alertTitle,
+          detail: evaluation.authError || evaluation.reason,
+        },
+        notifyBatchKey,
+      );
+    }
+
+    this.updateAccountState(key, item, {
+      status: "auth_invalid",
+      lastCheckedAt: nowIso,
+      lastPrediction: null,
+      lastProbability: null,
+      lastJobId: evaluation.jobId,
+      lastReason: evaluation.reason,
+      lastCheckError: evaluation.authError || evaluation.reason,
+      recheckDueAt: null,
+      lastAuthAlertAt: shouldAlert ? nowIso : prevState.lastAuthAlertAt || null,
+      lastFuseAction: fuseResult.action,
+      lastFuseSummary: fuseResult.summary,
+    });
+
+    this.stateStore.addEvent({
+      type: "auth_invalid",
+      level: "critical",
+      phase,
+      trigger,
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      jobId: evaluation.jobId,
+      fuseAction: fuseResult.action,
+      fuseSummary: fuseResult.summary,
+      notifyResults,
+      title:
+        fuseResult.action === "fused"
+          ? `账号凭证失效并已自动停用（需重登）：${item.account}`
+          : `账号凭证失效（需重新登录）：${item.account || item.model}`,
+      detail: `${evaluation.reason}；${fuseResult.summary}`,
+    });
+    return { status: "auth_invalid", evaluation, fuseResult, notifyResults };
+  }
+
+  async handleCheckErrorOrUncertain(key, item, evaluation, { phase, trigger, notifyBatchKey, nowIso, prevState, cfg }) {
+    if (
+      evaluation.verdict === "error" &&
+      Boolean(item.account) &&
+      (trigger === "schedule" || trigger === "manual" || trigger === "recheck") &&
+      isMagpieQuotaCapError(evaluation.reason)
+    ) {
+      if (prevState.recheckDueAt || prevState.status === "suspect") {
         this.updateAccountState(key, item, {
-          lastCheckedAt: nowIso,
-          lastCheckError: evaluation.reason,
-          recheckDueAt: null,
-        });
-      } else {
-        this.updateAccountState(key, item, {
-          status: evaluation.verdict,
-          lastCheckedAt: nowIso,
-          lastPrediction: evaluation.prediction,
-          lastProbability: evaluation.probability,
-          lastJobId: evaluation.jobId,
-          lastReason: evaluation.reason,
+          ...(prevState.status === "suspect" ? { status: null } : {}),
           recheckDueAt: null,
         });
       }
       this.stateStore.addEvent({
-        type: evaluation.verdict === "error" ? "check_error" : "check_uncertain",
-        level: "warning",
+        type: "check_skipped_quota",
+        level: "info",
         phase,
         trigger,
         provider: item.provider,
         providerName: item.providerName,
         account: item.account,
         model: item.model,
-        prediction: evaluation.prediction,
-        probability: evaluation.probability,
         jobId: evaluation.jobId,
-        title: evaluation.verdict === "error" ? `检测出错（不熔断）：${item.account || item.model}` : `置信度不足（不熔断）：${item.account || item.model}`,
+        title: `跳过检测（已达额度上限）：${item.account}`,
         detail: evaluation.reason,
       });
-
-      if (evaluation.verdict === "error" && cfg.notifications.notifyOnError) {
-        await this.sendOrBufferNotification(
-          cfg,
-          {
-            type: "check_error",
-            level: "warning",
-            at: nowIso,
-            provider: item.provider,
-            providerName: item.providerName,
-            account: item.account,
-            model: item.model,
-            title: "⚠️ 指纹巡检出错",
-            shortAction: evaluation.reason,
-          },
-          notifyBatchKey,
-        );
-      }
-      return { status: evaluation.verdict, evaluation };
+      return { status: "skipped", evaluation };
     }
 
+    const keepDegradedOnDisabled =
+      evaluation.verdict === "error" && Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+    this.updateAccountState(
+      key,
+      item,
+      keepDegradedOnDisabled
+        ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
+        : {
+            status: evaluation.verdict,
+            lastCheckedAt: nowIso,
+            lastPrediction: evaluation.prediction,
+            lastProbability: evaluation.probability,
+            lastJobId: evaluation.jobId,
+            lastReason: evaluation.reason,
+            recheckDueAt: null,
+          },
+    );
+    this.stateStore.addEvent({
+      type: evaluation.verdict === "error" ? "check_error" : "check_uncertain",
+      level: "warning",
+      phase,
+      trigger,
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      prediction: evaluation.prediction,
+      probability: evaluation.probability,
+      jobId: evaluation.jobId,
+      title: evaluation.verdict === "error" ? `检测出错（不熔断）：${item.account || item.model}` : `置信度不足（不熔断）：${item.account || item.model}`,
+      detail: evaluation.reason,
+    });
+
+    if (evaluation.verdict === "error" && cfg.notifications.notifyOnError) {
+      await this.sendOrBufferNotification(
+        cfg,
+        {
+          type: "check_error",
+          level: "warning",
+          at: nowIso,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          title: "⚠️ 指纹巡检出错",
+          shortAction: evaluation.reason,
+        },
+        notifyBatchKey,
+      );
+    }
+    return { status: evaluation.verdict, evaluation };
+  }
+
+  async handleCheckDegraded(key, item, evaluation, { phase, trigger, batchId, notifyBatchKey, firstCheck, allowFuse, nowIso, prevState, cfg }) {
     if (Boolean(item.account) && item.accountEnabled === false) {
       const fk = this.resolveFuseKey(item.provider, item.account);
       if (this.stateStore.state.fusedAccounts[fk]) {
@@ -2616,34 +2566,7 @@ export class GuardEngine extends EventEmitter {
 
   cancelPendingRechecksForAccount(provider, account) {
     const targetAcc = norm(account);
-    const affectedBatches = new Set();
-    let changed = false;
-    for (const [key, item] of this.pendingRechecks.entries()) {
-      if (item.provider === provider && norm(item.account) === targetAcc) {
-        if (item.timer) clearTimeout(item.timer);
-        if (item.batchId) affectedBatches.add(item.batchId);
-        this.pendingRechecks.delete(key);
-        changed = true;
-      }
-    }
-    for (const [key, entry] of Object.entries(this.stateStore.state.pendingRechecks || {})) {
-      if (entry?.provider === provider && norm(entry?.account) === targetAcc) {
-        delete this.stateStore.state.pendingRechecks[key];
-        changed = true;
-      }
-    }
-    for (const st of Object.values(this.stateStore.state.accountStates || {})) {
-      if (st && st.provider === provider && norm(st.account) === targetAcc && st.recheckDueAt) {
-        st.recheckDueAt = null;
-        changed = true;
-      }
-    }
-    if (changed) this.stateStore.save();
-    for (const bid of affectedBatches) {
-      if (!this.hasPendingRechecksForBatch(bid)) {
-        this.flushNotificationBatch(`recheck:${bid}`).catch(() => {});
-      }
-    }
+    this.clearPendingRechecks((entry) => entry?.provider === provider && norm(entry?.account) === targetAcc);
   }
 
   async restoreAccount({ provider, agent, account }) {

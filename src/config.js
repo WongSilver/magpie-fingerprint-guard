@@ -15,6 +15,10 @@ export function getDataDir(customDir) {
   return path.join(os.homedir(), ".config", "magpie", "fingerprint-guard");
 }
 
+export function norm(s) {
+  return String(s || "").trim().toLowerCase();
+}
+
 export function stripProviderPrefix(modelId) {
   const s = String(modelId || "").trim();
   const idx = s.indexOf("/");
