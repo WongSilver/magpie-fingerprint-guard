@@ -168,8 +168,19 @@ export class GuardEngine extends EventEmitter {
       });
   }
 
+  isAutoGuardEnabled() {
+    return this.configStore.get().enabled !== false;
+  }
+
   restorePendingRechecks() {
     const saved = this.stateStore.state.pendingRechecks || {};
+    if (!this.isAutoGuardEnabled()) {
+      if (Object.keys(saved).length > 0) {
+        this.stateStore.state.pendingRechecks = {};
+        this.stateStore.save();
+      }
+      return;
+    }
     const now = Date.now();
     const maxStaleMs = 30 * 60 * 1000;
     const normalized = {};
@@ -218,6 +229,33 @@ export class GuardEngine extends EventEmitter {
     this.runningTask?.abortController?.abort();
   }
 
+  pauseAutomation() {
+    if (this.patrolTimer) {
+      clearTimeout(this.patrolTimer);
+      this.patrolTimer = null;
+    }
+    this.nextPatrolAt = null;
+    this.clearAuxTimers();
+    for (const item of this.pendingRechecks.values()) {
+      if (item.timer) clearTimeout(item.timer);
+    }
+    this.pendingRechecks.clear();
+    if (Object.keys(this.stateStore.state.pendingRechecks || {}).length > 0) {
+      this.stateStore.state.pendingRechecks = {};
+      this.stateStore.save();
+    }
+    for (const k of [...this.notificationBatches.keys()]) {
+      if (k.startsWith("recheck:")) this.notificationBatches.delete(k);
+    }
+    const autoTaskTypes = new Set(["scheduled_patrol", "recheck", "cooldown_recheck", "speed_triggered_check"]);
+    if (this.runningTask && autoTaskTypes.has(this.runningTask.type)) {
+      this.runningTask.cancelling = true;
+      this.runningTask.abortController?.abort();
+    }
+    this.rescheduleAuxTimers();
+    this.emitUpdate("guard_paused");
+  }
+
   rescheduleAll() {
     this.reschedulePatrol();
     this.rescheduleAuxTimers();
@@ -229,7 +267,7 @@ export class GuardEngine extends EventEmitter {
       this.patrolTimer = null;
     }
     const cfg = this.configStore.get();
-    if (this.stopped || !cfg.schedule.enabled) {
+    if (this.stopped || !this.isAutoGuardEnabled() || !cfg.schedule.enabled) {
       this.nextPatrolAt = null;
       this.emitUpdate("schedule");
       return;
@@ -265,6 +303,7 @@ export class GuardEngine extends EventEmitter {
     this.clearAuxTimers();
     if (this.stopped) return;
     const cfg = this.configStore.get();
+    const autoOn = this.isAutoGuardEnabled();
 
     const startInterval = (fn, ms) => {
       const t = setInterval(fn, ms);
@@ -272,19 +311,19 @@ export class GuardEngine extends EventEmitter {
       return t;
     };
 
-    if (cfg.cooldownRecheck?.enabled) {
+    if (autoOn && cfg.cooldownRecheck?.enabled) {
       this.cooldownTimer = startInterval(
         () => this.runDueCooldownRechecks().catch((e) => console.warn(`[fingerprint-guard] Cooldown recheck error: ${e?.message || e}`)),
         15 * 60 * 1000,
       );
     }
-    if (cfg.speedWatch?.enabled) {
+    if (autoOn && cfg.speedWatch?.enabled) {
       this.speedTimer = startInterval(
         () => this.runSpeedWatchScan().catch((e) => console.warn(`[fingerprint-guard] Speed watch error: ${e?.message || e}`)),
         Math.max(5, cfg.speedWatch.intervalMinutes || 20) * 60 * 1000,
       );
     }
-    if (cfg.digest?.enabled) {
+    if (autoOn && cfg.digest?.enabled) {
       this.digestTimer = startInterval(
         () => this.maybeSendDailyDigest().catch((e) => console.warn(`[fingerprint-guard] Daily digest error: ${e?.message || e}`)),
         5 * 60 * 1000,
@@ -312,7 +351,9 @@ export class GuardEngine extends EventEmitter {
 
   async runSpeedWatchScan({ manual = false } = {}) {
     const cfg = this.configStore.get();
-    if (!manual && !cfg.speedWatch?.enabled) return { scanned: false, logFound: false, metricsCount: 0, triggered: [] };
+    if (!manual && (!this.isAutoGuardEnabled() || !cfg.speedWatch?.enabled)) {
+      return { scanned: false, logFound: false, metricsCount: 0, triggered: [] };
+    }
     const scanRes = await Promise.resolve(
       this.scanSpeedFn({
         spikePercent: cfg.speedWatch?.spikePercent ?? 25,
@@ -391,7 +432,7 @@ export class GuardEngine extends EventEmitter {
 
   async runDueCooldownRechecks({ force = false } = {}) {
     const cfg = this.configStore.get();
-    if (!force && !cfg.cooldownRecheck?.enabled) return [];
+    if (!force && (!this.isAutoGuardEnabled() || !cfg.cooldownRecheck?.enabled)) return [];
     if (this.cooldownScanInFlight) return [];
     this.cooldownScanInFlight = true;
     try {
@@ -757,7 +798,7 @@ export class GuardEngine extends EventEmitter {
 
   async maybeSendDailyDigest(now = new Date()) {
     const cfg = this.configStore.get();
-    if (!cfg.digest?.enabled) return false;
+    if (!this.isAutoGuardEnabled() || !cfg.digest?.enabled) return false;
     if (this.stateStore.state.lastDigestDate === fmtBeijingTime(now.toISOString(), { dateOnly: true })) return false;
     if (getBeijingHour(now) < Number(cfg.digest.hour ?? 9)) return false;
     await this.sendDailyDigest({ trigger: "schedule", now });
@@ -766,7 +807,7 @@ export class GuardEngine extends EventEmitter {
 
   async runScheduledPatrol() {
     const cfg = this.configStore.get();
-    if (!cfg.schedule.enabled || this.stopped) return;
+    if (!this.isAutoGuardEnabled() || !cfg.schedule.enabled || this.stopped) return;
     let overrideDelayMs = null;
     try {
       if (!isWithinScheduleWindow(cfg.schedule, new Date())) {

@@ -57,6 +57,7 @@
   let isDraggingAccounts = false;
   let pendingAccountsRender = false;
   let maskReqSeq = 0;
+  let masterReqSeq = 0;
   let orderReqSeq = 0;
   const jobDetailCache = new Map();
   const MAX_JOB_DETAIL_CACHE = 30;
@@ -181,6 +182,66 @@
       out = out.replaceAll(name, maskAccount(name));
     }
     return out;
+  }
+
+  function isGuardEnabled() {
+    return state.config?.enabled !== false;
+  }
+
+  function renderMasterSwitch() {
+    const on = isGuardEnabled();
+    const cb = $("#toggle-master-guard");
+    const label = $("#master-guard-label");
+    const wrap = cb?.closest?.(".master-switch");
+    if (cb) cb.checked = on;
+    if (label) label.textContent = on ? tr("自动守护", "Auto Guard") : tr("已暂停", "Paused");
+    if (wrap) {
+      wrap.classList.toggle("is-paused", !on);
+      wrap.title = on
+        ? tr("总开关：关闭后暂停所有后台自动巡检、速度预检、冷却复测与日报", "Master switch: pauses all background patrols, speed watch, cooldown rechecks, and daily digest")
+        : tr("自动守护已暂停，点击重新开启", "Auto Guard paused — click to resume");
+    }
+    const banner = $("#paused-banner");
+    if (banner) {
+      if (on || !state.config) {
+        banner.classList.add("hidden");
+      } else {
+        banner.innerHTML =
+          `<span>⏸ <strong>${esc(tr("自动守护已暂停", "Auto Guard paused"))}</strong> — ${esc(tr("定时巡检、速度突变预检、熔断冷却复测与每日简报均已停止（手动单次校验与手动检测仍可用）。", "Scheduled patrols, speed watch, cooldown rechecks, and daily digests are paused (manual checks still work)."))}</span>` +
+          `<button class="btn primary small" type="button" data-resume-guard="1">${esc(tr("重新开启", "Resume"))}</button>`;
+        banner.classList.remove("hidden");
+      }
+    }
+  }
+
+  function setMasterGuardEnabled(next) {
+    if (!state.config) return;
+    const prev = isGuardEnabled();
+    if (Boolean(next) === prev) return;
+    const reqSeq = ++masterReqSeq;
+    state.config.enabled = Boolean(next);
+    renderMasterSwitch();
+    renderKpis();
+    api("config", { method: "PUT", body: { enabled: Boolean(next) } })
+      .then((res) => {
+        if (reqSeq !== masterReqSeq) return;
+        if (res?.config) state.config = res.config;
+        renderMasterSwitch();
+        renderKpis();
+        showToast(
+          next
+            ? tr("已开启自动守护", "Auto Guard enabled")
+            : tr("已暂停自动守护（后台定时巡检与自动化任务已全部停止）", "Auto Guard paused — all background tasks stopped"),
+          next ? "ok" : "warn",
+        );
+      })
+      .catch((err) => {
+        if (reqSeq !== masterReqSeq) return;
+        state.config.enabled = prev;
+        renderMasterSwitch();
+        renderKpis();
+        showToast(err.message, "err");
+      });
   }
 
   function renderMaskButton() {
@@ -637,11 +698,12 @@
       return parts.join(" · ") || tr(`本次巡检 ${total} 项`, `${total} checked`);
     })();
 
+    const guardOn = isGuardEnabled();
     $("#kpi-grid").innerHTML = `
       <button type="button" class="kpi" data-kpi-action="policy" title="${esc(tr("前往策略页调整巡检周期", "Open Policy settings"))}">
         <div class="kpi-label">${esc(tr("定时巡检", "Patrol Schedule"))}</div>
-        <div class="kpi-value">${esc(cfg.schedule.enabled ? fmtIntervalHuman(cfg.schedule.intervalMinutes) : tr("已暂停", "Paused"))}</div>
-        <div class="kpi-sub">${esc(cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("点击前往策略页开启", "Click to enable in Policy"))}</div>
+        <div class="kpi-value">${esc(!guardOn ? tr("总开关已暂停", "Guard paused") : cfg.schedule.enabled ? fmtIntervalHuman(cfg.schedule.intervalMinutes) : tr("已暂停", "Paused"))}</div>
+        <div class="kpi-sub">${esc(!guardOn ? tr("右上角开关可一键恢复", "Toggle switch above to resume") : cfg.schedule.enabled && rt.nextPatrolAt ? tr(`下次：${fmtCountdown(rt.nextPatrolAt)}`, `Next: ${fmtCountdown(rt.nextPatrolAt)}`) : tr("点击前往策略页开启", "Click to enable in Policy"))}</div>
       </button>
       <button type="button" class="kpi" data-kpi-action="recheck" title="${esc(tr("查看待二次确认队列", "Jump to recheck queue"))}">
         <div class="kpi-label">${esc(tr("二次确认队列", "Pending Rechecks"))}</div>
@@ -1864,6 +1926,7 @@
   }
 
   function renderAll(forceForms = true) {
+    renderMasterSwitch();
     renderMaskButton();
     renderRules();
     populateAddRuleDropdown();
@@ -2093,6 +2156,16 @@
     bindAccountsDragSort();
     $$(".tab").forEach((btn) => {
       btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    });
+
+    $("#toggle-master-guard")?.addEventListener("change", (e) => {
+      setMasterGuardEnabled(Boolean(e.target.checked));
+    });
+
+    $("#paused-banner")?.addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-resume-guard]")) {
+        setMasterGuardEnabled(true);
+      }
     });
 
     $("#btn-mask")?.addEventListener("click", () => {
@@ -2865,6 +2938,7 @@
   }
 
   window.guardI18n?.applyDom();
+  renderMasterSwitch();
   renderMaskButton();
   window.guardBridge?.onLang?.((lang) => {
     if (window.guardI18n?.setLang(lang, { manual: false }) && state.config) {

@@ -22,6 +22,10 @@
           <div id="health-pills" class="health-inline"></div>
         </div>
         <div class="topbar-actions">
+          <label class="switch master-switch" title="总开关：关闭后暂停所有后台自动巡检、速度预检、冷却复测与日报">
+            <input id="toggle-master-guard" type="checkbox" checked />
+            <span id="master-guard-label">自动守护</span>
+          </label>
           <button id="btn-run-patrol" class="btn primary" type="button">立即巡检</button>
           <button id="btn-cancel-patrol" class="btn danger hidden" type="button">取消任务</button>
           <button id="btn-mask" class="btn ghost icon-btn" type="button" title="账号打码" aria-label="账号打码" aria-pressed="false"></button>
@@ -31,6 +35,7 @@
       </header>
 
       <div id="conn-banner" class="banner warn hidden"></div>
+      <div id="paused-banner" class="banner warn hidden"></div>
       <div id="missing-fp-banner" class="banner warn hidden"></div>
       <div id="proxy-risk-banner" class="banner danger hidden"></div>
       <div id="running-banner" class="banner info hidden"></div>

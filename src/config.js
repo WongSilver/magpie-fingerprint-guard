@@ -181,6 +181,7 @@ export function validateConfigPatch(patch, existing = null) {
 
 export function createDefaultConfig() {
   return {
+    enabled: true,
     schedule: {
       enabled: true,
       intervalMinutes: 120,
@@ -376,6 +377,7 @@ export function normalizeConfig(input, existing = null) {
       : [];
 
   return {
+    enabled: pickBool(src.enabled, prev.enabled),
     schedule: {
       enabled: pickBool(s.enabled, prev.schedule.enabled),
       intervalMinutes: clampInt(s.intervalMinutes ?? prev.schedule.intervalMinutes, 5, 10080, def.schedule.intervalMinutes),

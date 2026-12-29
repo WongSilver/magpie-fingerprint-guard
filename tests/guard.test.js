@@ -1819,4 +1819,139 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("master switch (enabled: false) pauses all background automation while preserving sub-settings", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      expect(cs.get().enabled).toBe(true);
+      cs.save({
+        enabled: true,
+        schedule: { enabled: true, intervalMinutes: 60 },
+        cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+        speedWatch: { enabled: true, intervalMinutes: 15, spikePercent: 20 },
+        digest: { enabled: true, hour: 9 },
+        targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+      });
+      const ss = new StateStore(dir);
+      ss.state.fusedAccounts["codex::fused@example.com"] = {
+        provider: "codex",
+        agent: "codex",
+        account: "fused@example.com",
+        model: "codex/gpt-6.3-astra",
+        fusedAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+        restoredAt: null,
+      };
+      ss.save();
+
+      let detections = 0;
+      let digestSent = 0;
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: {
+          handlesSampleRetries: true,
+          checkHealth: async () => ({ ok: true }),
+          getModelsAndAccounts: async () => ({ models: [] }),
+          runSingleDetection: async () => {
+            detections++;
+            return makeJob({ id: `j-${detections}` });
+          },
+        },
+        magpieClient: {
+          checkHealth: async () => ({ ok: true }),
+          getSubscriptionProviders: async () => [{
+            id: "codex",
+            name: "ChatGPT",
+            agent: "codex",
+            accounts: [
+              { user: "ok@example.com", enabled: true },
+              { user: "fused@example.com", enabled: false },
+            ],
+          }],
+        },
+        notifyFn: async () => {
+          digestSent++;
+          return [{ channel: "dingtalk", ok: true }];
+        },
+        scanSpeedFn: async () => ({
+          logFound: true,
+          metrics: { "codex::ok@example.com::gpt-6.3-astra": { recentMedianTps: 90 } },
+          anomalies: [{ provider: "codex", account: "ok@example.com", modelBase: "gpt-6.3-astra", reason: "spike" }],
+        }),
+      });
+
+      const srv = await startGuardServer({
+        port: 0,
+        configStore: cs,
+        stateStore: ss,
+        fpClient: eng.fpClient,
+        magpieClient: eng.magpieClient,
+        engine: eng,
+      });
+
+      try {
+        eng.rescheduleAll();
+        eng.scheduleRecheck(
+          { provider: "codex", providerName: "ChatGPT", agent: "codex", account: "ok@example.com", model: "codex/gpt-6.3-astra" },
+          { prediction: "gpt-5.6-luna", probability: 0.99 },
+        );
+        expect(eng.patrolTimer).not.toBeNull();
+        expect(eng.cooldownTimer).not.toBeNull();
+        expect(eng.speedTimer).not.toBeNull();
+        expect(eng.digestTimer).not.toBeNull();
+        expect(eng.pendingRechecks.size).toBe(1);
+
+        // Flip master switch OFF via API
+        const offRes = await fetch(`http://127.0.0.1:${srv.port}/api/config`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: false }),
+        });
+        expect(offRes.status).toBe(200);
+        const offBody = await offRes.json();
+        expect(offBody.config.enabled).toBe(false);
+        // Sub-settings are preserved intact
+        expect(offBody.config.schedule.enabled).toBe(true);
+        expect(offBody.config.speedWatch.enabled).toBe(true);
+        expect(offBody.config.cooldownRecheck.enabled).toBe(true);
+
+        // All background timers & pending rechecks immediately stopped
+        expect(eng.patrolTimer).toBeNull();
+        expect(eng.nextPatrolAt).toBeNull();
+        expect(eng.cooldownTimer).toBeNull();
+        expect(eng.speedTimer).toBeNull();
+        expect(eng.digestTimer).toBeNull();
+        expect(eng.pendingRechecks.size).toBe(0);
+
+        // Background triggers are all no-ops while paused
+        await eng.runScheduledPatrol();
+        const swRes = await eng.runSpeedWatchScan({ manual: false });
+        const cdRes = await eng.runDueCooldownRechecks({ force: false });
+        const dgRes = await eng.maybeSendDailyDigest(new Date("2026-12-29T02:00:00Z"));
+        expect(swRes.scanned).toBe(false);
+        expect(cdRes).toEqual([]);
+        expect(dgRes).toBe(false);
+        expect(detections).toBe(0);
+        expect(digestSent).toBe(0);
+
+        // Flip master switch back ON -> all timers resume automatically with preserved settings
+        const onRes = await fetch(`http://127.0.0.1:${srv.port}/api/config`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: true }),
+        });
+        expect(onRes.status).toBe(200);
+        expect(eng.patrolTimer).not.toBeNull();
+        expect(eng.cooldownTimer).not.toBeNull();
+        expect(eng.speedTimer).not.toBeNull();
+        expect(eng.digestTimer).not.toBeNull();
+      } finally {
+        eng.stop();
+        await srv.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

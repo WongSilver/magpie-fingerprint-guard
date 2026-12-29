@@ -464,17 +464,23 @@ export async function startGuardServer({
           if (magpieWebChanged) {
             magpieClient.invalidateAuth?.();
           }
-          const scheduleChanged = JSON.stringify(prevCfg.schedule) !== JSON.stringify(saved.schedule);
+          const masterChanged = Boolean(prevCfg.enabled !== false) !== Boolean(saved.enabled !== false);
+          const scheduleChanged = masterChanged || JSON.stringify(prevCfg.schedule) !== JSON.stringify(saved.schedule);
           const auxChanged =
+            masterChanged ||
             JSON.stringify(prevCfg.cooldownRecheck) !== JSON.stringify(saved.cooldownRecheck) ||
             JSON.stringify(prevCfg.speedWatch) !== JSON.stringify(saved.speedWatch) ||
             JSON.stringify(prevCfg.digest) !== JSON.stringify(saved.digest) ||
             JSON.stringify(prevCfg.bank) !== JSON.stringify(saved.bank);
-          if (scheduleChanged) {
-            engine.reschedulePatrol?.();
-          }
-          if (auxChanged) {
-            engine.rescheduleAuxTimers?.();
+          if (masterChanged && saved.enabled === false) {
+            engine.pauseAutomation?.();
+          } else {
+            if (scheduleChanged) {
+              engine.reschedulePatrol?.();
+            }
+            if (auxChanged) {
+              engine.rescheduleAuxTimers?.();
+            }
           }
           if (!scheduleChanged && !auxChanged && typeof engine.reschedulePatrol !== "function" && typeof engine.rescheduleAll === "function") {
             engine.rescheduleAll();
