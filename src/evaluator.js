@@ -33,6 +33,17 @@ export function isModelMatch(expectedModel, prediction, predictionName = "", all
   return false;
 }
 
+export function isAuthCredentialError(error) {
+  const s = String(error || "");
+  if (!s) return false;
+  if (/\bHTTP\s*429\b|usage_limit|usage cap reached|rate.?limit|insufficient_quota/i.test(s)) return false;
+  return (
+    /\bHTTP\s*401\b|\bstatus\s*401\b|\b401\s+Unauthorized\b|token_revoked|invalidated oauth|oauth\s+token.*(?:expired|revoked|invalid)|refresh[_ -]?token.*(?:revoked|expired|invalid)|invalid_api_key|incorrect api key|authentication_error|invalid[_ -]?(?:access[_ -]?token|bearer|credentials?)|account.*(?:signed out|logged out|deactivat|suspend|revoked)|sign in again|re-authenticate|login required/i.test(
+      s,
+    )
+  );
+}
+
 export function makeErrorEvaluation(expectedModel, reason, extra = {}) {
   return {
     verdict: "error",
@@ -45,17 +56,50 @@ export function makeErrorEvaluation(expectedModel, reason, extra = {}) {
     decision: null,
     topCandidates: [],
     provenanceMismatch: false,
+    actualProvider: null,
+    actualModel: null,
+    actualAccount: null,
     responseModels: [],
     reason,
     ...extra,
   };
 }
 
+function summarizeProvenance(provenanceList) {
+  const list = Array.isArray(provenanceList) ? provenanceList : [];
+  const drifted = list.find((p) => p?.mismatch) || null;
+  const first = drifted || list.find((p) => p?.provider || p?.model || p?.account) || null;
+  return {
+    mismatch: Boolean(drifted),
+    actualProvider: first?.provider || null,
+    actualModel: first?.model || null,
+    actualAccount: first?.account || null,
+  };
+}
+
 export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold = 85, allowedPredictions = [] } = {}) {
   const jobId = job?.id || "";
   const result = Array.isArray(job?.results) ? job.results[0] : null;
-  const provenanceMismatch = Boolean(result?.provenance?.some((p) => p?.mismatch));
+  const prov = summarizeProvenance(result?.provenance);
+  const provenanceMismatch = prov.mismatch;
   const responseModels = [...new Set((result?.samples || []).map((s) => s?.response_model).filter(Boolean))];
+
+  if (provenanceMismatch && job?.state !== "cancelled" && result?.state !== "cancelled") {
+    const actualRoute =
+      prov.actualProvider && prov.actualModel && !String(prov.actualModel).includes("/")
+        ? `${prov.actualProvider}/${prov.actualModel}`
+        : prov.actualModel || prov.actualProvider || "unknown";
+    const reason = result?.error || `路由漂移：请求 ${expectedModel} 实际路由至 ${actualRoute}，未纳入评分`;
+    return makeErrorEvaluation(expectedModel, reason, {
+      verdict: "route_drift",
+      jobId,
+      provenanceMismatch: true,
+      actualProvider: prov.actualProvider,
+      actualModel: prov.actualModel,
+      actualAccount: prov.actualAccount,
+      responseModels,
+    });
+  }
 
   if (!job || job.state !== "completed" || !result || result.state !== "completed") {
     const samples = Array.isArray(result?.samples) ? result.samples : [];
@@ -67,6 +111,21 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
     } else if (!errMsg) {
       errMsg = `检测未完成 (job=${job?.state || "unknown"}, target=${result?.state || "none"})`;
     }
+    const isCancelled = job?.state === "cancelled" || result?.state === "cancelled";
+    const authErrSource = sampleErrs.find((m) => isAuthCredentialError(m)) || (isAuthCredentialError(errMsg) ? errMsg : "");
+    if (!isCancelled && authErrSource) {
+      return makeErrorEvaluation(expectedModel, `账号凭证失效（需重新登录）：${authErrSource}`, {
+        verdict: "auth_invalid",
+        authError: authErrSource,
+        jobId,
+        provenanceMismatch,
+        actualProvider: prov.actualProvider,
+        actualModel: prov.actualModel,
+        actualAccount: prov.actualAccount,
+        responseModels,
+      });
+    }
+
     const partialPred = result?.analysis?.decision === "partial" ? result?.analysis?.prediction : null;
     if (partialPred) errMsg += `（已有样本偏向 ${partialPred}）`;
 
@@ -76,6 +135,9 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
       predictionName: result?.analysis?.prediction_name || partialPred,
       decision: result?.analysis?.decision || null,
       provenanceMismatch,
+      actualProvider: prov.actualProvider,
+      actualModel: prov.actualModel,
+      actualAccount: prov.actualAccount,
       responseModels,
     });
   }
@@ -103,6 +165,9 @@ export function evaluateFingerprintJob(job, expectedModel, { confidenceThreshold
     decision: analysis?.decision || "unscored",
     topCandidates,
     provenanceMismatch,
+    actualProvider: prov.actualProvider,
+    actualModel: prov.actualModel,
+    actualAccount: prov.actualAccount,
     responseModels,
   };
 
@@ -156,6 +221,8 @@ export function buildJobDetailRecord(job, evaluation, meta = {}) {
       ? finishedMs - createdMs
       : null;
 
+  const prov = summarizeProvenance(targetRes?.provenance);
+
   return {
     id,
     at: meta.at || job?.finishedAt || new Date().toISOString(),
@@ -166,6 +233,17 @@ export function buildJobDetailRecord(job, evaluation, meta = {}) {
     account: meta.account || "",
     model: meta.model || evaluation?.expectedModel || "",
     api: targetRes?.api || meta.api || "auto",
+    headerPreset: meta.headerPreset || targetRes?.headerPreset || job?.headerPreset || "none",
+    requestHeaders:
+      meta.requestHeaders && typeof meta.requestHeaders === "object"
+        ? meta.requestHeaders
+        : targetRes?.requestHeaders && typeof targetRes.requestHeaders === "object"
+          ? targetRes.requestHeaders
+          : {},
+    actualProvider: evaluation?.actualProvider || prov.actualProvider || null,
+    actualModel: evaluation?.actualModel || prov.actualModel || null,
+    actualAccount: evaluation?.actualAccount || prov.actualAccount || null,
+    provenanceMismatch: Boolean(evaluation?.provenanceMismatch || prov.mismatch),
     bankBuiltAt: job?.bank?.builtAt || null,
     sdkVersion: job?.bank?.sdk || null,
     verdict: meta.verdict || evaluation?.verdict || "error",

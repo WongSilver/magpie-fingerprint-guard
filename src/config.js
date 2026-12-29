@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { normalizeHeaderPresetId, parseCustomHeaders } from "./headers.js";
 
 export const DEFAULT_PORT = 3489;
 export const MASKED_PLACEHOLDER = "••••••••";
@@ -150,6 +151,17 @@ export function validateConfigPatch(patch, existing = null) {
     }
   }
 
+  const d = patch.detection;
+  if (d && typeof d === "object") {
+    const prevDet = existing?.detection || createDefaultConfig().detection;
+    const nextPreset = d.headerPreset !== undefined ? normalizeHeaderPresetId(d.headerPreset, "none") : prevDet.headerPreset || "none";
+    const nextCustom = d.customHeaders !== undefined ? d.customHeaders : prevDet.customHeaders || "";
+    if (nextPreset === "custom" || (d.customHeaders !== undefined && String(d.customHeaders || "").trim())) {
+      const parsed = parseCustomHeaders(nextCustom);
+      if (parsed.error) return parsed.error;
+    }
+  }
+
   const c = patch.connection;
   if (c && typeof c === "object") {
     if (c.gatewayUrl !== undefined && !isValidOptionalHttpUrl(c.gatewayUrl)) {
@@ -207,6 +219,8 @@ export function createDefaultConfig() {
       effort: "",
       serviceTier: "default",
       strict: false,
+      headerPreset: "none",
+      customHeaders: "",
     },
     targets: [],
     accountOrder: [],
@@ -220,6 +234,7 @@ export function createDefaultConfig() {
       minActiveAccounts: 1,
       durationHours: 0,
       alertCooldownMinutes: 60,
+      autoDisableAuthInvalid: false,
     },
     cooldownRecheck: {
       enabled: true,
@@ -249,6 +264,7 @@ export function createDefaultConfig() {
     },
     notifications: {
       notifyOnDegraded: true,
+      notifyOnAuthInvalid: true,
       notifyOnSuspect: false,
       notifyOnFalsePositive: false,
       notifyOnError: false,
@@ -450,6 +466,11 @@ export function normalizeConfig(input, existing = null) {
       effort: typeof d.effort === "string" ? d.effort.slice(0, 64) : prev.detection.effort || "",
       serviceTier: VALID_TIERS.includes(d.serviceTier) ? d.serviceTier : prev.detection.serviceTier || "default",
       strict: pickBool(d.strict, prev.detection.strict),
+      headerPreset: normalizeHeaderPresetId(d.headerPreset, prev.detection.headerPreset || "none"),
+      customHeaders:
+        d.customHeaders !== undefined
+          ? String(d.customHeaders ?? "").slice(0, 4096)
+          : String(prev.detection.customHeaders || "").slice(0, 4096),
     },
     targets,
     accountOrder,
@@ -468,6 +489,7 @@ export function normalizeConfig(input, existing = null) {
         10080,
         def.fuse.alertCooldownMinutes,
       ),
+      autoDisableAuthInvalid: pickBool(f.autoDisableAuthInvalid, prev.fuse.autoDisableAuthInvalid),
     },
     cooldownRecheck: recovery.cooldownRecheck,
     speedWatch: {
@@ -493,6 +515,7 @@ export function normalizeConfig(input, existing = null) {
     },
     notifications: {
       notifyOnDegraded: pickBool(n.notifyOnDegraded, pn.notifyOnDegraded),
+      notifyOnAuthInvalid: pickBool(n.notifyOnAuthInvalid, pn.notifyOnAuthInvalid),
       notifyOnSuspect: pickBool(n.notifyOnSuspect, pn.notifyOnSuspect),
       notifyOnFalsePositive: pickBool(n.notifyOnFalsePositive, pn.notifyOnFalsePositive),
       notifyOnError: pickBool(n.notifyOnError, pn.notifyOnError),

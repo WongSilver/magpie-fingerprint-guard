@@ -76,7 +76,7 @@ export class StateStore {
       if (Number.isFinite(t) && t < staleCutoff) delete this.state.fusedAccounts[k];
     }
     for (const [k, st] of Object.entries(this.state.accountStates || {})) {
-      if (!st || ["degraded", "suspect", "recovered_ready"].includes(st.status)) continue;
+      if (!st || ["degraded", "suspect", "recovered_ready", "auth_invalid"].includes(st.status)) continue;
       const t = Date.parse(st.lastCheckedAt || "");
       if (Number.isFinite(t) && t < staleCutoff) delete this.state.accountStates[k];
     }

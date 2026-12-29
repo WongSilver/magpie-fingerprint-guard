@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORT, MASKED_PLACEHOLDER, sanitizeConfigForUI, validateConfigPatch, writeFileAtomic } from "./config.js";
+import { HEADER_PRESETS, resolveRequestHeaders } from "./headers.js";
 import { NOTIFICATION_CHANNELS, testNotificationChannel } from "./notifier.js";
 import { isValidJobId } from "./storage.js";
 
@@ -436,6 +437,7 @@ export async function startGuardServer({
               catalog: {
                 subscriptionProviders: magpieBundle.subscriptionProviders,
                 models: Array.isArray(detectorBundle.catalog?.models) ? detectorBundle.catalog.models : [],
+                headerPresets: HEADER_PRESETS,
               },
             },
             corsHeaders,
@@ -565,20 +567,67 @@ export async function startGuardServer({
 
         if (pathname === "/api/probe" && req.method === "POST") {
           const body = await readJsonBody(req);
-          if (!body?.model || typeof body.model !== "string" || !body.model.trim()) {
-            sendJson(res, 400, { error: "缺少 model 参数" }, corsHeaders);
+          const targets = Array.isArray(body?.targets)
+            ? body.targets
+                .filter((t) => t && typeof t.model === "string" && t.model.trim())
+                .map((t) => ({ model: t.model.trim(), account: t.account ? String(t.account).trim() : "" }))
+                .slice(0, 8)
+            : [];
+          const singleModel = typeof body?.model === "string" ? body.model.trim() : "";
+          if (targets.length === 0 && !singleModel) {
+            sendJson(res, 400, { error: "缺少 model 或 targets 参数" }, corsHeaders);
             return;
+          }
+          const headerPreset = body?.headerPreset ? String(body.headerPreset).trim() : "inherit";
+          const customHeaders = body?.customHeaders !== undefined ? String(body.customHeaders ?? "") : "";
+          if (headerPreset !== "inherit") {
+            const check = resolveRequestHeaders({ headerPreset, customHeaders });
+            if (check.error) {
+              sendJson(res, 400, { error: check.error }, corsHeaders);
+              return;
+            }
           }
           await withTaskStartLock(res, corsHeaders, () => {
             engine
               .runProbeOnly({
-                model: body.model.trim(),
-                account: body.account ? String(body.account).trim() : "",
-                api: body.api ? String(body.api).trim() : "auto",
+                model: singleModel,
+                account: body?.account ? String(body.account).trim() : "",
+                targets: targets.length > 0 ? targets : null,
+                api: body?.api ? String(body.api).trim() : "auto",
+                headerPreset,
+                customHeaders,
                 skipHealthCheck: true,
               })
               .catch((e) => console.warn(`[fingerprint-guard] Quick probe error: ${e?.message || e}`));
-            sendJson(res, 202, { ok: true, started: true }, corsHeaders);
+            sendJson(res, 202, { ok: true, started: true, count: targets.length || 1 }, corsHeaders);
+          });
+          return;
+        }
+
+        if (pathname === "/api/probe/retry-failed" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          const batchId = String(body?.batchId || "").trim();
+          if (!batchId) {
+            sendJson(res, 400, { error: "缺少 batchId 参数" }, corsHeaders);
+            return;
+          }
+          const hist = Array.isArray(stateStore?.state?.probeHistory) ? stateStore.state.probeHistory : [];
+          const targetBatch = hist.find((p) => p && p.kind === "compare" && p.id === batchId);
+          if (!targetBatch) {
+            sendJson(res, 404, { error: "未找到对应的同题对比记录" }, corsHeaders);
+            return;
+          }
+          const retryable = new Set(["error", "cancelled", "route_drift", "auth_invalid"]);
+          const failedCount = (targetBatch.items || []).filter((it) => retryable.has(it?.verdict)).length;
+          if (failedCount === 0) {
+            sendJson(res, 400, { error: "该对比批次没有需要重试的失败项" }, corsHeaders);
+            return;
+          }
+          await withTaskStartLock(res, corsHeaders, () => {
+            engine
+              .retryFailedProbeBatch({ batchId, skipHealthCheck: true })
+              .catch((e) => console.warn(`[fingerprint-guard] Retry compare probe error: ${e?.message || e}`));
+            sendJson(res, 202, { ok: true, started: true, count: failedCount }, corsHeaders);
           });
           return;
         }

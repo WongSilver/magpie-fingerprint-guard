@@ -32,12 +32,23 @@
 
     // Quick Probe
     "只读探测任意模型，不影响账号状态与群告警。": "Read-only probe on any model without altering accounts or sending alerts.",
+    "只读探测任意模型，支持同题多目标对比与证据导出，不影响账号状态与群告警。": "Read-only probe with shared-challenge compare & JSON evidence export; never modifies accounts or alerts.",
+    "+ 加入对比": "+ Compare",
+    "+ 全账号": "+ All Accounts",
+    "加入同题横向对比列表（最多 8 项）": "Add to shared-challenge compare list (max 8)",
+    "将该供应商全部启用账号加入同题对比": "Add all enabled accounts of this provider to compare",
     "开始校验": "Run Probe",
     "模型": "Model",
     "账号（可选）": "Account (optional)",
     "自动路由": "Auto route",
     "协议": "Protocol",
     "auto（自动）": "auto (detect)",
+    "请求头预设": "Header Preset",
+    "跟随策略设置": "Inherit policy",
+    "默认（不伪装）": "Default (none)",
+    "自定义请求头": "Custom headers",
+    "自定义请求头（每行 \"Key: Value\" 或 JSON）": "Custom headers (one \"Key: Value\" per line or JSON)",
+    "额外请求头需在 Magpie 供应商中配置 passHeaders；出于安全限制将自动拦截鉴权与 X-Magpie-* 头": "Extra headers require passHeaders on the Magpie provider; auth & X-Magpie-* headers are blocked",
     "校验结果": "Probe Result",
     "清除": "Clear",
     "选择模型后点击「开始校验」。": "Choose a model and click Run Probe.",
@@ -82,6 +93,7 @@
     "保底保留账号数": "Min active accounts",
     "至少 1 个，Magpie 不可全停": "At least 1 (Magpie cannot pause all)",
     "告警冷却（分钟）": "Alert cooldown (min)",
+    "账号凭证失效（401 / 掉线）时自动停用（仍守保底数）": "Auto-pause account on 401 / revoked auth (keeps min active)",
 
     "进阶自动化": "Automation",
     "云端指纹库": "Cloud Reference Bank",
@@ -112,6 +124,9 @@
     "单目标超时（秒）": "Per-target timeout (s)",
     "采样并发数": "Sample concurrency",
     "单样本重试（0-3）": "Sample retries (0–3)",
+    "客户端请求头预设": "Client Header Preset",
+    "还原特定客户端流量，排查中转站按 UA 区别对待": "Emulates client headers to catch UA-based model substitution",
+    "额外请求头需在 Magpie 供应商中开启 passHeaders": "Extra headers require passHeaders enabled on the Magpie provider",
     "● 有未保存更改": "● Unsaved changes",
     "修改后保存生效（Ctrl+S）": "Save to apply (Ctrl+S)",
     "放弃修改": "Discard",
@@ -121,6 +136,7 @@
     "触发事件": "Alert Triggers",
     "同轮巡检多个账号异常会自动合并成 1 条消息推送，避免刷屏。": "Multiple anomalies in the same patrol automatically merge into 1 concise alert.",
     "确认降智": "Confirmed degradation",
+    "账号掉线 / 凭证失效": "Account signed out / auth invalid",
     "首次疑似降智": "Initial suspected degradation",
     "复测恢复正常": "Recheck recovered",
     "检测出错 / 超时": "Check error / timeout",
@@ -252,6 +268,25 @@
       .replace(/^已恢复启用账号：/, "Account re-enabled: ")
       .replace(/^已手动暂停账号：/, "Account paused: ")
       .replace(/^跳过检测（已达额度上限）：/, "Check skipped (usage cap reached): ")
+      .replace(/^路由漂移（未命中目标通道，不熔断）：/, "Route drift (no fuse): ")
+      .replace(/^冷却复测路由漂移（未命中目标通道）：/, "Cooldown route drift: ")
+      .replace(/^路由漂移：请求\s+(.+?)\s+实际路由至\s+(.+?)，未纳入评分/, "Route drift: requested $1, routed to $2 (unscored)")
+      .replace(/^账号凭证失效并已自动停用（需重登）：/, "Auth invalid & auto-paused (re-login required): ")
+      .replace(/^账号凭证失效（需重新登录）：/, "Auth invalid (re-login required): ")
+      .replace(/^冷却复测发现账号凭证失效（需重新登录）：/, "Cooldown check auth invalid (re-login required): ")
+      .replace(/^单次校验发现凭证失效：/, "Probe auth invalid: ")
+      .replace(/^单次校验路由漂移：/, "Probe route drift: ")
+      .replace(/^同题对比完成（(\d+) 项）：一致 (\d+) · 疑似降智 (\d+)(?: · 异常 (\d+))?$/, (_, n, ok, d, f) =>
+        `Shared compare done (${n}): Match ${ok} · Degraded ${d}${f ? ` · Failed ${f}` : ""}`,
+      )
+      .replace(/^已重测 (\d+) 个失败项（成功恢复 (\d+) 项）$/, "Retried $1 failed item(s) ($2 recovered)")
+      .replace(/^已取消重测失败项$/, "Retry failed items cancelled")
+      .replace(/^已取消同题对比（已完成 (\d+\/\d+)）$/, "Shared compare cancelled ($1 done)")
+      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 失效 (\d+))?(?: · 漂移 (\d+))?(?: · 跳过 (\d+))?(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, ai, dr, sk, e) =>
+        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${ai ? ` · Auth ${ai}` : ""}${dr ? ` · Drift ${dr}` : ""}${sk ? ` · Skipped ${sk}` : ""}${e ? ` · Err ${e}` : ""}`,
+      )
+      .replace(/账号凭证已失效，请前往 Magpie 重新登录或更新密钥/g, "Account credentials invalidated — please sign in again in Magpie")
+      .replace(/凭证失效已停用，重新登录后手动恢复/g, "paused on auth error; re-login and enable manually")
       .replace(/^检测出错（不熔断）：/, "Check error (no fuse): ")
       .replace(/^置信度不足（不熔断）：/, "Low confidence (no fuse): ")
       .replace(/^已发送每日巡检简报$/, "Daily digest sent")

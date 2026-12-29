@@ -1,13 +1,14 @@
 import { EventEmitter } from "node:events";
 import { getFuseRecoveryMode, stripProviderPrefix } from "./config.js";
-import { buildJobDetailRecord, evaluateFingerprintJob, isModelMatch, makeErrorEvaluation } from "./evaluator.js";
+import { buildJobDetailRecord, evaluateFingerprintJob, isAuthCredentialError, isModelMatch, makeErrorEvaluation } from "./evaluator.js";
+import { resolveRequestHeaders } from "./headers.js";
 import { sleepAbortable } from "./local-detector.js";
 import { isMagpieQuotaCapError, isQuotaExhausted } from "./magpie-client.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { computeNextPatrolTimeMs, getBeijingHour, isWithinScheduleWindow } from "./scheduler.js";
 import { scanUsageSpeedAsync } from "./speed-watch.js";
 
-export { computeNextPatrolTimeMs, evaluateFingerprintJob, isModelMatch, isWithinScheduleWindow, stripProviderPrefix };
+export { computeNextPatrolTimeMs, evaluateFingerprintJob, isAuthCredentialError, isModelMatch, isWithinScheduleWindow, stripProviderPrefix };
 
 function norm(s) {
   return String(s || "").trim().toLowerCase();
@@ -480,6 +481,7 @@ export class GuardEngine extends EventEmitter {
           const liveCfg = this.configStore.get();
           if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !liveCfg.cooldownRecheck?.enabled))) break;
           if (!rec || rec.restoredAt) continue;
+          if (!force && rec.reasonType === "auth_invalid") continue;
 
           const intervalMs = Math.max(1, Number(liveCfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
           const pInfo = subProviders.find((p) => p.id === rec.provider);
@@ -591,6 +593,8 @@ export class GuardEngine extends EventEmitter {
             sampleParallel: cfg.detection.sampleParallel,
             deadlineSeconds: cfg.detection.deadlineSeconds,
             retryOnError: configuredRetries,
+            headerPreset: cfg.detection.headerPreset || "none",
+            customHeaders: cfg.detection.customHeaders || "",
           },
           { signal, onProgress },
         );
@@ -714,6 +718,55 @@ export class GuardEngine extends EventEmitter {
 
     rec.recoveredReady = false;
     const prevState = this.stateStore.state.accountStates[key] || {};
+    if (evaluation.verdict === "route_drift") {
+      if (prevState.status === "degraded") {
+        this.updateAccountState(key, item, {
+          lastCheckedAt: nowIso,
+          lastCheckError: evaluation.reason,
+        });
+      } else {
+        this.updateAccountState(key, item, {
+          status: "route_drift",
+          lastCheckedAt: nowIso,
+          lastJobId: evaluation.jobId,
+          lastReason: evaluation.reason,
+        });
+      }
+      this.stateStore.addEvent({
+        type: "check_route_drift",
+        level: "warning",
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        jobId: evaluation.jobId,
+        title: `冷却复测路由漂移（未命中目标通道）：${item.account}`,
+        detail: evaluation.reason,
+      });
+      return { status: "route_drift", evaluation };
+    }
+    if (evaluation.verdict === "auth_invalid") {
+      rec.reasonType = "auth_invalid";
+      this.updateAccountState(key, item, {
+        status: "auth_invalid",
+        lastCheckedAt: nowIso,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+        lastCheckError: evaluation.reason,
+      });
+      this.stateStore.addEvent({
+        type: "auth_invalid",
+        level: "critical",
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        jobId: evaluation.jobId,
+        title: `冷却复测发现账号凭证失效（需重新登录）：${item.account}`,
+        detail: evaluation.reason,
+      });
+      return { status: "auth_invalid", evaluation };
+    }
     if (evaluation.verdict === "error" && prevState.status === "degraded") {
       this.updateAccountState(key, item, {
         lastCheckedAt: nowIso,
@@ -984,7 +1037,18 @@ export class GuardEngine extends EventEmitter {
       }
 
       const items = Array.isArray(preResolvedItems) ? preResolvedItems : await this.resolvePatrolItems(cfg);
-      const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0, skippedQuota: 0 };
+      const summary = {
+        trigger,
+        total: items.length,
+        ok: 0,
+        suspect: 0,
+        degraded: 0,
+        uncertain: 0,
+        authInvalid: 0,
+        routeDrift: 0,
+        error: 0,
+        skippedQuota: 0,
+      };
       if (!items.length) {
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
         this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
@@ -1032,6 +1096,8 @@ export class GuardEngine extends EventEmitter {
           });
           if (outcome.status === "cancelled" || abortController.signal.aborted) break;
           if (outcome.status === "skipped") summary.skippedQuota++;
+          else if (outcome.status === "auth_invalid") summary.authInvalid++;
+          else if (outcome.status === "route_drift") summary.routeDrift++;
           else if (outcome.status in summary) summary[outcome.status]++;
           else summary.error++;
 
@@ -1046,7 +1112,14 @@ export class GuardEngine extends EventEmitter {
       } finally {
         await this.flushNotificationBatch(primaryBatchKey);
         const wasCancelled = abortController.signal.aborted;
-        const completedCount = summary.ok + summary.suspect + summary.degraded + summary.uncertain + summary.error;
+        const completedCount =
+          summary.ok +
+          summary.suspect +
+          summary.degraded +
+          summary.uncertain +
+          summary.authInvalid +
+          summary.routeDrift +
+          summary.error;
         this.runningTask = null;
         if (!wasCancelled || completedCount > 0) {
           this.stateStore.state.lastPatrolAt = new Date().toISOString();
@@ -1057,11 +1130,14 @@ export class GuardEngine extends EventEmitter {
         if (wasCancelled) {
           this.recordCompletion({ type: "patrol", level: "info", message: "巡检任务已取消" });
         } else {
-          const level = summary.degraded > 0 || summary.suspect > 0 ? "warning" : summary.error > 0 ? "warning" : "success";
+          const level =
+            summary.degraded > 0 || summary.suspect > 0 || summary.authInvalid > 0 || summary.error > 0
+              ? "warning"
+              : "success";
           this.recordCompletion({
             type: "patrol",
             level,
-            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.skippedQuota ? ` · 跳过 ${summary.skippedQuota}` : ""}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
+            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.authInvalid ? ` · 失效 ${summary.authInvalid}` : ""}${summary.routeDrift ? ` · 漂移 ${summary.routeDrift}` : ""}${summary.skippedQuota ? ` · 跳过 ${summary.skippedQuota}` : ""}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
           });
         }
         this.emitUpdate("patrol_done");
@@ -1133,6 +1209,8 @@ export class GuardEngine extends EventEmitter {
             ok: { level: "success", message: `检测正常：${targetLabel} → ${ev?.prediction || model}${pct}` },
             suspect: { level: "warning", message: `疑似降智：${targetLabel} → ${ev?.prediction || "?"}${pct}，已排程二次确认` },
             degraded: { level: "warning", message: `确认降智：${targetLabel} → ${ev?.prediction || "?"}${pct}` },
+            auth_invalid: { level: "error", message: `账号凭证失效（需重登）：${targetLabel}` },
+            route_drift: { level: "warning", message: `路由漂移（未命中目标通道）：${targetLabel}` },
             uncertain: { level: "info", message: `置信度不足：${targetLabel}（暂不判定降智）` },
             error: { level: "error", message: `检测出错：${targetLabel}（${ev?.reason || "采样未完成"}）` },
           };
@@ -1144,7 +1222,155 @@ export class GuardEngine extends EventEmitter {
     });
   }
 
-  async runProbeOnly({ model, account = "", api = "auto", skipHealthCheck = false }) {
+  resolveProbeHeaders(cfg, headerPreset, customHeaders) {
+    if (!headerPreset || headerPreset === "inherit") {
+      return resolveRequestHeaders({
+        headerPreset: cfg.detection?.headerPreset || "none",
+        customHeaders: cfg.detection?.customHeaders || "",
+      });
+    }
+    return resolveRequestHeaders({
+      headerPreset,
+      customHeaders: customHeaders ?? "",
+    });
+  }
+
+  async executeSingleProbeTarget(
+    { model, account = "", api = "auto", headerPreset = "none", customHeaders = "", sharedChallenges = null },
+    { cfg, signal, onProgress, kind = "probe" },
+  ) {
+    const provider = model.includes("/") ? model.split("/")[0] : "";
+    const startedAt = Date.now();
+    try {
+      const job = await this.fpClient.runSingleDetection(
+        {
+          model,
+          account: account || undefined,
+          api: api || cfg.detection.api || "auto",
+          effort: cfg.detection.effort,
+          serviceTier: cfg.detection.serviceTier,
+          strict: cfg.detection.strict,
+          sampleParallel: cfg.detection.sampleParallel,
+          deadlineSeconds: cfg.detection.deadlineSeconds,
+          retryOnError: cfg.detection.retryOnError ?? 1,
+          headerPreset,
+          customHeaders,
+          challenges: sharedChallenges || undefined,
+        },
+        { signal, onProgress },
+      );
+
+      const wasCancelled = signal?.aborted || job?.state === "cancelled";
+      const evaluation = evaluateFingerprintJob(job, model, {
+        confidenceThreshold: cfg.detection.confidenceThreshold,
+      });
+      const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
+      const probe = {
+        id: job?.id || `probe-${Date.now().toString(36)}`,
+        at: new Date().toISOString(),
+        durationMs: Date.now() - startedAt,
+        provider,
+        account: account || "",
+        model,
+        api: targetRes?.api || api || "auto",
+        headerPreset: targetRes?.headerPreset || job?.headerPreset || headerPreset || "none",
+        requestHeaders: targetRes?.requestHeaders || job?.requestHeaders || {},
+        actualProvider: evaluation.actualProvider || null,
+        actualModel: evaluation.actualModel || null,
+        actualAccount: evaluation.actualAccount || null,
+        provenanceMismatch: Boolean(evaluation.provenanceMismatch),
+        bankBuiltAt: job?.bank?.builtAt || null,
+        sdkVersion: job?.bank?.sdk || null,
+        verdict: wasCancelled ? "cancelled" : evaluation.verdict,
+        prediction: evaluation.prediction,
+        predictionName: evaluation.predictionName,
+        probability: evaluation.probability,
+        reason: wasCancelled ? "已手动取消本次单次校验" : evaluation.reason,
+        topCandidates: evaluation.topCandidates || [],
+        samples: (targetRes?.samples || []).map((s, idx) => ({
+          index: idx + 1,
+          state: s.state,
+          count: s.count,
+          expected: s.expected_count,
+          firstByteMs: s.first_byte_ms ?? null,
+          responseModel: s.response_model || null,
+          error: s.error || null,
+        })),
+      };
+      if (!wasCancelled && typeof this.stateStore?.saveJobDetail === "function") {
+        const detail = buildJobDetailRecord(job, evaluation, {
+          id: probe.id,
+          at: probe.at,
+          durationMs: probe.durationMs,
+          kind,
+          provider,
+          account: account || "",
+          model,
+          api: probe.api,
+          headerPreset: probe.headerPreset,
+          requestHeaders: probe.requestHeaders,
+          verdict: probe.verdict,
+          reason: probe.reason,
+        });
+        if (detail) this.stateStore.saveJobDetail(detail);
+      }
+      return probe;
+    } catch (err) {
+      const wasCancelled = Boolean(signal?.aborted);
+      const errMsg = err?.message || String(err);
+      const isAuth = !wasCancelled && isAuthCredentialError(errMsg);
+      return {
+        id: `probe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        at: new Date().toISOString(),
+        durationMs: Date.now() - startedAt,
+        provider,
+        account: account || "",
+        model,
+        api: api || "auto",
+        headerPreset: headerPreset || "none",
+        requestHeaders: {},
+        actualProvider: null,
+        actualModel: null,
+        actualAccount: null,
+        provenanceMismatch: false,
+        bankBuiltAt: null,
+        sdkVersion: null,
+        verdict: wasCancelled ? "cancelled" : isAuth ? "auth_invalid" : "error",
+        prediction: null,
+        predictionName: null,
+        probability: null,
+        reason: wasCancelled
+          ? "已手动取消本次单次校验"
+          : isAuth
+            ? `账号凭证失效（需重新登录）：${errMsg}`
+            : errMsg,
+        topCandidates: [],
+        samples: [],
+      };
+    }
+  }
+
+  summarizeCompareVerdict(items, wasCancelled = false) {
+    if (!Array.isArray(items) || items.length === 0) return wasCancelled ? "cancelled" : "error";
+    if (items.every((it) => it.verdict === "cancelled")) return "cancelled";
+    if (items.some((it) => it.verdict === "degraded")) return "degraded";
+    if (items.some((it) => it.verdict === "auth_invalid")) return "auth_invalid";
+    if (items.some((it) => it.verdict === "route_drift")) return "route_drift";
+    if (items.some((it) => it.verdict === "error")) return "error";
+    if (items.some((it) => it.verdict === "uncertain")) return "uncertain";
+    if (items.every((it) => it.verdict === "ok")) return "ok";
+    return "uncertain";
+  }
+
+  async runProbeOnly({
+    model = "",
+    account = "",
+    targets = null,
+    api = "auto",
+    headerPreset = "inherit",
+    customHeaders = "",
+    skipHealthCheck = false,
+  }) {
     return this.enqueue(async () => {
       if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
@@ -1152,16 +1378,107 @@ export class GuardEngine extends EventEmitter {
       }
 
       const cfg = this.configStore.get();
-      const provider = model.includes("/") ? model.split("/")[0] : "";
+      const resolvedHeaders = this.resolveProbeHeaders(cfg, headerPreset, customHeaders);
+      if (resolvedHeaders.error) throw new Error(resolvedHeaders.error);
+
+      const rawTargets =
+        Array.isArray(targets) && targets.length > 0
+          ? targets
+          : model
+            ? [{ model, account }]
+            : [];
+      const seenKeys = new Set();
+      const targetList = [];
+      for (const t of rawTargets) {
+        const m = String(t?.model || "").trim();
+        const a = String(t?.account || "").trim();
+        if (!m) continue;
+        const k = `${m.toLowerCase()}::${a.toLowerCase()}`;
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        targetList.push({ model: m, account: a });
+        if (targetList.length >= 8) break;
+      }
+      if (targetList.length === 0) throw new Error("缺少校验目标模型");
+
+      const effectiveCustomHeaders =
+        resolvedHeaders.presetId === "custom"
+          ? headerPreset === "inherit"
+            ? cfg.detection?.customHeaders || ""
+            : customHeaders
+          : "";
+
+      if (targetList.length === 1) {
+        const single = targetList[0];
+        const provider = single.model.includes("/") ? single.model.split("/")[0] : "";
+        const abortController = new AbortController();
+        this.runningTask = {
+          type: "probe_only",
+          mode: "single",
+          startedAt: new Date().toISOString(),
+          total: 1,
+          progress: 0,
+          current: { provider, account: single.account, model: single.model },
+          cancelling: false,
+          abortController,
+        };
+        this.emitUpdate("probe_start");
+
+        const onProgress = (progress) => {
+          if (this.runningTask) {
+            this.runningTask.sampleProgress = progress;
+            this.emitUpdate("sample_progress");
+          }
+        };
+
+        let finalProbe = null;
+        try {
+          finalProbe = await this.executeSingleProbeTarget(
+            {
+              model: single.model,
+              account: single.account,
+              api: api || cfg.detection.api || "auto",
+              headerPreset: resolvedHeaders.presetId,
+              customHeaders: effectiveCustomHeaders,
+            },
+            { cfg, signal: abortController.signal, onProgress, kind: "probe" },
+          );
+          this.saveProbeResult(finalProbe);
+          return finalProbe;
+        } finally {
+          this.runningTask = null;
+          if (finalProbe) {
+            const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
+            const map = {
+              ok: { level: "success", message: `单次校验完成：${single.model} → 指纹一致 ${finalProbe.prediction || ""}${pct}` },
+              degraded: { level: "warning", message: `单次校验完成：${single.model} → 疑似降智 ${finalProbe.prediction || ""}${pct}` },
+              auth_invalid: { level: "error", message: `单次校验发现凭证失效：${single.account || single.model}` },
+              route_drift: { level: "warning", message: `单次校验路由漂移：${finalProbe.reason}` },
+              uncertain: { level: "info", message: `单次校验完成：${single.model} → 置信度不足` },
+              cancelled: { level: "info", message: `已取消单次校验：${single.model}` },
+              error: { level: "error", message: `单次校验出错：${finalProbe.reason}` },
+            };
+            this.recordCompletion({ type: "probe_only", ...(map[finalProbe.verdict] || map.error) });
+          }
+          this.emitUpdate("probe_done");
+        }
+      }
+
+      // Shared-challenge multi-target comparison (2..8 targets)
       const startedAt = Date.now();
       const abortController = new AbortController();
+      const sharedChallenges =
+        typeof this.fpClient?.generateSharedChallenges === "function"
+          ? this.fpClient.generateSharedChallenges(3)
+          : null;
 
       this.runningTask = {
         type: "probe_only",
+        mode: "compare",
         startedAt: new Date(startedAt).toISOString(),
-        total: 1,
+        total: targetList.length,
         progress: 0,
-        current: { provider, account, model },
+        current: null,
         cancelling: false,
         abortController,
       };
@@ -1174,108 +1491,213 @@ export class GuardEngine extends EventEmitter {
         }
       };
 
-      let finalProbe = null;
+      const items = [];
       try {
-        const job = await this.fpClient.runSingleDetection(
-          {
-            model,
-            account: account || undefined,
-            api: api || cfg.detection.api || "auto",
-            effort: cfg.detection.effort,
-            serviceTier: cfg.detection.serviceTier,
-            strict: cfg.detection.strict,
-            sampleParallel: cfg.detection.sampleParallel,
-            deadlineSeconds: cfg.detection.deadlineSeconds,
-            retryOnError: cfg.detection.retryOnError ?? 1,
-          },
-          { signal: abortController.signal, onProgress },
-        );
+        for (let i = 0; i < targetList.length; i++) {
+          const t = targetList[i];
+          const provider = t.model.includes("/") ? t.model.split("/")[0] : "";
+          if (abortController.signal.aborted || this.stopped) {
+            items.push({
+              id: `probe-cancel-${i}-${Date.now().toString(36)}`,
+              at: new Date().toISOString(),
+              durationMs: 0,
+              provider,
+              account: t.account,
+              model: t.model,
+              api: api || cfg.detection.api || "auto",
+              headerPreset: resolvedHeaders.presetId,
+              requestHeaders: resolvedHeaders.headers,
+              actualProvider: null,
+              actualModel: null,
+              actualAccount: null,
+              provenanceMismatch: false,
+              verdict: "cancelled",
+              prediction: null,
+              predictionName: null,
+              probability: null,
+              reason: "已手动取消本次对比校验",
+              topCandidates: [],
+              samples: [],
+            });
+            continue;
+          }
+          this.runningTask.current = { provider, account: t.account, model: t.model };
+          this.runningTask.sampleProgress = null;
+          this.emitUpdate("patrol_progress");
 
-        const wasCancelled = abortController.signal.aborted || job?.state === "cancelled";
-        const evaluation = evaluateFingerprintJob(job, model, {
-          confidenceThreshold: cfg.detection.confidenceThreshold,
-        });
-        const targetRes = Array.isArray(job?.results) ? job.results[0] : null;
-        const probe = {
-          id: job?.id || `probe-${Date.now().toString(36)}`,
-          at: new Date().toISOString(),
-          durationMs: Date.now() - startedAt,
-          provider,
-          account: account || "",
-          model,
-          api: targetRes?.api || api || "auto",
-          bankBuiltAt: job?.bank?.builtAt || null,
-          sdkVersion: job?.bank?.sdk || null,
-          verdict: wasCancelled ? "cancelled" : evaluation.verdict,
-          prediction: evaluation.prediction,
-          predictionName: evaluation.predictionName,
-          probability: evaluation.probability,
-          reason: wasCancelled ? "已手动取消本次单次校验" : evaluation.reason,
-          topCandidates: evaluation.topCandidates || [],
-          samples: (targetRes?.samples || []).map((s, idx) => ({
-            index: idx + 1,
-            state: s.state,
-            count: s.count,
-            expected: s.expected_count,
-            firstByteMs: s.first_byte_ms ?? null,
-            responseModel: s.response_model || null,
-            error: s.error || null,
-          })),
-        };
-        if (!wasCancelled && typeof this.stateStore?.saveJobDetail === "function") {
-          const detail = buildJobDetailRecord(job, evaluation, {
-            id: probe.id,
-            at: probe.at,
-            durationMs: probe.durationMs,
-            kind: "probe",
-            provider,
-            account: account || "",
-            model,
-            api: probe.api,
-            verdict: probe.verdict,
-            reason: probe.reason,
-          });
-          if (detail) this.stateStore.saveJobDetail(detail);
+          const res = await this.executeSingleProbeTarget(
+            {
+              model: t.model,
+              account: t.account,
+              api: api || cfg.detection.api || "auto",
+              headerPreset: resolvedHeaders.presetId,
+              customHeaders: effectiveCustomHeaders,
+              sharedChallenges,
+            },
+            { cfg, signal: abortController.signal, onProgress, kind: "compare" },
+          );
+          items.push(res);
+          this.runningTask.progress = i + 1;
+          this.emitUpdate("patrol_progress");
         }
-        this.saveProbeResult(probe);
-        finalProbe = probe;
-        return probe;
-      } catch (err) {
+
         const wasCancelled = abortController.signal.aborted;
-        const probe = {
-          id: `probe-${Date.now().toString(36)}`,
+        const firstBank = items.find((x) => x.bankBuiltAt || x.sdkVersion) || null;
+        const batch = {
+          id: `cmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: "compare",
           at: new Date().toISOString(),
           durationMs: Date.now() - startedAt,
-          provider,
-          account: account || "",
-          model,
-          api: api || "auto",
-          bankBuiltAt: null,
-          sdkVersion: null,
-          verdict: wasCancelled ? "cancelled" : "error",
-          prediction: null,
-          predictionName: null,
-          probability: null,
-          reason: wasCancelled ? "已手动取消本次单次校验" : err?.message || String(err),
-          topCandidates: [],
-          samples: [],
+          api: api || cfg.detection.api || "auto",
+          headerPreset: resolvedHeaders.presetId,
+          requestHeaders: resolvedHeaders.headers,
+          bankBuiltAt: firstBank?.bankBuiltAt || this.fpClient?.getBankStatus?.()?.builtAt || null,
+          sdkVersion: firstBank?.sdkVersion || this.fpClient?.getBankStatus?.()?.sdkVersion || null,
+          sharedChallenges: Array.isArray(sharedChallenges)
+            ? sharedChallenges.map((c, idx) => ({
+                index: idx + 1,
+                id: c.id || null,
+                prompt: c.prompt || "",
+                expected_count: c.expected_count,
+              }))
+            : [],
+          verdict: this.summarizeCompareVerdict(items, wasCancelled),
+          items,
         };
-        this.saveProbeResult(probe);
-        finalProbe = probe;
-        return probe;
+        this.saveProbeResult(batch);
+        return batch;
       } finally {
+        const wasCancelled = abortController.signal.aborted;
         this.runningTask = null;
-        if (finalProbe) {
-          const pct = Number.isFinite(finalProbe.probability) ? ` (${(finalProbe.probability * 100).toFixed(1)}%)` : "";
-          const map = {
-            ok: { level: "success", message: `单次校验完成：${model} → 指纹一致 ${finalProbe.prediction || ""}${pct}` },
-            degraded: { level: "warning", message: `单次校验完成：${model} → 疑似降智 ${finalProbe.prediction || ""}${pct}` },
-            uncertain: { level: "info", message: `单次校验完成：${model} → 置信度不足` },
-            cancelled: { level: "info", message: `已取消单次校验：${model}` },
-            error: { level: "error", message: `单次校验出错：${finalProbe.reason}` },
-          };
-          this.recordCompletion({ type: "probe_only", ...(map[finalProbe.verdict] || map.error) });
+        const okCount = items.filter((x) => x.verdict === "ok").length;
+        const degCount = items.filter((x) => x.verdict === "degraded").length;
+        const failCount = items.filter((x) => ["error", "auth_invalid", "route_drift", "cancelled"].includes(x.verdict)).length;
+        if (wasCancelled) {
+          this.recordCompletion({ type: "probe_only", level: "info", message: `已取消同题对比（已完成 ${okCount + degCount}/${targetList.length}）` });
+        } else {
+          this.recordCompletion({
+            type: "probe_only",
+            level: degCount > 0 || failCount > 0 ? "warning" : "success",
+            message: `同题对比完成（${items.length} 项）：一致 ${okCount} · 疑似降智 ${degCount}${failCount ? ` · 异常 ${failCount}` : ""}`,
+          });
         }
+        this.emitUpdate("probe_done");
+      }
+    });
+  }
+
+  async retryFailedProbeBatch({ batchId, skipHealthCheck = false }) {
+    return this.enqueue(async () => {
+      const hist = Array.isArray(this.stateStore.state.probeHistory) ? this.stateStore.state.probeHistory : [];
+      const foundIdx = hist.findIndex((p) => p && p.kind === "compare" && p.id === batchId);
+      const batch = foundIdx >= 0 ? hist[foundIdx] : this.lastProbeResult?.id === batchId ? this.lastProbeResult : null;
+      if (!batch || batch.kind !== "compare" || !Array.isArray(batch.items)) {
+        throw new Error("未找到对应的同题对比记录");
+      }
+
+      const retryableVerdicts = new Set(["error", "cancelled", "route_drift", "auth_invalid"]);
+      const failedIndices = [];
+      batch.items.forEach((it, idx) => {
+        if (retryableVerdicts.has(it?.verdict)) failedIndices.push(idx);
+      });
+      if (failedIndices.length === 0) {
+        throw new Error("该对比批次没有需要重试的失败项");
+      }
+
+      if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
+        const fpHealth = await this.fpClient.checkHealth();
+        if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
+      }
+
+      const cfg = this.configStore.get();
+      const sharedChallenges =
+        Array.isArray(batch.sharedChallenges) && batch.sharedChallenges.length > 0
+          ? batch.sharedChallenges.map((c) => ({
+              id: c.id || null,
+              prompt: c.prompt || "",
+              expected_count: c.expected_count,
+            }))
+          : null;
+      const customHeadersStr =
+        batch.headerPreset === "custom" && batch.requestHeaders && Object.keys(batch.requestHeaders).length > 0
+          ? JSON.stringify(batch.requestHeaders)
+          : "";
+
+      const abortController = new AbortController();
+      this.runningTask = {
+        type: "probe_only",
+        mode: "compare_retry",
+        startedAt: new Date().toISOString(),
+        total: failedIndices.length,
+        progress: 0,
+        current: null,
+        cancelling: false,
+        abortController,
+      };
+      this.emitUpdate("probe_start");
+
+      const onProgress = (progress) => {
+        if (this.runningTask) {
+          this.runningTask.sampleProgress = progress;
+          this.emitUpdate("sample_progress");
+        }
+      };
+
+      const nextItems = [...batch.items];
+      let retriedOk = 0;
+      try {
+        for (let step = 0; step < failedIndices.length; step++) {
+          if (abortController.signal.aborted || this.stopped) break;
+          const idx = failedIndices[step];
+          const prevItem = batch.items[idx];
+          const provider = prevItem.model.includes("/") ? prevItem.model.split("/")[0] : "";
+          this.runningTask.current = { provider, account: prevItem.account || "", model: prevItem.model };
+          this.runningTask.sampleProgress = null;
+          this.emitUpdate("patrol_progress");
+
+          const res = await this.executeSingleProbeTarget(
+            {
+              model: prevItem.model,
+              account: prevItem.account || "",
+              api: batch.api || prevItem.api || cfg.detection.api || "auto",
+              headerPreset: batch.headerPreset || "none",
+              customHeaders: customHeadersStr,
+              sharedChallenges,
+            },
+            { cfg, signal: abortController.signal, onProgress, kind: "compare" },
+          );
+          if (res.verdict !== "cancelled") {
+            nextItems[idx] = res;
+            if (res.verdict === "ok" || res.verdict === "degraded" || res.verdict === "uncertain") retriedOk++;
+          }
+          this.runningTask.progress = step + 1;
+          this.emitUpdate("patrol_progress");
+        }
+
+        const updatedBatch = {
+          ...batch,
+          at: new Date().toISOString(),
+          items: nextItems,
+          verdict: this.summarizeCompareVerdict(nextItems, abortController.signal.aborted),
+        };
+        if (foundIdx >= 0) {
+          this.stateStore.state.probeHistory[foundIdx] = updatedBatch;
+          this.stateStore.save();
+        }
+        if (this.lastProbeResult?.id === updatedBatch.id || !this.lastProbeResult) {
+          this.lastProbeResult = updatedBatch;
+        }
+        return updatedBatch;
+      } finally {
+        const wasCancelled = abortController.signal.aborted;
+        this.runningTask = null;
+        this.recordCompletion({
+          type: "probe_only",
+          level: wasCancelled ? "info" : retriedOk === failedIndices.length ? "success" : "warning",
+          message: wasCancelled
+            ? "已取消重测失败项"
+            : `已重测 ${failedIndices.length} 个失败项（成功恢复 ${retriedOk} 项）`,
+        });
         this.emitUpdate("probe_done");
       }
     });
@@ -1283,9 +1705,13 @@ export class GuardEngine extends EventEmitter {
 
   saveProbeResult(probe) {
     this.lastProbeResult = probe;
-    if (probe.verdict !== "cancelled") {
+    const shouldPersist =
+      probe.kind === "compare"
+        ? Array.isArray(probe.items) && probe.items.some((it) => it.verdict !== "cancelled")
+        : probe.verdict !== "cancelled";
+    if (shouldPersist) {
       const hist = Array.isArray(this.stateStore.state.probeHistory) ? this.stateStore.state.probeHistory : [];
-      this.stateStore.state.probeHistory = [probe, ...hist].slice(0, 10);
+      this.stateStore.state.probeHistory = [probe, ...hist.filter((p) => p?.id !== probe.id)].slice(0, 10);
       this.stateStore.save();
     }
   }
@@ -1382,6 +1808,14 @@ export class GuardEngine extends EventEmitter {
               : restoredCount > 0
                 ? `✅ 本轮 ${n} 个熔断账号已恢复（${restoredCount} 已启用）`
                 : `✅ 本轮 ${n} 个熔断账号已恢复`;
+        } else if (type === "auth_invalid") {
+          level = "critical";
+          title =
+            fusedCount === n
+              ? `🔑 本轮 ${n} 个账号掉线已停用`
+              : fusedCount > 0
+                ? `🔑 本轮 ${n} 个账号凭证失效（${fusedCount} 已停用）`
+                : `🔑 本轮 ${n} 个账号凭证失效（需重登）`;
         } else if (type === "check_error") {
           title = `⚠️ 本轮 ${n} 个账号巡检出错`;
         } else {
@@ -1707,6 +2141,127 @@ export class GuardEngine extends EventEmitter {
       return { status: "ok", evaluation };
     }
 
+    if (evaluation.verdict === "route_drift") {
+      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
+      const keepDegradedOnDisabled = Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+      if (keepDegradedOnDisabled) {
+        this.updateAccountState(key, item, {
+          lastCheckedAt: nowIso,
+          lastCheckError: evaluation.reason,
+          recheckDueAt: null,
+        });
+      } else {
+        this.updateAccountState(key, item, {
+          status: "route_drift",
+          lastCheckedAt: nowIso,
+          lastJobId: evaluation.jobId,
+          lastReason: evaluation.reason,
+          recheckDueAt: null,
+        });
+      }
+      this.stateStore.addEvent({
+        type: "check_route_drift",
+        level: "warning",
+        phase,
+        trigger,
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        jobId: evaluation.jobId,
+        title: `路由漂移（未命中目标通道，不熔断）：${item.account || item.model}`,
+        detail: evaluation.reason,
+      });
+      return { status: "route_drift", evaluation };
+    }
+
+    if (evaluation.verdict === "auth_invalid") {
+      this.cancelPendingRecheckKey(item.provider, item.account, item.model);
+      const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
+      const canAutoDisable =
+        !isDisabledAcc && allowFuse && cfg.fuse.enabled && Boolean(cfg.fuse.autoDisableAuthInvalid) && Boolean(item.account);
+      const fuseResult = canAutoDisable
+        ? await this.maybeFuseAccount(item, evaluation, { allowFuse: true, nowIso, reasonType: "auth_invalid" })
+        : {
+            action: isDisabledAcc ? "already_disabled" : "disabled",
+            shortSummary: isDisabledAcc ? "账号已处于停用状态" : "请前往 Magpie 重新登录",
+            summary: isDisabledAcc ? "该账号已处于停用状态" : "账号凭证已失效，请前往 Magpie 重新登录或更新密钥",
+          };
+
+      const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
+      const lastAuthAlertAt = prevState.lastAuthAlertAt ? Date.parse(prevState.lastAuthAlertAt) : 0;
+      const shouldAlert =
+        cfg.notifications.notifyOnAuthInvalid !== false &&
+        !isDisabledAcc &&
+        fuseResult.action !== "already_disabled" &&
+        (fuseResult.action === "fused" || Date.now() - lastAuthAlertAt >= cooldownMs);
+
+      let notifyResults = [];
+      if (shouldAlert) {
+        const alertTitle =
+          fuseResult.action === "fused"
+            ? "🔑 账号掉线已停用（需重登）"
+            : fuseResult.action === "protected_last_account"
+              ? "🔑 账号凭证失效（保底未停）"
+              : "🔑 账号凭证失效（需重登）";
+        notifyResults = await this.sendOrBufferNotification(
+          cfg,
+          {
+            type: "auth_invalid",
+            level: "critical",
+            at: nowIso,
+            provider: item.provider,
+            providerName: item.providerName,
+            account: item.account,
+            model: item.model,
+            fuseAction: fuseResult.action,
+            remainingActive: fuseResult.remainingActive,
+            shortAction: fuseResult.shortSummary || fuseResult.summary,
+            fuseSummary: fuseResult.summary,
+            jobId: evaluation.jobId,
+            title: alertTitle,
+            detail: evaluation.authError || evaluation.reason,
+          },
+          notifyBatchKey,
+        );
+      }
+
+      this.updateAccountState(key, item, {
+        status: "auth_invalid",
+        lastCheckedAt: nowIso,
+        lastPrediction: null,
+        lastProbability: null,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+        lastCheckError: evaluation.authError || evaluation.reason,
+        recheckDueAt: null,
+        lastAuthAlertAt: shouldAlert ? nowIso : prevState.lastAuthAlertAt || null,
+        lastFuseAction: fuseResult.action,
+        lastFuseSummary: fuseResult.summary,
+      });
+
+      this.stateStore.addEvent({
+        type: "auth_invalid",
+        level: "critical",
+        phase,
+        trigger,
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        jobId: evaluation.jobId,
+        fuseAction: fuseResult.action,
+        fuseSummary: fuseResult.summary,
+        notifyResults,
+        title:
+          fuseResult.action === "fused"
+            ? `账号凭证失效并已自动停用（需重登）：${item.account}`
+            : `账号凭证失效（需重新登录）：${item.account || item.model}`,
+        detail: `${evaluation.reason}；${fuseResult.summary}`,
+      });
+      return { status: "auth_invalid", evaluation, fuseResult, notifyResults };
+    }
+
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
       if (
         evaluation.verdict === "error" &&
@@ -1965,7 +2520,7 @@ export class GuardEngine extends EventEmitter {
     return { status: "degraded", evaluation, fuseResult, proxyRisk, notifyResults };
   }
 
-  async maybeFuseAccount(item, evaluation, { allowFuse = true, nowIso }) {
+  async maybeFuseAccount(item, evaluation, { allowFuse = true, nowIso, reasonType = "degraded" }) {
     const cfg = this.configStore.get();
     if (!allowFuse || !cfg.fuse.enabled) {
       return { action: "disabled", shortSummary: "仅告警（未开熔断）", summary: "自动熔断未开启（仅告警）" };
@@ -1997,8 +2552,9 @@ export class GuardEngine extends EventEmitter {
         };
       }
 
-      const recoveryMode = getFuseRecoveryMode(cfg);
-      const hours = recoveryMode === "timed" ? cfg.fuse.durationHours || 0 : 0;
+      const isAuthFuse = reasonType === "auth_invalid";
+      const recoveryMode = isAuthFuse ? "manual" : getFuseRecoveryMode(cfg);
+      const hours = !isAuthFuse && recoveryMode === "timed" ? cfg.fuse.durationHours || 0 : 0;
       let disableErr = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) await new Promise((r) => setTimeout(r, 300));
@@ -2013,21 +2569,27 @@ export class GuardEngine extends EventEmitter {
       if (disableErr) throw disableErr;
 
       const intervalH = cfg.cooldownRecheck?.intervalHours ?? 12;
-      const durationText =
-        recoveryMode === "timed"
+      const durationText = isAuthFuse
+        ? "凭证失效已停用，重新登录后手动恢复"
+        : recoveryMode === "timed"
           ? `停用 ${hours} 小时后直接恢复`
           : recoveryMode === "recheck_auto"
             ? `已停用，每 ${intervalH}h 复测恢复后自动回池`
             : recoveryMode === "recheck_notify"
               ? `已停用，每 ${intervalH}h 复测恢复后通知`
               : "停用直到手动恢复";
-      const shortAction = hours > 0 ? `已停 ${hours}h · 剩 ${enabledOthers.length} 个可用` : `已停用 · 剩 ${enabledOthers.length} 个可用`;
+      const shortAction = isAuthFuse
+        ? `已停用（需重登）· 剩 ${enabledOthers.length} 个可用`
+        : hours > 0
+          ? `已停 ${hours}h · 剩 ${enabledOthers.length} 个可用`
+          : `已停用 · 剩 ${enabledOthers.length} 个可用`;
       this.stateStore.state.fusedAccounts[this.resolveFuseKey(item.provider, targetAcc.user)] = {
         provider: item.provider,
         providerName: pInfo.name,
         agent: pInfo.agent,
         account: targetAcc.user,
         model: item.model,
+        reasonType,
         fusedAt: nowIso,
         durationHours: hours,
         prediction: evaluation.prediction,
@@ -2101,6 +2663,7 @@ export class GuardEngine extends EventEmitter {
         st.recheckDueAt = null;
         st.consecutiveDegraded = 0;
         st.lastAlertAt = null;
+        st.lastAuthAlertAt = null;
         st.lastFuseAction = null;
         st.lastFuseSummary = null;
         this.stateStore.state.accountStates[k] = st;
@@ -2197,6 +2760,7 @@ export class GuardEngine extends EventEmitter {
       running: this.runningTask
         ? {
             type: this.runningTask.type,
+            mode: this.runningTask.mode || null,
             startedAt: this.runningTask.startedAt,
             total: this.runningTask.total,
             progress: this.runningTask.progress,

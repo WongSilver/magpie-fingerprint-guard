@@ -211,6 +211,12 @@ export function buildNotificationContent(event) {
           const modelPart = commonExpected ? `→ **${it.prediction}**` : `${expected} → **${it.prediction}**`;
           lines.push(`${modelPart} (${pct})${!commonAction && act ? ` · ${act}` : ""}`);
         }
+      } else if (event.type === "auth_invalid") {
+        const detailSnippet = clipText(it.detail || "", 48);
+        const suffixParts = [];
+        if (!commonAction && act) suffixParts.push(act);
+        if (detailSnippet) suffixParts.push(detailSnippet);
+        lines.push(`${idx + 1}. ${who}${suffixParts.length ? ` · ${suffixParts.join(" · ")}` : ""}`);
       } else {
         const reason = clipText(it.shortAction || it.detail || "采样失败", 42);
         lines.push(`${idx + 1}. **${who}**`);
@@ -261,6 +267,9 @@ export function buildNotificationContent(event) {
   if (event.shortAction) lines.push(`**处置**：${clipText(event.shortAction, 90)}`);
   else if (event.fuseSummary) lines.push(`**处置**：${clipText(event.fuseSummary, 90)}`);
   else if (event.detail) lines.push(`**说明**：${clipText(event.detail, 90)}`);
+  if (event.type === "auth_invalid" && event.detail && (event.shortAction || event.fuseSummary)) {
+    lines.push(`**原因**：${clipText(event.detail, 76)}`);
+  }
 
   if (event.proxyRiskHint) lines.push(`**风控**：${event.proxyRiskHint}`);
   lines.push(`**时间**：${timeStr}`);

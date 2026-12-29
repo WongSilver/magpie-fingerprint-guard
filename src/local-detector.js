@@ -11,6 +11,7 @@ import {
   requestSample,
 } from "../vendor/lmfpd-sdk/index.js";
 import { getDataDir, stripProviderPrefix } from "./config.js";
+import { resolveRequestHeaders } from "./headers.js";
 
 export const SDK_VERSION = "0.4.0";
 export const BANK_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -39,6 +40,27 @@ function raceWithSignal(promise, signal) {
       },
     );
   });
+}
+
+export function checkProvenanceMismatch(requestedModel, respProvider, respModel) {
+  const reqFull = String(requestedModel || "").trim().toLowerCase();
+  if (!reqFull) return false;
+  const sep = reqFull.indexOf("/");
+  const expectedProv = sep > 0 ? reqFull.slice(0, sep) : "";
+  const expectedBare = sep >= 0 ? reqFull.slice(sep + 1) : reqFull;
+
+  const provLow = String(respProvider || "").trim().toLowerCase();
+  if (expectedProv && provLow && provLow !== expectedProv) return true;
+
+  const modelLow = String(respModel || "").trim().toLowerCase();
+  if (modelLow) {
+    const mSep = modelLow.indexOf("/");
+    const respModelProv = mSep > 0 ? modelLow.slice(0, mSep) : "";
+    const respModelBare = mSep >= 0 ? modelLow.slice(mSep + 1) : modelLow;
+    if (expectedProv && respModelProv && respModelProv !== expectedProv) return true;
+    if (respModelBare !== expectedBare) return true;
+  }
+  return false;
 }
 
 export function isNonRetryableSampleError(error) {
@@ -309,7 +331,7 @@ class ScopedGatewayProxy {
     }
   }
 
-  registerRoute({ model, account, session, api, signal }) {
+  registerRoute({ model, account, session, api, extraHeaders, signal }) {
     const token = `fg-${crypto.randomBytes(18).toString("hex")}`;
     const entry = {
       token,
@@ -317,8 +339,9 @@ class ScopedGatewayProxy {
       account: account || "",
       session,
       api,
+      extraHeaders: extraHeaders && typeof extraHeaders === "object" ? { ...extraHeaders } : {},
       signal,
-      provenance: { session, requestedModel: model, provider: undefined, model: undefined, mismatch: false },
+      provenance: { session, requestedModel: model, provider: undefined, model: undefined, account: undefined, mismatch: false },
     };
     this.routes.set(token, entry);
     return entry;
@@ -383,6 +406,7 @@ class ScopedGatewayProxy {
 
     const { url: gwUrl, apiKey: gwKey } = this.getGatewayInfo();
     const outHeaders = {
+      ...(entry.extraHeaders || {}),
       "Content-Type": String(req.headers["content-type"] || "application/json"),
       Accept: String(req.headers.accept || "text/event-stream"),
       "X-Magpie-Session": entry.session,
@@ -422,23 +446,12 @@ class ScopedGatewayProxy {
 
       const respProvider = decodeHeaderValue(upstreamRes.headers.get("x-magpie-provider"));
       const respModel = decodeHeaderValue(upstreamRes.headers.get("x-magpie-model"));
+      const respAccount = decodeHeaderValue(upstreamRes.headers.get("x-magpie-account"));
       if (respProvider) entry.provenance.provider = respProvider;
-      if (respModel) {
-        entry.provenance.model = respModel;
-        const expModelLow = entry.model.toLowerCase();
-        const expectedProv = expModelLow.includes("/") ? expModelLow.split("/")[0] : "";
-        const expectedBare = stripProviderPrefix(expModelLow);
-        const respModelLow = respModel.trim().toLowerCase();
-        const respProvLow = (respProvider || "").trim().toLowerCase();
-        const fullFromHeaders = respProvLow && !respModelLow.includes("/") ? `${respProvLow}/${respModelLow}` : respModelLow;
-        if (
-          respModelLow !== expModelLow &&
-          respModelLow !== expectedBare &&
-          fullFromHeaders !== expModelLow &&
-          !(expectedProv && respProvLow && expectedProv === respProvLow && respModelLow === expectedBare)
-        ) {
-          entry.provenance.mismatch = true;
-        }
+      if (respModel) entry.provenance.model = respModel;
+      if (respAccount) entry.provenance.account = respAccount;
+      if (checkProvenanceMismatch(entry.model, respProvider, respModel)) {
+        entry.provenance.mismatch = true;
       }
 
       const ct = upstreamRes.headers.get("content-type");
@@ -1071,18 +1084,25 @@ export class LocalFingerprintDetector {
       const routeData = await res.json();
       provenance.route = routeData;
       const route = routeData?.route ?? routeData;
+      if (typeof route?.provider === "string" && route.provider) {
+        provenance.provider ??= route.provider;
+      }
       if (typeof route?.model === "string" && route.model) {
         provenance.model ??= route.model;
-        const routeModelLow = route.model.trim().toLowerCase();
-        const reqFullLow = provenance.requestedModel.toLowerCase();
-        const reqBareLow = stripProviderPrefix(reqFullLow);
-        if (routeModelLow !== reqFullLow && routeModelLow !== reqBareLow) {
-          provenance.mismatch = true;
-        }
+      }
+      if (typeof route?.account === "string" && route.account) {
+        provenance.account ??= route.account;
+      }
+      if (checkProvenanceMismatch(provenance.requestedModel, route?.provider || provenance.provider, route?.model || provenance.model)) {
+        provenance.mismatch = true;
       }
     } catch {
       // best-effort
     }
+  }
+
+  generateSharedChallenges(count = 3) {
+    return this.generateChallenges(count);
   }
 
   async runSingleDetection(
@@ -1096,9 +1116,15 @@ export class LocalFingerprintDetector {
       sampleParallel = 1,
       deadlineSeconds = 300,
       retryOnError = 1,
+      headerPreset = "none",
+      customHeaders = "",
+      challenges: presetChallenges = null,
     },
     { signal, sampleRetryDelayMs = 5000, onProgress } = {},
   ) {
+    const resolvedHeaders = resolveRequestHeaders({ headerPreset, customHeaders });
+    if (resolvedHeaders.error) throw new Error(resolvedHeaders.error);
+
     const detector = await this.ensureDetector();
     const proxyPort = await this.proxy.ensureStarted();
 
@@ -1112,7 +1138,8 @@ export class LocalFingerprintDetector {
     }
 
     const resolvedApi = chooseApi(api, modelInfo);
-    const challenges = this.generateChallenges(3);
+    const lockedChallenges = Array.isArray(presetChallenges) && presetChallenges.length > 0;
+    const challenges = lockedChallenges ? presetChallenges.map((c) => ({ ...c })) : this.generateChallenges(3);
     const usedLengths = challenges.map((c) => c.expected_count).filter(Number.isFinite);
     const jobId = `fg-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
@@ -1181,16 +1208,18 @@ export class LocalFingerprintDetector {
           return;
         }
         if (attempt > 0) {
-          // Regenerate a fresh challenge on retry so an upstream content-filter/refusal on one prompt doesn't repeat.
-          try {
-            const fresh = this.generateChallenges(1, usedLengths)?.[0];
-            if (fresh?.prompt) {
-              ch = fresh;
-              challenges[idx] = fresh;
-              if (Number.isFinite(fresh.expected_count)) usedLengths.push(fresh.expected_count);
+          // Regenerate a fresh challenge on retry unless shared challenges are locked for apples-to-apples comparison.
+          if (!lockedChallenges) {
+            try {
+              const fresh = this.generateChallenges(1, usedLengths)?.[0];
+              if (fresh?.prompt) {
+                ch = fresh;
+                challenges[idx] = fresh;
+                if (Number.isFinite(fresh.expected_count)) usedLengths.push(fresh.expected_count);
+              }
+            } catch {
+              // keep existing challenge if custom generator doesn't accept usedLengths
             }
-          } catch {
-            // keep existing challenge if custom generator doesn't accept usedLengths
           }
           emitProgress(idx + 1, attempt + 1, "retrying");
           try {
@@ -1212,7 +1241,14 @@ export class LocalFingerprintDetector {
 
         emitProgress(idx + 1, attempt + 1, "sampling");
         const session = `fp-guard-${crypto.randomUUID()}`;
-        const routeEntry = this.proxy.registerRoute({ model, account, session, api: resolvedApi, signal: combinedSignal });
+        const routeEntry = this.proxy.registerRoute({
+          model,
+          account,
+          session,
+          api: resolvedApi,
+          extraHeaders: resolvedHeaders.headers,
+          signal: combinedSignal,
+        });
         const remainSec = Math.max(10, Math.min(120, Math.floor((deadlineMs - Date.now()) / 1000)));
         try {
           const sample = await raceWithSignal(
@@ -1305,6 +1341,13 @@ export class LocalFingerprintDetector {
     const scoreable = samples.filter((s) => s.state === "complete" || (!strict && s.state === "truncated"));
     const strictInvalid = Boolean(strict) && (samples.length !== 3 || samples.some((s) => s.state !== "complete"));
 
+    const driftedProv = provenanceList.find((p) => p?.mismatch) || null;
+    const driftedRoute = driftedProv
+      ? driftedProv.provider && driftedProv.model && !String(driftedProv.model).includes("/")
+        ? `${driftedProv.provider}/${driftedProv.model}`
+        : driftedProv.model || driftedProv.provider || "unknown"
+      : "";
+
     let analysis = null;
     let targetError = null;
     if (!cancelled && !timedOut && !mismatch && !strictInvalid && scoreable.length > 0) {
@@ -1314,7 +1357,7 @@ export class LocalFingerprintDetector {
       );
     } else if (cancelled) targetError = "检测已取消";
     else if (timedOut) targetError = "检测超过设定时限";
-    else if (mismatch) targetError = "网关返回模型与请求目标不一致，未纳入评分";
+    else if (mismatch) targetError = `路由漂移：请求 ${model} 实际路由至 ${driftedRoute}，未纳入评分`;
     else if (strictInvalid) targetError = "严格模式要求 3 条样本全部完整无截断";
 
     const targetState = cancelled
@@ -1328,11 +1371,15 @@ export class LocalFingerprintDetector {
       createdAt,
       finishedAt: new Date().toISOString(),
       state: targetState,
+      headerPreset: resolvedHeaders.presetId,
+      requestHeaders: resolvedHeaders.headers,
       bank: { builtAt: this.bankStatus.builtAt || detector.builtAt || null, sdk: SDK_VERSION },
       results: [{
         id: `target-1-${jobId}`,
         target: account ? { model, account } : { model },
         api: resolvedApi,
+        headerPreset: resolvedHeaders.presetId,
+        requestHeaders: resolvedHeaders.headers,
         state: targetState,
         challenges,
         samples,

@@ -18,6 +18,7 @@
     fmtIntervalHuman,
     isAccountQuotaExhausted,
     getVerdictMeta,
+    downloadJsonFile,
     getSampleStateMeta,
     renderTopCandidatesBars,
     formatWindowLabel,
@@ -59,6 +60,7 @@
   let eventsVisibleLimit = 40;
   let selectedProbeId = "";
   let probePrefsLoaded = false;
+  let compareQueue = [];
   let isDraggingAccounts = false;
   let pendingAccountsRender = false;
   let maskReqSeq = 0;
@@ -126,10 +128,261 @@
           model: $("#probe-model")?.value || "",
           account: $("#probe-account")?.value || "",
           api: $("#probe-api")?.value || "auto",
+          headerPreset: $("#probe-header-preset")?.value || "inherit",
+          customHeaders: $("#probe-custom-headers")?.value || "",
         }),
       );
     } catch {
       // ignore storage restrictions
+    }
+  }
+
+  function getHeaderPresets() {
+    return Array.isArray(state.catalog?.headerPresets) ? state.catalog.headerPresets : [];
+  }
+
+  function formatHeaderPresetName(id) {
+    const map = {
+      inherit: tr("跟随策略", "Inherit policy"),
+      none: tr("默认", "Default"),
+      "codex-cli": "Codex CLI",
+      opencode: "OpenCode",
+      cline: "Cline",
+      "roo-code": "Roo Code",
+      custom: tr("自定义", "Custom"),
+    };
+    return map[id] || id || tr("默认", "Default");
+  }
+
+  function formatHeadersPreviewText(presetId) {
+    if (!presetId || presetId === "none" || presetId === "custom" || presetId === "inherit") return "";
+    const p = getHeaderPresets().find((x) => x.id === presetId);
+    if (!p?.headers) return "";
+    return Object.entries(p.headers)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(" · ");
+  }
+
+  function syncProbeHeaderUi() {
+    const preset = $("#probe-header-preset")?.value || "inherit";
+    $("#probe-custom-headers-wrap")?.classList.toggle("hidden", preset !== "custom");
+    const previewEl = $("#probe-header-preview");
+    if (!previewEl) return;
+    let effective = preset;
+    if (preset === "inherit") effective = state.config?.detection?.headerPreset || "none";
+    const preview = formatHeadersPreviewText(effective);
+    if (preview) {
+      previewEl.textContent =
+        preset === "inherit"
+          ? tr(`当前跟随策略 (${formatHeaderPresetName(effective)})：${preview}`, `Inheriting policy (${formatHeaderPresetName(effective)}): ${preview}`)
+          : preview;
+      previewEl.classList.remove("hidden");
+    } else if (preset === "inherit" && effective === "custom") {
+      previewEl.textContent = tr("当前跟随策略：自定义请求头", "Inheriting policy: Custom headers");
+      previewEl.classList.remove("hidden");
+    } else {
+      previewEl.textContent = "";
+      previewEl.classList.add("hidden");
+    }
+  }
+
+  function sanitizeFilenameSlug(str) {
+    return String(str || "probe")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "probe";
+  }
+
+  function fmtExportStamp(iso) {
+    const d = new Date(iso || Date.now());
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+
+  function buildSingleEvidencePayload(job) {
+    const masked = isMaskEnabled();
+    const acc = job.account ? (masked ? maskAccount(job.account) : job.account) : "";
+    const actAcc = job.actualAccount ? (masked ? maskAccount(job.actualAccount) : job.actualAccount) : null;
+    return {
+      schemaVersion: "magpie-fingerprint-guard/evidence-v1",
+      exportedAt: new Date().toISOString(),
+      pluginVersion: state.version,
+      accountsMasked: masked,
+      referenceBank: {
+        sdkVersion: job.sdkVersion || state.runtime?.bankStatus?.sdkVersion || "0.4.0",
+        builtAt: job.bankBuiltAt || state.runtime?.bankStatus?.builtAt || null,
+      },
+      check: {
+        id: job.id || "",
+        kind: job.kind || "probe",
+        startedAt: job.startedAt || null,
+        finishedAt: job.at || null,
+        durationMs: job.durationMs ?? null,
+        provider: job.provider || "",
+        account: acc,
+        expectedModel: job.model || "",
+        api: job.api || "auto",
+        headerPreset: job.headerPreset || "none",
+        requestHeaders: job.requestHeaders || {},
+        actualProvider: job.actualProvider || null,
+        actualModel: job.actualModel || null,
+        actualAccount: actAcc,
+        provenanceMismatch: Boolean(job.provenanceMismatch),
+        verdict: job.verdict || "error",
+        prediction: job.prediction || null,
+        predictionName: job.predictionName || null,
+        probability: job.probability ?? null,
+        reason: masked ? maskText(job.reason || "") : job.reason || "",
+        topCandidates: Array.isArray(job.topCandidates) ? job.topCandidates : [],
+        samples: Array.isArray(job.samples) ? job.samples : [],
+      },
+    };
+  }
+
+  function buildSingleSummaryText(job) {
+    const v = getVerdictMeta(job.verdict);
+    const acc = job.account ? maskAccount(job.account) : tr("自动路由", "Auto route");
+    const lines = [
+      `[${tr("指纹哨兵检测证据", "Fingerprint Guard Evidence")}] ${job.model || "-"} (${acc})`,
+      `${tr("结论", "Verdict")}: ${v.text}${job.prediction ? ` → ${job.predictionName || job.prediction} (${fmtPct(job.probability)})` : ""}`,
+      `${tr("协议/请求头", "Protocol/Headers")}: ${job.api || "auto"} · ${formatHeaderPresetName(job.headerPreset || "none")}`,
+    ];
+    if (job.provenanceMismatch) {
+      lines.push(`${tr("实际路由", "Actual route")}: ${[job.actualProvider, job.actualModel].filter(Boolean).join("/") || "-"}`);
+    }
+    if (job.reason) lines.push(`${tr("说明", "Detail")}: ${maskText(tx(job.reason))}`);
+    if (job.bankBuiltAt) lines.push(`${tr("指纹库", "Reference bank")}: lmfpd-sdk v${job.sdkVersion || "0.4.0"} (${fmtShortDate(job.bankBuiltAt)})`);
+    lines.push(`${tr("时间", "Time")}: ${fmtTime(job.at)}`);
+    return lines.join("\n");
+  }
+
+  function buildCompareSummaryText(batch) {
+    const lines = [
+      `[${tr("指纹哨兵同题对比", "Fingerprint Guard Shared Compare")}] ${batch.items?.length || 0} ${tr("项", "targets")} · ${batch.api || "auto"} · ${formatHeaderPresetName(batch.headerPreset || "none")}`,
+    ];
+    (batch.items || []).forEach((it, idx) => {
+      const v = getVerdictMeta(it.verdict);
+      const who = it.account ? `${it.model} (${maskAccount(it.account)})` : it.model;
+      const pred = it.prediction ? ` → ${it.predictionName || it.prediction} (${fmtPct(it.probability)})` : "";
+      const extra = it.provenanceMismatch ? ` [${tr("路由漂移", "drift")}→${[it.actualProvider, it.actualModel].filter(Boolean).join("/")}]` : "";
+      lines.push(`${idx + 1}. ${who} | ${v.text}${pred}${extra}`);
+    });
+    if (batch.bankBuiltAt) lines.push(`${tr("指纹库", "Reference bank")}: lmfpd-sdk v${batch.sdkVersion || "0.4.0"} (${fmtShortDate(batch.bankBuiltAt)})`);
+    lines.push(`${tr("时间", "Time")}: ${fmtTime(batch.at)}`);
+    return lines.join("\n");
+  }
+
+  async function fetchJobDetailCached(jobId) {
+    if (!jobId) return null;
+    if (jobDetailCache.has(jobId)) return jobDetailCache.get(jobId);
+    try {
+      const res = await api(`jobs/${encodeURIComponent(jobId)}`);
+      if (res?.job) {
+        if (jobDetailCache.size >= MAX_JOB_DETAIL_CACHE) {
+          const oldest = jobDetailCache.keys().next().value;
+          if (oldest) jobDetailCache.delete(oldest);
+        }
+        jobDetailCache.set(jobId, res.job);
+        return res.job;
+      }
+    } catch {
+      // fall back to summary data
+    }
+    return null;
+  }
+
+  async function exportSingleEvidenceByJobOrId(jobOrSummary) {
+    let full = jobOrSummary;
+    if (jobOrSummary?.id && (!Array.isArray(jobOrSummary.samples) || !jobOrSummary.samples.some((s) => s?.prompt || s?.rawText))) {
+      const loaded = await fetchJobDetailCached(jobOrSummary.id);
+      if (loaded) full = loaded;
+    }
+    const payload = buildSingleEvidencePayload(full);
+    const filename = `fingerprint-evidence-${sanitizeFilenameSlug(full.model)}-${fmtExportStamp(full.at)}.json`;
+    downloadJsonFile(filename, payload);
+    showToast(tr(`已导出证据 JSON：${filename}`, `Exported evidence JSON: ${filename}`), "ok");
+  }
+
+  async function exportCompareEvidence(batch) {
+    const masked = isMaskEnabled();
+    const detailedItems = await Promise.all(
+      (batch.items || []).map(async (it) => {
+        const full = it?.id && it.verdict !== "cancelled" ? await fetchJobDetailCached(it.id) : null;
+        const src = full || it;
+        return {
+          id: src.id || "",
+          provider: src.provider || "",
+          account: src.account ? (masked ? maskAccount(src.account) : src.account) : "",
+          expectedModel: src.model || "",
+          api: src.api || batch.api || "auto",
+          actualProvider: src.actualProvider || null,
+          actualModel: src.actualModel || null,
+          actualAccount: src.actualAccount ? (masked ? maskAccount(src.actualAccount) : src.actualAccount) : null,
+          provenanceMismatch: Boolean(src.provenanceMismatch),
+          verdict: src.verdict || "error",
+          prediction: src.prediction || null,
+          predictionName: src.predictionName || null,
+          probability: src.probability ?? null,
+          durationMs: src.durationMs ?? null,
+          reason: masked ? maskText(src.reason || "") : src.reason || "",
+          topCandidates: Array.isArray(src.topCandidates) ? src.topCandidates : [],
+          samples: Array.isArray(src.samples) ? src.samples : [],
+        };
+      }),
+    );
+    const payload = {
+      schemaVersion: "magpie-fingerprint-guard/compare-evidence-v1",
+      exportedAt: new Date().toISOString(),
+      pluginVersion: state.version,
+      accountsMasked: masked,
+      batchId: batch.id,
+      finishedAt: batch.at,
+      durationMs: batch.durationMs ?? null,
+      api: batch.api || "auto",
+      headerPreset: batch.headerPreset || "none",
+      requestHeaders: batch.requestHeaders || {},
+      referenceBank: {
+        sdkVersion: batch.sdkVersion || state.runtime?.bankStatus?.sdkVersion || "0.4.0",
+        builtAt: batch.bankBuiltAt || state.runtime?.bankStatus?.builtAt || null,
+      },
+      sharedChallenges: Array.isArray(batch.sharedChallenges) ? batch.sharedChallenges : [],
+      results: detailedItems,
+    };
+    const filename = `fingerprint-compare-${detailedItems.length}targets-${fmtExportStamp(batch.at)}.json`;
+    downloadJsonFile(filename, payload);
+    showToast(tr(`已导出对比证据 JSON：${filename}`, `Exported compare evidence JSON: ${filename}`), "ok");
+  }
+
+  function renderCompareBar() {
+    const bar = $("#probe-compare-bar");
+    const runBtn = $("#btn-run-probe");
+    if (bar) {
+      if (compareQueue.length === 0) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+      } else {
+        bar.classList.remove("hidden");
+        const chipsHtml = compareQueue
+          .map((t, idx) => {
+            const label = t.account ? `${t.model} · ${maskAccount(t.account)}` : `${t.model} · ${tr("自动路由", "Auto")}`;
+            return `<span class="compare-chip"><span class="mono">${esc(label)}</span><button type="button" class="compare-chip-remove" data-compare-remove="${idx}" aria-label="${esc(tr("移除", "Remove"))}">×</button></span>`;
+          })
+          .join("");
+        bar.innerHTML = `
+          <div class="compare-bar-head">
+            <span class="muted small">${esc(tr(`同题对比列表 (${compareQueue.length}/8 · 共用同一组 3 道题)`, `Shared compare queue (${compareQueue.length}/8 · same 3 challenges)`))}</span>
+            <button type="button" class="btn ghost small" data-compare-clear="1">${esc(tr("清空列表", "Clear list"))}</button>
+          </div>
+          <div class="compare-chips">${chipsHtml}</div>
+        `;
+      }
+    }
+    const running = state.runtime?.running;
+    if (runBtn && runBtn.dataset.busy !== "1" && running?.type !== "probe_only") {
+      runBtn.textContent =
+        compareQueue.length >= 2
+          ? tr(`开始同题对比 (${compareQueue.length})`, `Run Compare (${compareQueue.length})`)
+          : tr("开始校验", "Run Probe");
     }
   }
 
@@ -493,9 +746,13 @@
               if (state.runtime.running?.type === "probe_only") updateProbeLiveInPlace();
             } else if (msg.reason === "patrol_progress" && prevRunning && nowRunning) {
               renderStatusTray();
-              renderKpis();
-              renderAccounts();
-              renderEvents();
+              if (state.runtime.running?.type === "probe_only") {
+                renderProbe();
+              } else {
+                renderKpis();
+                renderAccounts();
+                renderEvents();
+              }
             } else if (msg.reason === "bank_updated") {
               renderHealth();
               renderEvents();
@@ -837,6 +1094,8 @@
       if (sum.ok) parts.push(tr(`正常 ${sum.ok}`, `OK ${sum.ok}`));
       if (sum.suspect) parts.push(tr(`疑似 ${sum.suspect}`, `Suspect ${sum.suspect}`));
       if (sum.degraded) parts.push(tr(`降智 ${sum.degraded}`, `Degraded ${sum.degraded}`));
+      if (sum.authInvalid) parts.push(tr(`失效 ${sum.authInvalid}`, `Auth ${sum.authInvalid}`));
+      if (sum.routeDrift) parts.push(tr(`漂移 ${sum.routeDrift}`, `Drift ${sum.routeDrift}`));
       if (sum.uncertain) parts.push(tr(`存疑 ${sum.uncertain}`, `Uncertain ${sum.uncertain}`));
       if (sum.skippedQuota) parts.push(tr(`跳过 ${sum.skippedQuota}`, `Skipped ${sum.skippedQuota}`));
       if (sum.error) parts.push(tr(`出错 ${sum.error}`, `Err ${sum.error}`));
@@ -984,14 +1243,24 @@
           primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
         } else if (isFusedByGuard) {
           category = "issues";
-          const detailTag = latest?.status === "error" ? tr("采样出错", "error") : degradedDetail;
+          const detailTag =
+            fuseInfo?.reasonType === "auth_invalid" || latest?.status === "auth_invalid"
+              ? tr("凭证失效 · 需重登", "Auth invalid · Re-login")
+              : latest?.status === "error"
+                ? tr("采样出错", "error")
+                : degradedDetail;
           primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
         } else if (!acc.enabled) {
           category = "paused";
           if (isManualRecovered) {
             primaryBadge = `<span class="badge ok">${esc(tr("已暂停 · 已恢复", "Paused · Recovered"))} ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+          } else if (latest?.status === "auth_invalid") {
+            category = "issues";
+            primaryBadge = `<span class="badge bad">${esc(tr("已暂停 · 凭证失效", "Paused · Auth invalid"))}</span>`;
           } else if (latest?.status === "degraded") {
             primaryBadge = `<span class="badge bad">${esc(tr("已暂停", "Paused"))} · ${esc(degradedDetail)}</span>`;
+          } else if (latest?.status === "route_drift") {
+            primaryBadge = `<span class="badge warn">${esc(tr("已暂停 · 路由漂移", "Paused · Route drift"))}</span>`;
           } else if (latest?.status === "error" || latest?.status === "uncertain") {
             const errTag = latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain");
             primaryBadge = `<span class="badge warn">${esc(tr("已暂停", "Paused"))} · ${esc(errTag)}</span>`;
@@ -1010,6 +1279,12 @@
         } else if (latest.status === "suspect") {
           category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+        } else if (latest.status === "auth_invalid") {
+          category = "issues";
+          primaryBadge = `<span class="badge bad">${esc(tr("凭证失效 · 需重登", "Auth invalid · Re-login"))}</span>`;
+        } else if (latest.status === "route_drift") {
+          category = "issues";
+          primaryBadge = `<span class="badge warn">${esc(tr("启用中 · 路由漂移", "Active · Route drift"))}</span>`;
         } else if (latest.status === "degraded") {
           category = "issues";
           const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
@@ -1066,7 +1341,12 @@
           metrics.push(`<span>${esc(tr(`自动恢复：${fmtTime(acc.offUntil)}`, `Auto-resume: ${fmtTime(acc.offUntil)}`))}</span>`);
         }
 
-        const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
+        const showNote =
+          latest?.lastReason &&
+          (latest.status === "error" ||
+            latest.status === "uncertain" ||
+            latest.status === "auth_invalid" ||
+            latest.status === "route_drift");
 
         const fpReady = state.health?.detector?.ok !== false;
         const checkTip = !fpReady
@@ -1138,6 +1418,12 @@
       } else if (latest.status === "degraded") {
         category = "issues";
         badge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+      } else if (latest.status === "auth_invalid") {
+        category = "issues";
+        badge = `<span class="badge bad">${esc(tr("凭证失效", "Auth invalid"))}</span>`;
+      } else if (latest.status === "route_drift") {
+        category = "issues";
+        badge = `<span class="badge warn">${esc(tr("路由漂移", "Route drift"))}</span>`;
       } else {
         category = "issues";
         badge = `<span class="badge warn">${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
@@ -1152,7 +1438,12 @@
             : `<span>${esc(checkLabel)}</span>`,
         );
       }
-      const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
+      const showNote =
+        latest?.lastReason &&
+        (latest.status === "error" ||
+          latest.status === "uncertain" ||
+          latest.status === "auth_invalid" ||
+          latest.status === "route_drift");
 
       entries.push({
         key: `api::${r.provider}::${String(r.model).toLowerCase()}`,
@@ -1273,6 +1564,7 @@
     $("#cfg-cooldown-hours").value = cfg.cooldownRecheck?.intervalHours ?? 12;
     $("#cfg-fuse-min-active").value = cfg.fuse.minActiveAccounts;
     $("#cfg-alert-cooldown").value = cfg.fuse.alertCooldownMinutes;
+    if ($("#cfg-fuse-auth-invalid")) $("#cfg-fuse-auth-invalid").checked = Boolean(cfg.fuse.autoDisableAuthInvalid);
 
     $("#cfg-speed-enabled").checked = cfg.speedWatch?.enabled !== false;
     $("#cfg-speed-interval").value = cfg.speedWatch?.intervalMinutes ?? 20;
@@ -1292,7 +1584,10 @@
     $("#cfg-sample-parallel").value = cfg.detection.sampleParallel;
     $("#cfg-retry-on-error").value = cfg.detection.retryOnError ?? 1;
     $("#cfg-api").value = cfg.detection.api === "anthropic" ? "messages" : cfg.detection.api || "auto";
+    if ($("#cfg-header-preset")) $("#cfg-header-preset").value = cfg.detection.headerPreset || "none";
+    if ($("#cfg-custom-headers")) $("#cfg-custom-headers").value = cfg.detection.customHeaders || "";
     syncPolicyVisualStates();
+    syncProbeHeaderUi();
   }
 
   function applyPolicyPreset(presetId) {
@@ -1422,6 +1717,14 @@
         : tr("已关闭", "Off");
     }
 
+    const hdrPreset = $("#cfg-header-preset")?.value || "none";
+    $("#field-cfg-custom-headers")?.classList.toggle("hidden", hdrPreset !== "custom");
+    const hdrHint = $("#cfg-header-preset-hint");
+    if (hdrHint) {
+      const preview = formatHeadersPreviewText(hdrPreset);
+      hdrHint.textContent = preview || tr("还原特定客户端流量，排查中转站按 UA 区别对待", "Emulates client headers to catch UA-based model substitution");
+    }
+
     $$(".preset-btn[data-policy-preset]").forEach((btn) => {
       const p = POLICY_PRESETS[btn.dataset.policyPreset];
       if (!p) return;
@@ -1513,6 +1816,7 @@
     const n = state.config?.notifications;
     if (!n) return;
     $("#cfg-notify-degraded").checked = n.notifyOnDegraded !== false;
+    if ($("#cfg-notify-auth-invalid")) $("#cfg-notify-auth-invalid").checked = n.notifyOnAuthInvalid !== false;
     $("#cfg-notify-suspect").checked = n.notifyOnSuspect;
     $("#cfg-notify-fp").checked = n.notifyOnFalsePositive;
     $("#cfg-notify-error").checked = n.notifyOnError;
@@ -1712,11 +2016,14 @@
     if (!probePrefsLoaded) {
       probePrefsLoaded = true;
       if (prefs?.api && $("#probe-api")) $("#probe-api").value = prefs.api;
+      if (prefs?.headerPreset && $("#probe-header-preset")) $("#probe-header-preset").value = prefs.headerPreset;
+      if (prefs?.customHeaders && $("#probe-custom-headers")) $("#probe-custom-headers").value = prefs.customHeaders;
     }
     const prevVal = select.value || prefs?.model || "";
     const sorted = renderModelOptions(select);
     if (sorted.length === 0) {
       renderProbeAccountsDropdown(prefs?.account || "");
+      syncProbeHeaderUi();
       return;
     }
     if (pendingActionProvider) {
@@ -1743,6 +2050,7 @@
       if (preferredModel) select.value = preferredModel;
     }
     renderProbeAccountsDropdown(prefs?.account || "");
+    syncProbeHeaderUi();
   }
 
   function renderProbeAccountsDropdown(preferredAcc = "") {
@@ -1761,22 +2069,135 @@
     if (prevVal && accounts.some((a) => a.user === prevVal)) {
       select.value = prevVal;
     }
+    const enabledCount = accounts.filter((a) => a.enabled).length;
+    const allAccBtn = $("#btn-add-provider-compare");
+    if (allAccBtn) {
+      allAccBtn.classList.toggle("hidden", enabledCount < 2);
+      if (enabledCount >= 2) {
+        allAccBtn.textContent = tr(`+ 全账号 (${enabledCount})`, `+ All (${enabledCount})`);
+      }
+    }
+  }
+
+  function renderCompareResultInner(batch, { running, detReady }) {
+    const items = Array.isArray(batch.items) ? batch.items : [];
+    const durSec = Number.isFinite(batch.durationMs) ? `${(batch.durationMs / 1000).toFixed(1)}s` : "-";
+    const okCount = items.filter((x) => x.verdict === "ok").length;
+    const degCount = items.filter((x) => x.verdict === "degraded").length;
+    const retryableSet = new Set(["error", "cancelled", "route_drift", "auth_invalid"]);
+    const failedCount = items.filter((x) => retryableSet.has(x.verdict)).length;
+    const hdrTag =
+      batch.headerPreset && batch.headerPreset !== "none"
+        ? ` · ${formatHeaderPresetName(batch.headerPreset)}`
+        : "";
+
+    const retryBtnHtml =
+      failedCount > 0 && !running && detReady
+        ? `<button class="btn ghost small" type="button" data-compare-retry="${esc(batch.id)}">${esc(tr(`仅重测失败项 (${failedCount})`, `Retry failed (${failedCount})`))}</button>`
+        : "";
+    const exportBtnHtml = `<button class="btn ghost small" type="button" data-export-probe="${esc(batch.id)}">${esc(tr("导出证据 JSON", "Export JSON"))}</button>`;
+    const copyBtnHtml = `<button class="btn ghost small" type="button" data-copy-probe-summary="${esc(batch.id)}">${esc(tr("复制摘要", "Copy Summary"))}</button>`;
+
+    const rowsHtml = items
+      .map((it) => {
+        const v = getVerdictMeta(it.verdict);
+        const pct = Number.isFinite(it.probability) ? Math.max(0, Math.min(100, Number(it.probability) * 100)) : null;
+        const okSamples = (it.samples || []).filter((s) => s.state === "complete" || s.state === "truncated").length;
+        const totalSamples = (it.samples || []).length || 3;
+        const itemDur = Number.isFinite(it.durationMs) && it.durationMs > 0 ? `${(it.durationMs / 1000).toFixed(1)}s` : "";
+        const driftNote = it.provenanceMismatch
+          ? `<span class="small text-warn">${esc(tr(`实际路由 → ${[it.actualProvider, it.actualModel].filter(Boolean).join("/") || "-"}`, `Routed → ${[it.actualProvider, it.actualModel].filter(Boolean).join("/") || "-"}`))}</span>`
+          : "";
+        const errNote =
+          !it.prediction && it.reason
+            ? `<div class="small muted">${esc(maskText(tx(it.reason)))}</div>`
+            : "";
+        const predHtml = it.prediction
+          ? `<div class="compare-pred">
+              <div class="compare-pred-top">
+                <span class="mono ${it.verdict === "degraded" ? "text-bad" : ""}">${esc(it.predictionName || it.prediction)}</span>
+                <span class="probe-bar-pct">${pct !== null ? `${pct.toFixed(1)}%` : "-"}</span>
+              </div>
+              <div class="probe-bar-track"><div class="probe-bar-fill${it.verdict === "degraded" ? " bad" : ""}" style="width:${(pct ?? 0).toFixed(1)}%"></div></div>
+            </div>`
+          : `<div class="compare-pred">${errNote || `<span class="muted small">-</span>`}</div>`;
+        const canOpen = Boolean(it.id && it.verdict !== "cancelled");
+        return `
+          <div class="compare-row">
+            <div class="compare-target">
+              <span class="mono">${esc(it.model)}</span>
+              <span class="muted small">${it.account ? esc(maskAccount(it.account)) : esc(tr("自动路由", "Auto route"))}${itemDur ? ` · ${esc(itemDur)}` : ""} · ${okSamples}/${totalSamples}</span>
+              ${driftNote}
+            </div>
+            <div><span class="badge ${v.cls}">${esc(v.text)}</span></div>
+            ${predHtml}
+            <div>
+              ${canOpen ? `<button type="button" class="btn ghost small" data-open-job="${esc(it.id)}" data-sample-idx="0">${esc(tr("详情", "Details"))} ›</button>` : ""}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const challenges = Array.isArray(batch.sharedChallenges) ? batch.sharedChallenges : [];
+    const challengesHtml = challenges.length
+      ? `<details class="compare-challenges">
+          <summary>${esc(tr(`查看本次共用的 ${challenges.length} 道题目`, `View ${challenges.length} shared challenges`))}</summary>
+          <div class="compare-challenge-list">
+            ${challenges
+              .map(
+                (c, idx) => `
+                <div class="qa-block">
+                  <span class="qa-label">${esc(tr(`题目 #${c.index || idx + 1}（要求 ${c.expected_count || "?"} 个数）`, `Challenge #${c.index || idx + 1} (${c.expected_count || "?"} numbers)`))}</span>
+                  <pre class="qa-pre">${esc(c.prompt || "")}</pre>
+                </div>`,
+              )
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    return `
+      <div class="probe-result-head">
+        <div class="row-gap">
+          <span class="badge info">${esc(tr(`同题对比 · ${items.length} 项`, `Shared Compare · ${items.length}`))}</span>
+          <span class="small muted">${esc(tr(`一致 ${okCount} · 疑似降智 ${degCount}${failedCount ? ` · 异常 ${failedCount}` : ""}`, `Match ${okCount} · Degraded ${degCount}${failedCount ? ` · Failed ${failedCount}` : ""}`))}</span>
+        </div>
+        <div class="row-gap">
+          <span class="muted small">${esc(batch.api || "auto")}${esc(hdrTag)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(batch.at))}</span>
+          ${retryBtnHtml}
+          ${exportBtnHtml}
+          ${copyBtnHtml}
+        </div>
+      </div>
+      <div class="compare-list">${rowsHtml}</div>
+      ${challengesHtml}
+    `;
   }
 
   function renderProbe() {
     const btn = $("#btn-run-probe");
     const clearBtn = $("#btn-clear-probe");
+    const addCompareBtn = $("#btn-add-compare");
+    const addAllBtn = $("#btn-add-provider-compare");
     const detReady = state.health?.detector?.ok !== false;
     const hasModels = (state.catalog?.models || []).length > 0;
     const running = state.runtime?.running;
     const isProbing = running?.type === "probe_only";
+    if (addCompareBtn) addCompareBtn.disabled = Boolean(running) || !hasModels || compareQueue.length >= 8;
+    if (addAllBtn) addAllBtn.disabled = Boolean(running) || !hasModels || compareQueue.length >= 8;
+    renderCompareBar();
     if (btn && btn.dataset.busy !== "1") {
       btn.disabled = Boolean(running) || !detReady || !hasModels;
       btn.textContent = isProbing
         ? running?.cancelling
           ? tr("正在取消…", "Cancelling…")
-          : tr("校验中…", "Probing…")
-        : tr("开始校验", "Run Probe");
+          : running?.total > 1
+            ? tr(`对比中 (${Math.min(running.progress + 1, running.total)}/${running.total})…`, `Comparing (${Math.min(running.progress + 1, running.total)}/${running.total})…`)
+            : tr("校验中…", "Probing…")
+        : compareQueue.length >= 2
+          ? tr(`开始同题对比 (${compareQueue.length})`, `Run Compare (${compareQueue.length})`)
+          : tr("开始校验", "Run Probe");
       btn.title = !detReady
         ? tr("Magpie 本地网关未连接", "Local gateway offline")
         : !hasModels
@@ -1795,10 +2216,17 @@
 
     if (clearBtn) clearBtn.classList.toggle("hidden", allProbes.length === 0 || isProbing);
 
+    const liveTitle =
+      isProbing && running.total > 1
+        ? tr(
+            `正在同题对比 (${Math.min(running.progress + 1, running.total)}/${running.total})：`,
+            `Shared compare (${Math.min(running.progress + 1, running.total)}/${running.total}): `,
+          )
+        : tr("正在校验 ", "Probing ");
     const liveHtml = isProbing
       ? `<div class="probe-live">
           <div>
-            <strong>⏳ ${esc(tr("正在校验 ", "Probing "))}<span class="mono">${esc(running.current?.model || "")}</span></strong>
+            <strong>⏳ ${esc(liveTitle)}<span class="mono">${esc(running.current?.model || "")}</span></strong>
             ${running.current?.account ? `<span class="muted small"> · ${esc(maskAccount(running.current.account))}</span>` : ""}
             <div id="probe-live-step" class="muted small" style="margin-top:3px;">${esc(formatProbeStepHint(running))}</div>
             <div id="probe-live-steps">${renderLiveProbeStepsHtml(running)}</div>
@@ -1813,79 +2241,111 @@
     }
 
     if (!probe) {
-      box.innerHTML = `<div class="empty">${esc(tr("选择模型后点击「开始校验」。", "Choose a model and click Run Probe."))}</div>`;
+      box.innerHTML = `<div class="empty">${esc(tr("选择模型后点击「开始校验」，或点「+ 加入对比」进行同题横向对比。", "Choose a model and click Run Probe, or click + Compare for shared-challenge comparison."))}</div>`;
       return;
     }
 
-    const v = getVerdictMeta(probe.verdict);
-    const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
-    const topHtml = renderTopCandidatesBars(probe.topCandidates, probe.verdict);
+    let resultInner = "";
+    if (probe.kind === "compare") {
+      resultInner = renderCompareResultInner(probe, { running, detReady });
+    } else {
+      const v = getVerdictMeta(probe.verdict);
+      const durSec = Number.isFinite(probe.durationMs) ? `${(probe.durationMs / 1000).toFixed(1)}s` : "-";
+      const topHtml = renderTopCandidatesBars(probe.topCandidates, probe.verdict);
+      const hdrTag =
+        probe.headerPreset && probe.headerPreset !== "none"
+          ? ` · ${formatHeaderPresetName(probe.headerPreset)}`
+          : "";
 
-    const samplesHtml = (probe.samples || []).length
-      ? `<div class="probe-samples">
-          ${probe.samples
-            .map((s, idx) => {
-              const st = getSampleStateMeta(s.state);
-              const ttft = Number.isFinite(s.firstByteMs) ? `TTFT ${(s.firstByteMs / 1000).toFixed(1)}s` : "";
-              const clickable = Boolean(probe.id && probe.verdict !== "cancelled");
-              const openAttr = clickable
-                ? `data-open-job="${esc(probe.id)}" data-sample-idx="${idx}" title="${esc(tr("点击查看本题提问与模型回复", "Click to view prompt & response"))}"`
-                : "";
-              const tag = clickable ? "button" : "div";
-              const typeAttr = clickable ? ' type="button"' : "";
-              return `
-                <${tag}${typeAttr} class="probe-sample${clickable ? " is-clickable" : ""}" ${openAttr}>
-                  <div class="probe-sample-head">
-                    <span>${esc(tr(`样本 #${s.index}`, `Sample #${s.index}`))}</span>
-                    <span class="probe-sample-head-right">
-                      <span class="badge ${st.cls}">${esc(st.text)}</span>
-                      ${clickable ? '<span class="sample-chevron" aria-hidden="true">›</span>' : ""}
-                    </span>
-                  </div>
-                  <div class="muted">${s.count ?? 0}/${s.expected ?? 0}${ttft ? ` · ${esc(ttft)}` : ""}</div>
-                  ${s.error ? `<div class="text-bad">${esc(s.error)}</div>` : s.responseModel ? `<div class="mono muted">${esc(s.responseModel)}</div>` : ""}
-                </${tag}>
-              `;
-            })
-            .join("")}
-        </div>`
-      : "";
+      const samplesHtml = (probe.samples || []).length
+        ? `<div class="probe-samples">
+            ${probe.samples
+              .map((s, idx) => {
+                const st = getSampleStateMeta(s.state);
+                const ttft = Number.isFinite(s.firstByteMs) ? `TTFT ${(s.firstByteMs / 1000).toFixed(1)}s` : "";
+                const clickable = Boolean(probe.id && probe.verdict !== "cancelled");
+                const openAttr = clickable
+                  ? `data-open-job="${esc(probe.id)}" data-sample-idx="${idx}" title="${esc(tr("点击查看本题提问与模型回复", "Click to view prompt & response"))}"`
+                  : "";
+                const tag = clickable ? "button" : "div";
+                const typeAttr = clickable ? ' type="button"' : "";
+                return `
+                  <${tag}${typeAttr} class="probe-sample${clickable ? " is-clickable" : ""}" ${openAttr}>
+                    <div class="probe-sample-head">
+                      <span>${esc(tr(`样本 #${s.index}`, `Sample #${s.index}`))}</span>
+                      <span class="probe-sample-head-right">
+                        <span class="badge ${st.cls}">${esc(st.text)}</span>
+                        ${clickable ? '<span class="sample-chevron" aria-hidden="true">›</span>' : ""}
+                      </span>
+                    </div>
+                    <div class="muted">${s.count ?? 0}/${s.expected ?? 0}${ttft ? ` · ${esc(ttft)}` : ""}</div>
+                    ${s.error ? `<div class="text-bad">${esc(s.error)}</div>` : s.responseModel ? `<div class="mono muted">${esc(s.responseModel)}</div>` : ""}
+                  </${tag}>
+                `;
+              })
+              .join("")}
+          </div>`
+        : "";
 
-    const canViewDetail = Boolean(probe.id && probe.verdict !== "cancelled");
-    const detailBtnHtml = canViewDetail
-      ? `<button class="btn ghost small" type="button" data-open-job="${esc(probe.id)}" data-sample-idx="0">${esc(tr("查看详情", "Details"))}</button>`
-      : "";
-    const canRerun = !running && detReady && Boolean(probe.model);
-    const rerunBtnHtml = canRerun
-      ? `<button class="btn ghost small" type="button" data-probe-rerun='${esc(JSON.stringify({ model: probe.model, account: probe.account || "", api: probe.api || "auto" }))}'>${esc(tr("再测一次", "Re-run"))}</button>`
-      : "";
+      const canViewDetail = Boolean(probe.id && probe.verdict !== "cancelled");
+      const detailBtnHtml = canViewDetail
+        ? `<button class="btn ghost small" type="button" data-open-job="${esc(probe.id)}" data-sample-idx="0">${esc(tr("查看详情", "Details"))}</button>`
+        : "";
+      const exportBtnHtml = canViewDetail
+        ? `<button class="btn ghost small" type="button" data-export-probe="${esc(probe.id)}">${esc(tr("导出 JSON", "Export JSON"))}</button>`
+        : "";
+      const copyBtnHtml = canViewDetail
+        ? `<button class="btn ghost small" type="button" data-copy-probe-summary="${esc(probe.id)}">${esc(tr("复制摘要", "Copy"))}</button>`
+        : "";
+      const canRerun = !running && detReady && Boolean(probe.model);
+      const rerunBtnHtml = canRerun
+        ? `<button class="btn ghost small" type="button" data-probe-rerun='${esc(JSON.stringify({ model: probe.model, account: probe.account || "", api: probe.api || "auto", headerPreset: probe.headerPreset || "inherit" }))}'>${esc(tr("再测一次", "Re-run"))}</button>`
+        : "";
 
-    const resultInner = `
-      <div class="probe-result-head">
-        <div class="row-gap">
-          <span class="badge ${v.cls}">${esc(v.text)}</span>
-          <span class="mono">${esc(probe.model)}</span>
-          ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(probe.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
+      resultInner = `
+        <div class="probe-result-head">
+          <div class="row-gap">
+            <span class="badge ${v.cls}">${esc(v.text)}</span>
+            <span class="mono">${esc(probe.model)}</span>
+            ${probe.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(probe.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
+          </div>
+          <div class="row-gap">
+            <span class="muted small">${esc(probe.api)}${esc(hdrTag)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+            ${detailBtnHtml}
+            ${exportBtnHtml}
+            ${copyBtnHtml}
+            ${rerunBtnHtml}
+          </div>
         </div>
-        <div class="row-gap">
-          <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
-          ${detailBtnHtml}
-          ${rerunBtnHtml}
-        </div>
-      </div>
-      <div class="small muted">${esc(tx(probe.reason || ""))}</div>
-      ${topHtml}
-      ${samplesHtml}
-    `;
+        <div class="small muted">${esc(maskText(tx(probe.reason || "")))}</div>
+        ${topHtml}
+        ${samplesHtml}
+      `;
+    }
 
     const historyHtml =
       allProbes.length > 1
         ? `<div class="probe-history">
-            <div class="muted small">${esc(tr("最近校验记录（点击切换对比，保留最近 10 条）", "Recent probes (click to compare, keeps last 10)"))}</div>
+            <div class="muted small">${esc(tr("最近校验记录（点击切换对比，保留最近 10 条）", "Recent probes (click to switch, keeps last 10)"))}</div>
             ${allProbes
               .map((h) => {
-                const hv = getVerdictMeta(h.verdict);
                 const active = probe && h.id === probe.id;
+                if (h.kind === "compare") {
+                  const items = Array.isArray(h.items) ? h.items : [];
+                  const okN = items.filter((x) => x.verdict === "ok").length;
+                  const degN = items.filter((x) => x.verdict === "degraded").length;
+                  const hv = getVerdictMeta(h.verdict);
+                  return `
+                    <button type="button" class="probe-hist-row${active ? " active" : ""}" data-probe-select="${esc(h.id)}">
+                      <span class="row-gap">
+                        <span class="badge ${hv.cls}">${esc(tr(`同题对比 (${items.length})`, `Compare (${items.length})`))}</span>
+                        <span class="muted">${esc(tr(`一致 ${okN} · 降智 ${degN}`, `Match ${okN} · Degraded ${degN}`))}</span>
+                      </span>
+                      <span class="muted small">${esc(fmtAgo(h.at))}</span>
+                    </button>
+                  `;
+                }
+                const hv = getVerdictMeta(h.verdict);
                 const pct = Number.isFinite(h.probability) ? ` · ${fmtPct(h.probability)}` : "";
                 const who = h.account ? ` · ${maskAccount(h.account)}` : "";
                 return `
@@ -2025,6 +2485,12 @@
       `;
     }
 
+    const hdrTag =
+      job.headerPreset && job.headerPreset !== "none" ? formatHeaderPresetName(job.headerPreset) : "";
+    const routeTag = job.provenanceMismatch
+      ? `<div class="small text-warn">${esc(tr(`实际路由：${[job.actualProvider, job.actualModel].filter(Boolean).join("/") || "-"}（与请求目标不一致）`, `Actual route: ${[job.actualProvider, job.actualModel].filter(Boolean).join("/") || "-"} (mismatch)`))}</div>`
+      : "";
+
     body.innerHTML = `
       <div class="detail-summary">
         <div class="probe-result-head">
@@ -2033,9 +2499,14 @@
             <span class="mono">${esc(job.model || "")}</span>
             ${job.account ? `<span class="muted small">${esc(tr("账号：", "Account: "))}${esc(maskAccount(job.account))}</span>` : `<span class="muted small">${esc(tr("自动路由", "Auto route"))}</span>`}
           </div>
-          <span class="muted small">${[job.api, durSec ? `${tr("耗时 ", "")}${durSec}` : "", fmtTime(job.at)].filter(Boolean).map(esc).join(" · ")}</span>
+          <div class="row-gap">
+            <span class="muted small">${[job.api, hdrTag, durSec ? `${tr("耗时 ", "")}${durSec}` : "", fmtTime(job.at)].filter(Boolean).map(esc).join(" · ")}</span>
+            <button type="button" class="btn ghost small" data-export-job-detail="1">${esc(tr("导出 JSON", "Export JSON"))}</button>
+            <button type="button" class="btn ghost small" data-copy-job-summary="1">${esc(tr("复制摘要", "Copy"))}</button>
+          </div>
         </div>
         ${compareHtml}
+        ${routeTag}
         ${job.reason ? `<div class="small muted">${esc(maskText(tx(job.reason)))}</div>` : ""}
         ${topHtml}
       </div>
@@ -2114,6 +2585,7 @@
   function collectNotifyDraft() {
     return {
       notifyOnDegraded: $("#cfg-notify-degraded").checked,
+      notifyOnAuthInvalid: $("#cfg-notify-auth-invalid") ? $("#cfg-notify-auth-invalid").checked : true,
       notifyOnSuspect: $("#cfg-notify-suspect").checked,
       notifyOnFalsePositive: $("#cfg-notify-fp").checked,
       notifyOnError: $("#cfg-notify-error").checked,
@@ -2484,6 +2956,16 @@
         renderJobDetailModal();
         return;
       }
+      if (e.target.closest?.("[data-export-job-detail]") && jobDetailState.job) {
+        exportSingleEvidenceByJobOrId(jobDetailState.job);
+        return;
+      }
+      if (e.target.closest?.("[data-copy-job-summary]") && jobDetailState.job) {
+        copyToClipboard(buildSingleSummaryText(jobDetailState.job)).then((ok) => {
+          showToast(ok ? tr("已复制检测摘要", "Summary copied") : tr("复制失败", "Copy failed"), ok ? "ok" : "err");
+        });
+        return;
+      }
       const copyBtn = e.target.closest?.("[data-copy-field]");
       if (copyBtn && jobDetailState.job) {
         const active = jobDetailState.job.samples?.[jobDetailState.activeSampleIdx];
@@ -2588,15 +3070,60 @@
         requestCancelCurrent(cancelBtn);
         return;
       }
+      const retryBtn = e.target.closest?.("[data-compare-retry]");
+      if (retryBtn) {
+        const batchId = retryBtn.dataset.compareRetry;
+        if (!batchId) return;
+        withButtonLoading(retryBtn, tr("启动重测…", "Retrying…"), async () => {
+          try {
+            await api("probe/retry-failed", { method: "POST", body: { batchId } });
+            syncStatusIfPolling();
+            showToast(tr("已开始用原题目重测失败项", "Retrying failed targets with original shared challenges"), "ok");
+          } catch (err) {
+            showToast(err.message, "err");
+          }
+        });
+        return;
+      }
+      const exportBtn = e.target.closest?.("[data-export-probe]");
+      if (exportBtn) {
+        const pid = exportBtn.dataset.exportProbe;
+        const allProbes = Array.isArray(state.runtime?.probeHistory) ? state.runtime.probeHistory : [];
+        const target = (state.runtime?.lastProbe?.id === pid ? state.runtime.lastProbe : null) || allProbes.find((p) => p.id === pid);
+        if (!target) return;
+        withButtonLoading(exportBtn, tr("导出中…", "Exporting…"), async () => {
+          if (target.kind === "compare") await exportCompareEvidence(target);
+          else await exportSingleEvidenceByJobOrId(target);
+        });
+        return;
+      }
+      const copySumBtn = e.target.closest?.("[data-copy-probe-summary]");
+      if (copySumBtn) {
+        const pid = copySumBtn.dataset.copyProbeSummary;
+        const allProbes = Array.isArray(state.runtime?.probeHistory) ? state.runtime.probeHistory : [];
+        const target = (state.runtime?.lastProbe?.id === pid ? state.runtime.lastProbe : null) || allProbes.find((p) => p.id === pid);
+        if (!target) return;
+        const text = target.kind === "compare" ? buildCompareSummaryText(target) : buildSingleSummaryText(target);
+        copyToClipboard(text).then((ok) => {
+          showToast(ok ? tr("已复制检测摘要", "Summary copied") : tr("复制失败", "Copy failed"), ok ? "ok" : "err");
+        });
+        return;
+      }
       const rerunBtn = e.target.closest?.("[data-probe-rerun]");
       if (rerunBtn) {
         try {
           const p = JSON.parse(rerunBtn.dataset.probeRerun || "{}");
           if (p.model && $("#probe-model")) {
+            compareQueue = [];
+            renderCompareBar();
             $("#probe-model").value = p.model;
             renderProbeAccountsDropdown(p.account || "");
             if ($("#probe-account")) $("#probe-account").value = p.account || "";
             if ($("#probe-api") && p.api) $("#probe-api").value = p.api;
+            if ($("#probe-header-preset") && p.headerPreset) {
+              $("#probe-header-preset").value = p.headerPreset;
+              syncProbeHeaderUi();
+            }
             $("#btn-run-probe")?.click();
           }
         } catch {}
@@ -2636,21 +3163,103 @@
     });
     $("#probe-account")?.addEventListener("change", saveProbePrefs);
     $("#probe-api")?.addEventListener("change", saveProbePrefs);
-    $("#btn-run-probe")?.addEventListener("click", () => {
+    $("#probe-header-preset")?.addEventListener("change", () => {
+      syncProbeHeaderUi();
+      saveProbePrefs();
+    });
+    $("#probe-custom-headers")?.addEventListener("input", saveProbePrefs);
+
+    const pushCompareTarget = (model, account = "") => {
+      if (!model) return false;
+      if (compareQueue.length >= 8) return false;
+      const key = `${model.toLowerCase()}::${account.toLowerCase()}`;
+      if (compareQueue.some((t) => `${t.model.toLowerCase()}::${t.account.toLowerCase()}` === key)) return false;
+      compareQueue.push({ model, account });
+      return true;
+    };
+
+    $("#btn-add-compare")?.addEventListener("click", () => {
       const model = $("#probe-model")?.value;
-      if (!model) return showToast(tr("请先选择要校验的模型", "Please select a model first"), "err");
+      if (!model) return showToast(tr("请先选择模型", "Please select a model"), "warn");
       const account = $("#probe-account")?.value || "";
+      if (compareQueue.length >= 8) {
+        return showToast(tr("同题对比最多支持 8 个目标", "Max 8 targets per shared compare"), "warn");
+      }
+      if (!pushCompareTarget(model, account)) {
+        return showToast(tr("该目标已在对比列表中", "Target already in compare list"), "warn");
+      }
+      renderCompareBar();
+      renderProbe();
+    });
+
+    $("#btn-add-provider-compare")?.addEventListener("click", () => {
+      const model = $("#probe-model")?.value;
+      if (!model) return;
+      const provider = model.includes("/") ? model.split("/")[0] : "";
+      const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
+      const accounts = sortByAccountOrder((pInfo?.accounts || []).filter((a) => a.enabled), (a) => `${provider}::${a.user}`);
+      let added = 0;
+      for (const a of accounts) {
+        if (pushCompareTarget(model, a.user)) added++;
+      }
+      renderCompareBar();
+      renderProbe();
+      showToast(
+        added > 0
+          ? tr(`已加入 ${added} 个启用账号到同题对比`, `Added ${added} active account(s) to compare`)
+          : tr("启用账号已全部在对比列表中（或已满 8 项）", "All enabled accounts already added (or limit 8 reached)"),
+        added > 0 ? "ok" : "warn",
+      );
+    });
+
+    $("#probe-compare-bar")?.addEventListener("click", (e) => {
+      if (e.target.closest?.("[data-compare-clear]")) {
+        compareQueue = [];
+        renderCompareBar();
+        renderProbe();
+        return;
+      }
+      const rmBtn = e.target.closest?.("[data-compare-remove]");
+      if (rmBtn) {
+        const idx = Number(rmBtn.dataset.compareRemove);
+        if (Number.isInteger(idx) && idx >= 0 && idx < compareQueue.length) {
+          compareQueue.splice(idx, 1);
+          renderCompareBar();
+          renderProbe();
+        }
+      }
+    });
+
+    $("#btn-run-probe")?.addEventListener("click", () => {
       const apiProto = $("#probe-api")?.value || "auto";
+      const headerPreset = $("#probe-header-preset")?.value || "inherit";
+      const customHeaders = $("#probe-custom-headers")?.value || "";
       saveProbePrefs();
       selectedProbeId = "";
+
+      let body;
+      let startToast;
+      if (compareQueue.length >= 2) {
+        body = { targets: compareQueue.map((t) => ({ ...t })), api: apiProto, headerPreset, customHeaders };
+        startToast = tr(
+          `已开始 ${compareQueue.length} 项同题对比（共用同一组 3 道题，只读不熔断）`,
+          `Started shared-challenge compare for ${compareQueue.length} targets`,
+        );
+      } else {
+        const target = compareQueue.length === 1 ? compareQueue[0] : { model: $("#probe-model")?.value, account: $("#probe-account")?.value || "" };
+        if (!target.model) return showToast(tr("请先选择要校验的模型", "Please select a model first"), "err");
+        body = { model: target.model, account: target.account, api: apiProto, headerPreset, customHeaders };
+        startToast = tr(
+          `已开始单次校验 ${target.model}（纯看结果，不熔断不推送）`,
+          `Started read-only probe for ${target.model}`,
+        );
+      }
+
       withButtonLoading($("#btn-run-probe"), tr("启动中…", "Starting…"), async () => {
         try {
-          await api("probe", { method: "POST", body: { model, account, api: apiProto } });
+          await api("probe", { method: "POST", body });
           syncStatusIfPolling();
-          showToast(
-            tr(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, `Started read-only probe for ${model}`),
-            "ok",
-          );
+          showToast(startToast, "ok");
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -2815,6 +3424,14 @@
       });
     });
 
+    const hdrPreset = $("#cfg-header-preset")?.value || "none";
+    $("#field-cfg-custom-headers")?.classList.toggle("hidden", hdrPreset !== "custom");
+    const hdrHint = $("#cfg-header-preset-hint");
+    if (hdrHint) {
+      const preview = formatHeadersPreviewText(hdrPreset);
+      hdrHint.textContent = preview || tr("还原特定客户端流量，排查中转站按 UA 区别对待", "Emulates client headers to catch UA-based model substitution");
+    }
+
     $$(".preset-btn[data-policy-preset]").forEach((btn) => {
       btn.addEventListener("click", () => applyPolicyPreset(btn.dataset.policyPreset));
     });
@@ -2839,6 +3456,8 @@
       "#cfg-fuse-enabled",
       "#cfg-fuse-recovery",
       "#cfg-fuse-duration",
+      "#cfg-fuse-auth-invalid",
+      "#cfg-header-preset",
       "#cfg-speed-enabled",
       "#cfg-digest-enabled",
       "#cfg-digest-hour",
@@ -2900,6 +3519,8 @@
           sampleParallel: Number($("#cfg-sample-parallel").value),
           retryOnError: Number($("#cfg-retry-on-error").value),
           api: $("#cfg-api").value,
+          headerPreset: $("#cfg-header-preset")?.value || "none",
+          customHeaders: $("#cfg-custom-headers")?.value || "",
         },
         recheck: {
           enabled: $("#cfg-recheck-enabled").checked,
@@ -2910,6 +3531,7 @@
           durationHours: fuseDurationHours,
           minActiveAccounts: Number($("#cfg-fuse-min-active").value),
           alertCooldownMinutes: Number($("#cfg-alert-cooldown").value),
+          autoDisableAuthInvalid: Boolean($("#cfg-fuse-auth-invalid")?.checked),
         },
         cooldownRecheck: {
           enabled: cooldownEnabled,

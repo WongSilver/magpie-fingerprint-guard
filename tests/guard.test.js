@@ -5,10 +5,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { ConfigStore, MASKED_PLACEHOLDER, getFuseRecoveryMode, sanitizeConfigForUI, validateConfigPatch } from "../src/config.js";
-import { GuardEngine, computeNextPatrolTimeMs, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
+import { GuardEngine, computeNextPatrolTimeMs, evaluateFingerprintJob, isAuthCredentialError, isWithinScheduleWindow } from "../src/engine.js";
+import { parseCustomHeaders, resolveRequestHeaders } from "../src/headers.js";
 import {
   LocalFingerprintDetector,
   SDK_VERSION,
+  checkProvenanceMismatch,
   chooseApi,
   discoverGatewayUrl,
   encodeAccountHeader,
@@ -2447,6 +2449,378 @@ describe("Schedule window, HTTP server, and persistence", () => {
         cdEng.stop();
       } finally {
         fs.rmSync(cdDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.10.0: route drift guard, auth_invalid alerts/auto-disable, header presets, shared compare & retry-failed", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. Header preset & custom header validation / security filter
+      const codexHdr = resolveRequestHeaders({ headerPreset: "codex-cli" });
+      expect(codexHdr.error).toBeNull();
+      expect(codexHdr.headers["User-Agent"]).toMatch(/^codex_cli_rs\//);
+      expect(codexHdr.headers.originator).toBe("codex_cli_rs");
+
+      const parsedLine = parseCustomHeaders("User-Agent: TestBot/1.0\nX-Title: Test\n# comment\n");
+      expect(parsedLine.error).toBeNull();
+      expect(parsedLine.headers).toEqual({ "User-Agent": "TestBot/1.0", "X-Title": "Test" });
+
+      const parsedJson = parseCustomHeaders('{"HTTP-Referer":"https://example.com","X-Title":"Demo"}');
+      expect(parsedJson.error).toBeNull();
+      expect(parsedJson.headers["HTTP-Referer"]).toBe("https://example.com");
+
+      expect(parseCustomHeaders("Authorization: Bearer secret").error).toContain("不允许");
+      expect(parseCustomHeaders("X-Magpie-Account: hack").error).toContain("不允许");
+      expect(parseCustomHeaders("Bad Line Without Colon").error).toContain("第 1 行");
+
+      // 2. Route drift catches same-model cross-provider fallback (codex -> isadream)
+      expect(checkProvenanceMismatch("codex/gpt-6.3-astra", "codex", "gpt-6.3-astra")).toBe(false);
+      expect(checkProvenanceMismatch("codex/gpt-6.3-astra", "isadream", "gpt-6.3-astra")).toBe(true);
+      expect(checkProvenanceMismatch("codex/gpt-6.3-astra", "codex", "gpt-5.6-luna")).toBe(true);
+      expect(checkProvenanceMismatch("codex/gpt-6.3-astra", "", "isadream/gpt-6.3-astra")).toBe(true);
+
+      // End-to-end ScopedGatewayProxy forwards client preset headers AND detects provider fallback drift
+      const receivedHeaders = [];
+      let upstreamProviderHeader = "codex";
+      const fakeGateway = http.createServer((req, res) => {
+        receivedHeaders.push(req.headers);
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "X-Magpie-Provider": upstreamProviderHeader,
+          "X-Magpie-Model": "gpt-6.3-astra",
+          "X-Magpie-Account": "alice@example.com",
+        });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      await new Promise((resolve) => fakeGateway.listen(0, "127.0.0.1", resolve));
+      const fakeGwPort = fakeGateway.address().port;
+
+      const det = new LocalFingerprintDetector({
+        dataDir: dir,
+        getConfig: () => ({ connection: { gatewayUrl: `http://127.0.0.1:${fakeGwPort}`, bankSource: dir }, bank: { autoCheck: false } }),
+        loadDetectorImpl: async () => ({
+          builtAt: "2026-12-29T00:00:00Z",
+          analyze: () => ({
+            decision: "scored",
+            prediction: "gpt-5.6-luna",
+            prediction_name: "GPT-5.6 Luna",
+            results: [{ model: "gpt-5.6-luna", display_name: "GPT-5.6 Luna", probability: 0.99, score: 4.1 }],
+          }),
+        }),
+        generateChallengesImpl: (n = 3) =>
+          Array.from({ length: n }, (_, i) => ({ id: `sh-${i + 1}`, expected_count: 300 + i, prompt: `Shared prompt #${i + 1}` })),
+        requestSampleImpl: async (reqCfg, ch) => {
+          const r = await fetch(`${reqCfg.baseUrl}/responses`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${reqCfg.apiKey}` },
+            body: JSON.stringify({ model: reqCfg.model }),
+          });
+          await r.text();
+          return {
+            state: "complete",
+            text: "1, 2, 3",
+            raw_text: "1, 2, 3",
+            count: ch.expected_count,
+            expected_count: ch.expected_count,
+            first_byte_ms: 120,
+            response_model: "gpt-6.3-astra",
+            response_id: `r-${ch.id}`,
+            error: null,
+          };
+        },
+      });
+      det.lookupRouteProvenance = async () => {};
+      det.getModelsAndAccounts = async () => ({ models: [{ id: "codex/gpt-6.3-astra", nativeEndpoints: ["responses"] }], accounts: [] });
+
+      try {
+        // First run: matching provider + codex-cli preset headers forwarded cleanly
+        upstreamProviderHeader = "codex";
+        const okJob = await det.runSingleDetection({
+          model: "codex/gpt-6.3-astra",
+          account: "alice@example.com",
+          headerPreset: "codex-cli",
+        });
+        expect(okJob.state).toBe("completed");
+        expect(okJob.headerPreset).toBe("codex-cli");
+        expect(receivedHeaders[0]["user-agent"]).toMatch(/^codex_cli_rs\//);
+        expect(receivedHeaders[0].originator).toBe("codex_cli_rs");
+        expect(receivedHeaders[0]["x-magpie-account"]).toBe("alice@example.com");
+
+        // Second run: Magpie fell back codex -> isadream with same bare model -> route_drift, NOT degraded!
+        upstreamProviderHeader = "isadream";
+        const driftJob = await det.runSingleDetection({ model: "codex/gpt-6.3-astra", account: "alice@example.com" });
+        expect(driftJob.state).toBe("failed");
+        const driftEval = evaluateFingerprintJob(driftJob, "codex/gpt-6.3-astra");
+        expect(driftEval.verdict).toBe("route_drift");
+        expect(driftEval.actualProvider).toBe("isadream");
+        expect(driftEval.reason).toContain("isadream/gpt-6.3-astra");
+      } finally {
+        await det.close();
+        await new Promise((resolve) => fakeGateway.close(resolve));
+      }
+
+      // 3. Auth invalid classifier + batched instant alerts + optional auto-disable honoring minActiveAccounts & skipped by cooldown recheck
+      expect(isAuthCredentialError("HTTP 401: ChatGPT: Encountered invalidated oauth token (token_revoked)")).toBe(true);
+      expect(isAuthCredentialError("invalid_api_key: Incorrect API key provided")).toBe(true);
+      expect(isAuthCredentialError("HTTP 429: X-Magpie-Account: usage cap reached")).toBe(false);
+      expect(isAuthCredentialError("检测超过设定时限")).toBe(false);
+
+      const authDir = makeTmpDir();
+      try {
+        const acs = new ConfigStore(authDir);
+        acs.save({
+          schedule: { enabled: false, delayBetweenTargetsSec: 0 },
+          fuse: { enabled: true, minActiveAccounts: 1, autoDisableAuthInvalid: true, durationHours: 0 },
+          cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+          notifications: { notifyOnAuthInvalid: true, notifyOnError: false },
+          targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+        });
+        const ass = new StateStore(authDir);
+        const disabledAuth = new Set();
+        const authAlerts = [];
+        const aEng = new GuardEngine({
+          configStore: acs,
+          stateStore: ass,
+          fpClient: {
+            handlesSampleRetries: true,
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async ({ account }) => {
+              if (account === "drift@icloud.com") {
+                return {
+                  id: "job-drift",
+                  createdAt: new Date().toISOString(),
+                  finishedAt: new Date().toISOString(),
+                  state: "failed",
+                  results: [{
+                    id: "t-drift",
+                    state: "failed",
+                    samples: [{ state: "complete", count: 300, expected_count: 300 }],
+                    provenance: [{ provider: "isadream", model: "gpt-6.3-astra", mismatch: true }],
+                    analysis: null,
+                    error: "路由漂移：请求 codex/gpt-6.3-astra 实际路由至 isadream/gpt-6.3-astra，未纳入评分",
+                  }],
+                };
+              }
+              return {
+                id: `job-auth-${account}`,
+                createdAt: new Date().toISOString(),
+                finishedAt: new Date().toISOString(),
+                state: "failed",
+                results: [{
+                  id: `t-${account}`,
+                  state: "failed",
+                  samples: [{ state: "failed", error: "HTTP 401: ChatGPT: Encountered invalidated oauth token (token_revoked)" }],
+                  provenance: [{ mismatch: false }],
+                  analysis: null,
+                  error: null,
+                }],
+              };
+            },
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{
+              id: "codex",
+              name: "ChatGPT",
+              agent: "codex",
+              accounts: [
+                { user: "dead1@icloud.com", enabled: !disabledAuth.has("dead1@icloud.com") },
+                { user: "dead2@icloud.com", enabled: !disabledAuth.has("dead2@icloud.com") },
+                { user: "drift@icloud.com", enabled: !disabledAuth.has("drift@icloud.com") },
+              ],
+            }],
+            disableAccount: async ({ user }) => {
+              disabledAuth.add(user);
+            },
+          },
+          notifyFn: async (_cfg, payload) => {
+            authAlerts.push(payload);
+            return [{ channel: "dingtalk", ok: true }];
+          },
+        });
+
+        const patrolSummary = await aEng.runPatrol({ trigger: "manual" });
+        expect(patrolSummary.authInvalid).toBe(2);
+        expect(patrolSummary.routeDrift).toBe(1);
+        expect(patrolSummary.degraded).toBe(0);
+        // Both dead1 & dead2 disabled while drift@icloud.com remains active (minActiveAccounts=1 satisfied)
+        expect(disabledAuth.has("dead1@icloud.com")).toBe(true);
+        expect(disabledAuth.has("dead2@icloud.com")).toBe(true);
+        expect(disabledAuth.has("drift@icloud.com")).toBe(false);
+        expect(aEng.pendingRechecks.size).toBe(0);
+
+        // Single batched auth_invalid notification sent
+        expect(authAlerts.length).toBe(1);
+        expect(authAlerts[0].title).toBe("🔑 本轮 2 个账号掉线已停用");
+        expect(authAlerts[0].batchItems.length).toBe(2);
+        const authMd = buildNotificationContent(authAlerts[0]).markdown;
+        expect(authMd).toContain("dead1@icloud.com");
+        expect(authMd).toContain("dead2@icloud.com");
+
+        // Cooldown recheck skips auth_invalid fused accounts (cannot auto-login via fingerprint probe)
+        for (const rec of Object.values(ass.state.fusedAccounts)) {
+          rec.fusedAt = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+        }
+        const cdSkipped = await aEng.runDueCooldownRechecks();
+        expect(cdSkipped).toEqual([]);
+        aEng.stop();
+      } finally {
+        fs.rmSync(authDir, { recursive: true, force: true });
+      }
+
+      // 4. Shared-challenge multi-target compare + retry-failed via HTTP server
+      const cmpDir = makeTmpDir();
+      try {
+        const ccs = new ConfigStore(cmpDir);
+        const css = new StateStore(cmpDir);
+        const callLog = [];
+        let failSecondOnce = true;
+
+        const mockFp = {
+          handlesSampleRetries: true,
+          checkHealth: async () => ({ ok: true }),
+          getBankStatus: () => ({ ready: true, builtAt: "2026-12-29T00:00:00Z", sdkVersion: SDK_VERSION, modelCount: 90 }),
+          getModelsAndAccounts: async () => ({
+            models: [
+              { id: "codex/gpt-6.3-astra", provider: "codex" },
+              { id: "isadream/gpt-6.3-astra", provider: "isadream" },
+            ],
+            accounts: [],
+          }),
+          generateSharedChallenges: (n = 3) =>
+            Array.from({ length: n }, (_, i) => ({ id: `fixed-${i + 1}`, expected_count: 300 + i, prompt: `Fixed shared Q${i + 1}` })),
+          runSingleDetection: async ({ model, account, headerPreset, challenges }) => {
+            callLog.push({ model, account: account || "", headerPreset, challengeIds: (challenges || []).map((c) => c.id) });
+            if (account === "acc2@icloud.com" && failSecondOnce) {
+              failSecondOnce = false;
+              throw new Error("Simulated transient 502 error");
+            }
+            const pred = model.startsWith("isadream/") ? "gpt-5.6-luna" : "gpt-6.3-astra";
+            return {
+              id: `fg-cmp-${callLog.length}`,
+              createdAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              state: "completed",
+              headerPreset,
+              requestHeaders: headerPreset === "codex-cli" ? { "User-Agent": "codex_cli_rs/0.169.0" } : {},
+              bank: { builtAt: "2026-12-29T00:00:00Z", sdk: SDK_VERSION },
+              results: [{
+                id: `t-${callLog.length}`,
+                api: "responses",
+                headerPreset,
+                requestHeaders: headerPreset === "codex-cli" ? { "User-Agent": "codex_cli_rs/0.169.0" } : {},
+                state: "completed",
+                challenges: challenges || [],
+                samples: (challenges || []).map((c) => ({
+                  state: "complete",
+                  prompt: c.prompt,
+                  raw_text: "10, 20, 30",
+                  text: "10, 20, 30",
+                  count: c.expected_count,
+                  expected_count: c.expected_count,
+                  first_byte_ms: 150,
+                  response_model: pred,
+                })),
+                provenance: [{ provider: model.split("/")[0], model: "gpt-6.3-astra", mismatch: false }],
+                analysis: {
+                  decision: "scored",
+                  prediction: pred,
+                  prediction_name: pred,
+                  results: [{ model: pred, display_name: pred, probability: 0.992, score: 4.5 }],
+                },
+                error: null,
+              }],
+            };
+          },
+        };
+
+        const cEng = new GuardEngine({
+          configStore: ccs,
+          stateStore: css,
+          fpClient: mockFp,
+          magpieClient: { checkHealth: async () => ({ ok: true }), getSubscriptionProviders: async () => [] },
+          notifyFn: async () => [],
+        });
+        const cSrv = await startGuardServer({
+          port: 0,
+          configStore: ccs,
+          stateStore: css,
+          fpClient: mockFp,
+          magpieClient: cEng.magpieClient,
+          engine: cEng,
+        });
+
+        try {
+          const auth = { Authorization: `Bearer ${cSrv.token}`, "Content-Type": "application/json" };
+          // Reject forbidden custom headers via PUT /api/config
+          const badHdr = await fetch(`http://127.0.0.1:${cSrv.port}/api/config`, {
+            method: "PUT",
+            headers: auth,
+            body: JSON.stringify({ detection: { headerPreset: "custom", customHeaders: "Authorization: Bearer leak" } }),
+          });
+          expect(badHdr.status).toBe(400);
+
+          // Start 3-target shared-challenge compare via POST /api/probe
+          const cmpRes = await fetch(`http://127.0.0.1:${cSrv.port}/api/probe`, {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({
+              targets: [
+                { model: "codex/gpt-6.3-astra", account: "acc1@icloud.com" },
+                { model: "codex/gpt-6.3-astra", account: "acc2@icloud.com" },
+                { model: "isadream/gpt-6.3-astra", account: "" },
+              ],
+              api: "responses",
+              headerPreset: "codex-cli",
+            }),
+          });
+          expect(cmpRes.status).toBe(202);
+          await cEng.queue;
+
+          expect(callLog.length).toBe(3);
+          // All 3 targets received the EXACT same 3 shared challenge IDs & header preset
+          expect(callLog.every((c) => JSON.stringify(c.challengeIds) === JSON.stringify(["fixed-1", "fixed-2", "fixed-3"]))).toBe(true);
+          expect(callLog.every((c) => c.headerPreset === "codex-cli")).toBe(true);
+
+          const batch = css.state.probeHistory[0];
+          expect(batch.kind).toBe("compare");
+          expect(batch.items.length).toBe(3);
+          expect(batch.items[0].verdict).toBe("ok");
+          expect(batch.items[1].verdict).toBe("error");
+          expect(batch.items[2].verdict).toBe("degraded");
+
+          // Verify saved detail for item 0 carries headerPreset & requestHeaders for JSON evidence export
+          const detailRes = await fetch(`http://127.0.0.1:${cSrv.port}/api/jobs/${encodeURIComponent(batch.items[0].id)}`, { headers: auth });
+          expect(detailRes.status).toBe(200);
+          const detailBody = await detailRes.json();
+          expect(detailBody.job.headerPreset).toBe("codex-cli");
+          expect(detailBody.job.requestHeaders["User-Agent"]).toBe("codex_cli_rs/0.169.0");
+          expect(detailBody.job.actualProvider).toBe("codex");
+
+          // Retry ONLY the 1 failed target using the exact same sharedChallenges
+          const retryRes = await fetch(`http://127.0.0.1:${cSrv.port}/api/probe/retry-failed`, {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({ batchId: batch.id }),
+          });
+          expect(retryRes.status).toBe(202);
+          await cEng.queue;
+
+          expect(callLog.length).toBe(4);
+          expect(callLog[3].account).toBe("acc2@icloud.com");
+          expect(callLog[3].challengeIds).toEqual(["fixed-1", "fixed-2", "fixed-3"]);
+          const updatedBatch = css.state.probeHistory[0];
+          expect(updatedBatch.items[0].verdict).toBe("ok");
+          expect(updatedBatch.items[1].verdict).toBe("ok");
+          expect(updatedBatch.items[2].verdict).toBe("degraded");
+        } finally {
+          cEng.stop();
+          await cSrv.close();
+        }
+      } finally {
+        fs.rmSync(cmpDir, { recursive: true, force: true });
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

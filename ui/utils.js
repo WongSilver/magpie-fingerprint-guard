@@ -172,11 +172,26 @@
     const map = {
       ok: { cls: "ok", text: tr("指纹一致", "Match") },
       degraded: { cls: "bad", text: tr("疑似降智", "Degraded") },
+      auth_invalid: { cls: "bad", text: tr("凭证失效", "Auth invalid") },
+      route_drift: { cls: "warn", text: tr("路由漂移", "Route drift") },
       uncertain: { cls: "warn", text: tr("置信度不足", "Uncertain") },
       cancelled: { cls: "muted", text: tr("已取消", "Cancelled") },
       error: { cls: "warn", text: tr("采样出错", "Error") },
     };
     return map[verdict] || map.error;
+  }
+
+  function downloadJsonFile(filename, data) {
+    const json = JSON.stringify(data, null, 2);
+    const blob = new Blob([json + "\n"], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function getSampleStateMeta(sampleState) {
@@ -263,6 +278,7 @@
     fmtIntervalHuman,
     isAccountQuotaExhausted,
     getVerdictMeta,
+    downloadJsonFile,
     getSampleStateMeta,
     renderTopCandidatesBars,
     formatWindowLabel,
