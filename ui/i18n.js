@@ -5,7 +5,6 @@
     "自动守护": "Auto Guard",
     "总开关：关闭后暂停所有后台自动巡检、速度预检、冷却复测与日报": "Master switch: pauses all background patrols, speed watch, cooldown rechecks, and daily digest",
     "立即巡检": "Run Patrol",
-    "取消任务": "Cancel",
     "账号打码": "Mask accounts",
     "刷新": "Refresh",
     "总览": "Overview",

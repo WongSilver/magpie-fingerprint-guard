@@ -27,7 +27,6 @@
             <span id="master-guard-label">自动守护</span>
           </label>
           <button id="btn-run-patrol" class="btn primary" type="button">立即巡检</button>
-          <button id="btn-cancel-patrol" class="btn danger hidden" type="button">取消任务</button>
           <span class="topbar-sep" aria-hidden="true"></span>
           <div class="topbar-tools">
             <button id="btn-mask" class="btn ghost icon-btn" type="button" title="账号打码" aria-label="账号打码" aria-pressed="false"></button>
@@ -36,13 +35,6 @@
           </div>
         </div>
       </header>
-
-      <div id="conn-banner" class="banner warn hidden"></div>
-      <div id="paused-banner" class="banner warn hidden"></div>
-      <div id="missing-fp-banner" class="banner warn hidden"></div>
-      <div id="proxy-risk-banner" class="banner danger hidden"></div>
-      <div id="running-banner" class="banner info hidden"></div>
-      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="overview" role="tab">总览</button>
@@ -765,6 +757,15 @@
           </div>
         </div>
       </section>
+
+      <!-- Non-intrusive Floating Notice & Activity Dock (0px layout shift) -->
+      <div id="notice-dock" class="notice-dock" aria-live="polite">
+        <div id="toast" class="toast hidden" role="status"></div>
+        <div id="running-banner" class="float-notice info hidden"></div>
+        <div id="proxy-risk-banner" class="float-notice danger hidden"></div>
+        <div id="missing-fp-banner" class="float-notice warn hidden"></div>
+        <div id="conn-banner" class="float-notice warn hidden"></div>
+      </div>
 
       <!-- Global Check Detail Modal -->
       <div id="job-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="job-detail-title">

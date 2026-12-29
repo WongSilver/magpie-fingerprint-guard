@@ -199,18 +199,7 @@
       wrap.classList.toggle("is-paused", !on);
       wrap.title = on
         ? tr("总开关：关闭后暂停所有后台自动巡检、速度预检、冷却复测与日报", "Master switch: pauses all background patrols, speed watch, cooldown rechecks, and daily digest")
-        : tr("自动守护已暂停，点击重新开启", "Auto Guard paused — click to resume");
-    }
-    const banner = $("#paused-banner");
-    if (banner) {
-      if (on || !state.config) {
-        banner.classList.add("hidden");
-      } else {
-        banner.innerHTML =
-          `<span>⏸ <strong>${esc(tr("自动守护已暂停", "Auto Guard paused"))}</strong> — ${esc(tr("定时巡检、速度突变预检、熔断冷却复测与每日简报均已停止（手动单次校验与手动检测仍可用）。", "Scheduled patrols, speed watch, cooldown rechecks, and daily digests are paused (manual checks still work)."))}</span>` +
-          `<button class="btn small" type="button" data-resume-guard="1">${esc(tr("重新开启", "Resume"))}</button>`;
-        banner.classList.remove("hidden");
-      }
+        : tr("自动守护已暂停，点击重新开启（手动单次校验与检测仍可用）", "Auto Guard paused — click to resume (manual checks still work)");
     }
   }
 
@@ -415,9 +404,15 @@
       el.classList.add("hidden");
       return;
     }
-    el.innerHTML =
-      `<span>${esc(tr("⚠️ 与指纹哨兵服务的实时连接已中断，正在后台自动重连（期间自动切换为定时刷新）…", "⚠️ Live connection interrupted; reconnecting in background (polling fallback active)…"))}</span>` +
-      `<button class="btn small" type="button" data-reconnect-sse="1">${esc(tr("立即重连", "Reconnect"))}</button>`;
+    el.innerHTML = `
+      <div class="notice-head">
+        <span class="notice-title"><span class="notice-dot"></span>${esc(tr("实时连接已中断", "Connection interrupted"))}</span>
+        <div class="notice-actions">
+          <button class="btn small" type="button" data-reconnect-sse="1">${esc(tr("立即重连", "Reconnect"))}</button>
+        </div>
+      </div>
+      <div class="notice-detail">${esc(tr("正在后台自动重连（期间自动切换为定时刷新）…", "Reconnecting in background (polling fallback active)…"))}</div>
+    `;
     el.classList.remove("hidden");
   }
 
@@ -613,15 +608,26 @@
 
     const missBanner = $("#missing-fp-banner");
     if (det && !det.ok) {
-      missBanner.innerHTML = tr(
-        `⚠️ <strong>无法连接 Magpie 本地网关</strong>（${esc(det.error || det.url)}）。请确认 Magpie 网关正在运行，或在「策略 → 高级连接与采样设置」核对网关地址后点击右上角「刷新」。`,
-        `⚠️ <strong>Cannot reach local Magpie gateway</strong> (${esc(det.error || det.url)}). Check that Magpie is running or verify the Gateway URL under Policy → Advanced, then click Refresh.`,
-      );
+      missBanner.innerHTML = `
+        <div class="notice-head">
+          <span class="notice-title"><span class="notice-dot"></span>${esc(tr("无法连接 Magpie 本地网关", "Cannot reach local Magpie gateway"))}</span>
+          <div class="notice-actions">
+            <button class="btn small" type="button" data-open-policy-conn="1">${esc(tr("检查设置", "Settings"))}</button>
+          </div>
+        </div>
+        <div class="notice-detail">${esc(det.error || det.url || "")}</div>
+      `;
       missBanner.classList.remove("hidden");
     } else if (bank?.error && !bank?.ready) {
-      missBanner.innerHTML =
-        `<span>⚠️ <strong>${esc(tr("云端指纹库下载失败", "Cloud reference bank download failed"))}</strong>: ${esc(bank.error)}</span>` +
-        `<button class="btn small" type="button" data-retry-bank="1">${esc(tr("重试下载指纹库", "Retry Download"))}</button>`;
+      missBanner.innerHTML = `
+        <div class="notice-head">
+          <span class="notice-title"><span class="notice-dot"></span>${esc(tr("云端指纹库下载失败", "Cloud bank download failed"))}</span>
+          <div class="notice-actions">
+            <button class="btn small" type="button" data-retry-bank="1">${esc(tr("重试下载", "Retry"))}</button>
+          </div>
+        </div>
+        <div class="notice-detail">${esc(bank.error)}</div>
+      `;
       missBanner.classList.remove("hidden");
     } else {
       missBanner.classList.add("hidden");
@@ -633,47 +639,62 @@
     const fpReady = state.health?.detector?.ok !== false;
     const banner = $("#running-banner");
     const btnRun = $("#btn-run-patrol");
-    const btnCancel = $("#btn-cancel-patrol");
 
     if (!run) {
       banner.classList.add("hidden");
-      btnRun.disabled = !fpReady;
-      btnRun.title = fpReady ? "" : tr("Magpie 本地网关未连接", "Local Magpie gateway offline");
-      btnCancel.classList.add("hidden");
-      btnCancel.disabled = false;
-      btnCancel.textContent = tr("取消任务", "Cancel");
+      if (btnRun && btnRun.dataset.busy !== "1") {
+        btnRun.disabled = !fpReady;
+        btnRun.textContent = tr("立即巡检", "Run Patrol");
+        btnRun.title = fpReady ? "" : tr("Magpie 本地网关未连接", "Local Magpie gateway offline");
+      }
       syncElapsedTicker();
       return;
     }
 
-    btnRun.disabled = true;
-    btnCancel.classList.remove("hidden");
-    btnCancel.disabled = Boolean(run.cancelling);
-    btnCancel.textContent = run.cancelling ? tr("正在取消…", "Cancelling…") : tr("取消任务", "Cancel");
+    if (btnRun && btnRun.dataset.busy !== "1") {
+      btnRun.disabled = true;
+      btnRun.textContent = tr("巡检中…", "Running…");
+      btnRun.title = tr("当前有检测任务运行中", "A check is currently running");
+    }
     const labelMap = {
       scheduled_patrol: tr("定时巡检中", "Scheduled patrol"),
       manual_patrol: tr("手动巡检中", "Manual patrol"),
       single_check: tr("单目标检测中", "Checking target"),
-      probe_only: tr("单次校验中（纯看结果）", "Quick probe (read-only)"),
-      speed_triggered_check: tr("速度异常触发精测中", "Speed-triggered check"),
-      cooldown_recheck: tr("熔断冷却复测中", "Cooldown recheck"),
+      probe_only: tr("单次校验中", "Quick probe"),
+      speed_triggered_check: tr("速度异常精测中", "Speed-triggered check"),
+      cooldown_recheck: tr("冷却复测中", "Cooldown recheck"),
       recheck: tr("二次确认复测中", "Confirmation recheck"),
     };
     const sp = run.sampleProgress;
     const sampleText = sp
       ? tr(
-          ` · 样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试中）" : sp.completedSamples > 0 ? `（已完成 ${sp.completedSamples}/${sp.totalSamples}）` : ""}`,
-          ` · sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retrying)" : sp.completedSamples > 0 ? ` (${sp.completedSamples}/${sp.totalSamples} done)` : ""}`,
+          `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试）" : ""}`,
+          `sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retry)" : ""}`,
         )
       : "";
     const elapsed = fmtElapsed(run.startedAt);
-    const elapsedText = elapsed ? tr(` · 已耗时 ${elapsed}`, ` · ${elapsed}`) : "";
-    const cur = run.cancelling
-      ? tr("正在中止当前采样，请稍候…", "Aborting active sample…")
-      : run.current
-        ? `${esc(tr("正在检测 ", "Checking "))}<strong>${esc(run.current.account ? maskAccount(run.current.account) : run.current.provider)}</strong> · <span class="mono">${esc(run.current.model)}</span>${esc(sampleText)}${esc(elapsedText)}`
-        : `${esc(tr("准备中…", "Preparing…"))}${esc(elapsedText)}`;
-    banner.innerHTML = `⏳ <strong>${esc(labelMap[run.type] || tr("检测中", "Running"))}</strong> (${run.progress}/${run.total}) — ${cur}`;
+    const metaParts = [];
+    if (run.cancelling) {
+      metaParts.push(esc(tr("正在中止当前采样，请稍候…", "Aborting active sample…")));
+    } else if (run.current) {
+      metaParts.push(`<strong>${esc(run.current.account ? maskAccount(run.current.account) : run.current.provider)}</strong>`);
+      metaParts.push(`<span class="mono">${esc(run.current.model)}</span>`);
+      if (sampleText) metaParts.push(esc(sampleText));
+      if (elapsed) metaParts.push(esc(elapsed));
+    } else {
+      metaParts.push(esc(tr("准备中…", "Preparing…")));
+      if (elapsed) metaParts.push(esc(elapsed));
+    }
+    const progressTag = run.total > 1 ? ` (${run.progress}/${run.total})` : "";
+    banner.innerHTML = `
+      <div class="notice-head">
+        <span class="notice-title"><span class="notice-dot"></span>${esc(labelMap[run.type] || tr("检测中", "Running"))}${esc(progressTag)}</span>
+        <div class="notice-actions">
+          <button class="btn ghost danger small" type="button" data-cancel-task="1" ${run.cancelling ? "disabled" : ""}>${esc(run.cancelling ? tr("取消中…", "Cancelling…") : tr("取消", "Cancel"))}</button>
+        </div>
+      </div>
+      <div class="notice-detail">${metaParts.join(" · ")}</div>
+    `;
     banner.classList.remove("hidden");
     syncElapsedTicker();
   }
@@ -813,9 +834,15 @@
     }
     const r = risks[0];
     const accList = (r.accounts || []).map(maskAccount).join(", ");
-    el.innerHTML =
-      `<span><strong>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</strong>: ${esc(maskText(tx(r.hint)))}${accList ? esc(tr(`（涉及：${accList}）`, ` (affected: ${accList})`)) : ""}</span>` +
-      `<button class="btn small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>`;
+    el.innerHTML = `
+      <div class="notice-head">
+        <span class="notice-title"><span class="notice-dot"></span>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</span>
+        <div class="notice-actions">
+          <button class="btn ghost small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>
+        </div>
+      </div>
+      <div class="notice-detail">${esc(maskText(tx(r.hint)))}${accList ? esc(tr(`（涉及：${accList}）`, ` (${accList})`)) : ""}</div>
+    `;
     el.classList.remove("hidden");
   }
 
@@ -2050,6 +2077,7 @@
     $$(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     panel.classList.add("active");
+    $("#app")?.classList.toggle("has-sticky-footer", tabName === "policy" || tabName === "notify");
   }
 
   function closeRuleForm() {
@@ -2219,12 +2247,6 @@
       setMasterGuardEnabled(Boolean(e.target.checked));
     });
 
-    $("#paused-banner")?.addEventListener("click", (e) => {
-      if (e.target.closest?.("[data-resume-guard]")) {
-        setMasterGuardEnabled(true);
-      }
-    });
-
     $("#btn-mask")?.addEventListener("click", () => {
       if (!state.config) return;
       const prev = isMaskEnabled();
@@ -2325,7 +2347,10 @@
         }
       });
 
-    $("#btn-cancel-patrol").addEventListener("click", () => requestCancelCurrent($("#btn-cancel-patrol")));
+    $("#running-banner")?.addEventListener("click", (e) => {
+      const cancelBtn = e.target.closest?.("[data-cancel-task]");
+      if (cancelBtn) requestCancelCurrent(cancelBtn);
+    });
 
     document.addEventListener("click", (e) => {
       const trigger = e.target.closest?.("[data-open-job]");
@@ -2902,7 +2927,7 @@
     $("#btn-check-bank")?.addEventListener("click", () => triggerBankCheck($("#btn-check-bank")));
 
     $("#conn-banner")?.addEventListener("click", (e) => {
-      if (e.target.dataset?.reconnectSse) {
+      if (e.target.closest?.("[data-reconnect-sse]")) {
         sseRetryAttempt = 0;
         connectSSE();
         loadBootstrap(true).catch(() => {});
@@ -2910,8 +2935,15 @@
     });
 
     $("#missing-fp-banner").addEventListener("click", (e) => {
-      if (e.target.dataset?.retryBank) {
-        triggerBankCheck(e.target);
+      if (e.target.closest?.("[data-retry-bank]")) {
+        triggerBankCheck(e.target.closest("[data-retry-bank]"));
+      } else if (e.target.closest?.("[data-open-policy-conn]")) {
+        activateTab("policy");
+        const adv = $("#panel-policy details.card");
+        if (adv) {
+          adv.open = true;
+          adv.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
       }
     });
 
@@ -2990,7 +3022,8 @@
     });
 
     $("#proxy-risk-banner").addEventListener("click", async (e) => {
-      const prov = e.target.dataset?.dismissProxyRisk;
+      const btn = e.target.closest?.("[data-dismiss-proxy-risk]");
+      const prov = btn?.dataset?.dismissProxyRisk;
       if (!prov) return;
       try {
         await api("proxy-risk/dismiss", { method: "POST", body: { provider: prov } });
