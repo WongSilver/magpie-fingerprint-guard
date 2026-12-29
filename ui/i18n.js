@@ -59,8 +59,7 @@
     "仅在指定时段": "Active hours only",
     "开始时间（北京时间）": "Start time (UTC+8)",
     "结束时间（北京时间）": "End time (UTC+8)",
-    "开始小时（0-23）": "Start hour (0–23)",
-    "结束小时（1-24）": "End hour (1–24)",
+    "总开关暂停": "Guard paused",
 
     "降智判定与二次确认": "Detection & Confirmation",
     "二次确认": "Recheck",
@@ -95,7 +94,7 @@
     "单账号触发冷却（分钟）": "Trigger cooldown (min)",
     "每日巡检简报": "Daily Digest",
     "发日报": "Send",
-    "推送时间（0-23 点）": "Send hour (0–23)",
+    "推送时间（北京时间）": "Send time (UTC+8)",
 
     "高级连接与采样设置": "Advanced Connection & Sampling",
     "Magpie 网关地址": "Magpie Gateway URL",
@@ -112,7 +111,6 @@
     "采样并发数": "Sample concurrency",
     "单样本重试（0-3）": "Sample retries (0–3)",
     "● 有未保存更改": "● Unsaved changes",
-    "修改后保存生效": "Save to apply changes",
     "修改后保存生效（Ctrl+S）": "Save to apply (Ctrl+S)",
     "放弃修改": "Discard",
     "保存策略": "Save Policy",
@@ -147,7 +145,6 @@
     "分组（可选）": "Group (optional)",
     "HMAC Secret（可选）": "HMAC Secret (optional)",
     "自定义 Headers JSON（可选）": "Custom Headers JSON (optional)",
-    "已存密钥脱敏显示，留原掩码不会覆盖": "Saved secrets are masked; leaving •••••••• preserves them",
     "已存密钥脱敏显示，留原掩码不会覆盖（Ctrl+S）": "Saved secrets stay masked; Ctrl+S to save",
     "保存推送": "Save Alerts",
     "显示/隐藏": "Show / Hide",
@@ -234,7 +231,11 @@
     if (Object.hasOwn(ZH_TO_EN, s)) return ZH_TO_EN[s];
     return s
       .replace(/^指纹一致：/, "Matched: ")
-      .replace(/^疑似模型替换\/降智：预期\s+(.+?)，实际指纹\s+(.+)$/, "Suspected degradation: expected $1, detected $2")
+      .replace(/^疑似模型替换\/降智：预期\s+(.+?)，实际指纹\s+([^；]+)/, "Suspected degradation: expected $1, detected $2")
+      .replace(/^预测为\s+(.+?)，但置信度\s+(.+?)\s+低于阈值\s+(.+?)，暂不判定降智/, "Predicted $1, but confidence $2 is below $3 threshold (not flagged)")
+      .replace(/^指纹未能给出有效评分\s*\(([^)]+)\)/, "Fingerprint unscored ($1)")
+      .replace(/^检测未完成\s*\(([^)]+)\)/, "Check incomplete ($1)")
+      .replace(/（已有样本偏向\s+([^）]+)）/g, " (partial samples lean $1)")
       .replace(/^巡检正常：/, "Healthy: ")
       .replace(/^确认降智并自动熔断：/, "Confirmed degraded & fused: ")
       .replace(/^确认降智：/, "Confirmed degraded: ")
@@ -254,6 +255,7 @@
       .replace(/^定时巡检跳过（不在工作时段内）$/, "Scheduled patrol skipped (outside active window)")
       .replace(/^巡检跳过：Magpie 本地网关未就绪$/, "Patrol skipped: Magpie local gateway offline")
       .replace(/^模型指纹库已更新（(.+?) 个模型）$/, "Reference bank updated ($1 models)")
+      .replace(/^构建时间：(.+?)\s*·\s*来源：(.+)$/, "Built $1 · Source $2")
       .replace(/^速度\/模型异常，提前触发指纹精测：/, "Speed/model anomaly triggered probe: ")
       .replace(/^测试推送成功（(.+)）$/, "Test sent ($1)")
       .replace(/^已手动取消本次单次校验$/, "Probe cancelled")
@@ -268,12 +270,29 @@
       )
       .replace(/^已取消检测：/, "Check cancelled: ")
       .replace(/^检测正常：/, "Healthy: ")
+      .replace(/^疑似降智：(.+?)，已排程二次确认$/, "Suspected degraded: $1 — recheck scheduled")
       .replace(/^疑似降智：/, "Suspected degraded: ")
       .replace(/^检测出错：/, "Check error: ")
       .replace(/^二次确认恢复正常（排除误判）：/, "Recheck healthy (false alarm): ")
       .replace(/^二次确认降智：/, "Recheck confirmed degraded: ")
       .replace(/^采样部分失败\s*\(([^)]+?)\s*成功\)：/, "Partial sample failure ($1 ok): ")
-      .replace(/^同组 (\d+) 号并发降智.*$/, "$1 accounts degraded concurrently — check proxy/IP.")
+      .replace(/已自动熔断停用账号\s+(\S+)（停用直到手动恢复，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (manual restore, $2 active left)")
+      .replace(/已自动熔断停用账号\s+(\S+)（停用\s+(\d+)\s+小时后自动恢复，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (auto-resume in $2h, $3 active left)")
+      .replace(/已自动熔断停用账号\s+(\S+)/g, "Auto-fused $1")
+      .replace(/自动熔断未开启（仅告警）/g, "Auto-fuse disabled (alert only)")
+      .replace(/非订阅账号目标，不支持账号级熔断/g, "API target — account-level fusing N/A")
+      .replace(/该账号已处于停用\/暂停状态，无需重复熔断/g, "Account already paused — skipped fusing")
+      .replace(/⚠️\s*触发保底保护：停用后剩余可用账号仅\s+(\d+)\s+个（低于保底阈值\s+(\d+)\s+个），已跳过停用，请及时补号或手动处理/g, "⚠️ Floor protection: only $1 active would remain (min $2); skipped disabling")
+      .replace(/自动熔断调用失败：/g, "Auto-fuse failed: ")
+      .replace(/同组\s+(\d+)\s+号并发降智，请排查代理/g, "$1 accounts degraded concurrently — check proxy/IP")
+      .replace(/可前往面板恢复启用/g, "ready to re-enable in dashboard")
+      .replace(/已自动重新启用/g, "auto re-enabled")
+      .replace(/自动启用失败，请手动恢复/g, "auto re-enable failed; please enable manually")
+      .replace(/已调用 Magpie 重新启用该账号，下次巡检将重新纳入监控。/g, "Re-enabled in Magpie; included in next patrol.")
+      .replace(/^暂停直到手动恢复$/, "Paused until manual restore")
+      .replace(/^暂停\s+(\d+)\s+小时$/, "Paused for $1h")
+      .replace(/。未触发任何熔断。/g, ". No accounts fused.")
+      .replace(/；/g, "; ")
       .replace(/^当前已有任务正在执行中.*$/, "Another check is already running.")
       .replace(/^请先在「监控规则」中添加并启用至少 1 条监控模型$/, "Add and enable at least 1 monitoring rule first.")
       .replace(/^当前监控规则下暂无可用在线账号.*$/, "No active accounts with remaining quota to patrol.")

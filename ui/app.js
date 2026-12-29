@@ -222,16 +222,16 @@
     state.config.enabled = Boolean(next);
     renderMasterSwitch();
     renderKpis();
+    syncPolicyVisualStates();
     api("config", { method: "PUT", body: { enabled: Boolean(next) } })
       .then((res) => {
         if (reqSeq !== masterReqSeq) return;
         if (res?.config) state.config = res.config;
         renderMasterSwitch();
         renderKpis();
+        syncPolicyVisualStates();
         showToast(
-          next
-            ? tr("已开启自动守护", "Auto Guard enabled")
-            : tr("已暂停自动守护（后台定时巡检与自动化任务已全部停止）", "Auto Guard paused — all background tasks stopped"),
+          next ? tr("已开启自动守护", "Auto Guard enabled") : tr("已暂停自动守护", "Auto Guard paused"),
           next ? "ok" : "warn",
         );
       })
@@ -240,6 +240,7 @@
         state.config.enabled = prev;
         renderMasterSwitch();
         renderKpis();
+        syncPolicyVisualStates();
         showToast(err.message, "err");
       });
   }
@@ -436,6 +437,11 @@
           if (res?.runtime) {
             const prevRunning = Boolean(state.runtime?.running);
             state.runtime = res.runtime;
+            if (state.config && typeof res.runtime.guardEnabled === "boolean" && Boolean(state.config.enabled !== false) !== res.runtime.guardEnabled) {
+              state.config.enabled = res.runtime.guardEnabled;
+              renderMasterSwitch();
+              syncPolicyVisualStates();
+            }
             maybeToastCompletion(res.runtime, !bootstrapLoadedOnce);
             renderRuntimeViews();
             if (prevRunning && !res.runtime.running) {
@@ -489,6 +495,11 @@
           if (msg.runtime) {
             const prevRunning = Boolean(state.runtime?.running);
             state.runtime = msg.runtime;
+            if (state.config && typeof msg.runtime.guardEnabled === "boolean" && Boolean(state.config.enabled !== false) !== msg.runtime.guardEnabled) {
+              state.config.enabled = msg.runtime.guardEnabled;
+              renderMasterSwitch();
+              syncPolicyVisualStates();
+            }
             maybeToastCompletion(msg.runtime, !bootstrapLoadedOnce);
             const nowRunning = Boolean(state.runtime?.running);
             if (msg.reason === "sample_progress" && prevRunning && nowRunning) {
@@ -952,8 +963,13 @@
         const showNote = latest?.lastReason && (latest.status === "error" || latest.status === "uncertain");
 
         const fpReady = state.health?.detector?.ok !== false;
+        const checkTip = !fpReady
+          ? tr("Magpie 本地网关未连接", "Local gateway offline")
+          : isQuotaZero
+            ? tr("当前账号额度已耗尽，仍可手动检测", "Quota exhausted; manual check still available")
+            : "";
         const checkBtn = checkModel
-          ? `<button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(fpReady ? "" : tr("Magpie 本地网关未连接", "Local gateway offline"))}">${esc(tr("检测", "Check"))}</button>`
+          ? `<button class="btn ghost small" type="button" data-check-one='${esc(JSON.stringify({ provider: p.id, account: acc.user, model: checkModel }))}' ${state.runtime?.running || !fpReady ? "disabled" : ""} title="${esc(checkTip)}">${esc(tr("检测", "Check"))}</button>`
           : "";
 
         const toggleAccBtn = acc.enabled
@@ -1073,7 +1089,7 @@
       filterBox.classList.toggle("hidden", entries.length < 2);
       const defs = [
         { id: "all", label: tr("全部", "All"), count: counts.all },
-        { id: "online", label: tr("在线", "Online"), count: counts.online },
+        { id: "online", label: tr("正常", "Healthy"), count: counts.online },
         { id: "issues", label: tr("异常/熔断", "Issues"), count: counts.issues },
         { id: "paused", label: tr("暂停", "Paused"), count: counts.paused },
       ];
@@ -1115,22 +1131,29 @@
         : `<div class="empty">${esc(tr("暂无订阅账号或监控模型，可在下方「监控规则」添加任意 API 模型。", "No subscription accounts or rules yet. Add any model under Monitoring Rules below."))}</div>`;
   }
 
-  function populateWorkHourSelects() {
+  function populateTimeSelects() {
     const startSel = $("#cfg-work-start");
     const endSel = $("#cfg-work-end");
-    if (!startSel || !endSel || startSel.options.length > 0) return;
+    const digestSel = $("#cfg-digest-hour");
     const pad = (h) => `${String(h).padStart(2, "0")}:00`;
-    startSel.innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${pad(h)}</option>`).join("");
-    endSel.innerHTML = Array.from({ length: 24 }, (_, i) => {
-      const h = i + 1;
-      return `<option value="${h}">${pad(h)}</option>`;
-    }).join("");
+    if (startSel && startSel.options.length === 0) {
+      startSel.innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${pad(h)}</option>`).join("");
+    }
+    if (endSel && endSel.options.length === 0) {
+      endSel.innerHTML = Array.from({ length: 24 }, (_, i) => {
+        const h = i + 1;
+        return `<option value="${h}">${pad(h)}</option>`;
+      }).join("");
+    }
+    if (digestSel && digestSel.options.length === 0) {
+      digestSel.innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${pad(h)}</option>`).join("");
+    }
   }
 
   function fillPolicyForm() {
     const cfg = state.config;
     if (!cfg) return;
-    populateWorkHourSelects();
+    populateTimeSelects();
     $("#cfg-schedule-enabled").checked = cfg.schedule.enabled;
     $("#cfg-interval").value = cfg.schedule.intervalMinutes;
     $("#cfg-delay-targets").value = cfg.schedule.delayBetweenTargetsSec;
@@ -1161,7 +1184,7 @@
     $("#cfg-speed-cooldown").value = cfg.speedWatch?.cooldownMinutes ?? 60;
 
     $("#cfg-digest-enabled").checked = Boolean(cfg.digest?.enabled);
-    $("#cfg-digest-hour").value = cfg.digest?.hour ?? 9;
+    $("#cfg-digest-hour").value = String(cfg.digest?.hour ?? 9);
 
     $("#cfg-gw-url").value = cfg.connection.gatewayUrl || "";
     $("#cfg-gw-key").value = cfg.connection.gatewayApiKey || "";
@@ -1178,7 +1201,7 @@
   function applyPolicyPreset(presetId) {
     const preset = POLICY_PRESETS[presetId];
     if (!preset) return;
-    populateWorkHourSelects();
+    populateTimeSelects();
     $("#cfg-schedule-enabled").checked = preset.schedule.enabled;
     $("#cfg-interval").value = preset.schedule.intervalMinutes;
     $("#cfg-delay-targets").value = preset.schedule.delayBetweenTargetsSec;
@@ -1216,12 +1239,20 @@
   }
 
   function syncPolicyVisualStates() {
-    $("#body-schedule")?.classList.toggle("is-dimmed", !$("#cfg-schedule-enabled").checked);
+    const guardOn = isGuardEnabled();
+    const schedOn = Boolean($("#cfg-schedule-enabled")?.checked);
+    $("#body-schedule")?.classList.toggle("is-dimmed", !schedOn);
     $("#field-recheck-delay")?.classList.toggle("is-dimmed", !$("#cfg-recheck-enabled").checked);
     $("#body-fuse")?.classList.toggle("is-dimmed", !$("#cfg-fuse-enabled").checked);
     $("#body-cooldown")?.classList.toggle("is-dimmed", !$("#cfg-cooldown-enabled").checked);
     $("#body-speed")?.classList.toggle("is-dimmed", !$("#cfg-speed-enabled").checked);
     $("#body-digest")?.classList.toggle("is-dimmed", !$("#cfg-digest-enabled").checked);
+
+    const schedBadge = $("#summary-schedule");
+    if (schedBadge) {
+      schedBadge.classList.toggle("hidden", guardOn || !schedOn);
+      schedBadge.textContent = tr("总开关暂停", "Guard paused");
+    }
 
     const curInterval = String($("#cfg-interval")?.value || "").trim();
     const humanEl = $("#interval-human");
@@ -1234,12 +1265,14 @@
     });
 
     const whSum = $("#work-hours-summary");
+    const whOn = Boolean($("#cfg-work-hours")?.checked);
+    const wdOn = Boolean($("#cfg-work-days")?.checked);
+    const sh = String($("#cfg-work-start")?.value ?? 8).padStart(2, "0");
+    const eh = String($("#cfg-work-end")?.value ?? 22).padStart(2, "0");
+    const same = sh === eh;
+    $("#cfg-work-start")?.classList.toggle("is-invalid", whOn && same);
+    $("#cfg-work-end")?.classList.toggle("is-invalid", whOn && same);
     if (whSum) {
-      const whOn = $("#cfg-work-hours")?.checked;
-      const wdOn = $("#cfg-work-days")?.checked;
-      const sh = String($("#cfg-work-start")?.value ?? 8).padStart(2, "0");
-      const eh = String($("#cfg-work-end")?.value ?? 22).padStart(2, "0");
-      const same = sh === eh;
       whSum.classList.toggle("hidden", !whOn);
       if (whOn) {
         whSum.className = `badge ${same ? "bad" : "info"}`;
@@ -1254,9 +1287,11 @@
     const cdAuto = $("#cfg-cooldown-autorestore")?.checked;
     const cdSum = $("#summary-cooldown");
     if (cdSum) {
-      cdSum.className = `badge ${cdOn ? "ok" : "muted"}`;
+      cdSum.className = `badge ${cdOn ? (guardOn ? "ok" : "warn") : "muted"}`;
       cdSum.textContent = cdOn
-        ? tr(`每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}`, `Every ${cdHours}h · ${cdAuto ? "Auto-enable" : "Notify only"}`)
+        ? guardOn
+          ? tr(`每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}`, `Every ${cdHours}h · ${cdAuto ? "Auto-enable" : "Notify only"}`)
+          : tr(`每 ${cdHours}h · 已暂停`, `Every ${cdHours}h · Paused`)
         : tr("已关闭", "Off");
     }
 
@@ -1265,25 +1300,42 @@
     const spPct = $("#cfg-speed-spike")?.value || 25;
     const spSum = $("#summary-speed");
     if (spSum) {
-      spSum.className = `badge ${spOn ? "ok" : "muted"}`;
-      spSum.textContent = spOn ? tr(`每 ${spInt}m · ≥${spPct}%`, `Every ${spInt}m · ≥${spPct}%`) : tr("已关闭", "Off");
+      spSum.className = `badge ${spOn ? (guardOn ? "ok" : "warn") : "muted"}`;
+      spSum.textContent = spOn
+        ? guardOn
+          ? tr(`每 ${spInt}m · ≥${spPct}%`, `Every ${spInt}m · ≥${spPct}%`)
+          : tr(`每 ${spInt}m · 已暂停`, `Every ${spInt}m · Paused`)
+        : tr("已关闭", "Off");
     }
 
     const dgOn = $("#cfg-digest-enabled")?.checked;
     const dgHr = String($("#cfg-digest-hour")?.value ?? 9).padStart(2, "0");
     const dgSum = $("#summary-digest");
     if (dgSum) {
-      dgSum.className = `badge ${dgOn ? "ok" : "muted"}`;
-      dgSum.textContent = dgOn ? tr(`每天 ${dgHr}:00`, `Daily ${dgHr}:00`) : tr("已关闭", "Off");
+      dgSum.className = `badge ${dgOn ? (guardOn ? "ok" : "warn") : "muted"}`;
+      dgSum.textContent = dgOn
+        ? guardOn
+          ? tr(`每天 ${dgHr}:00`, `Daily ${dgHr}:00`)
+          : tr(`每天 ${dgHr}:00 · 已暂停`, `Daily ${dgHr}:00 · Paused`)
+        : tr("已关闭", "Off");
     }
 
     $$(".preset-btn[data-policy-preset]").forEach((btn) => {
       const p = POLICY_PRESETS[btn.dataset.policyPreset];
       if (!p) return;
       const matches =
+        Boolean($("#cfg-schedule-enabled")?.checked) === p.schedule.enabled &&
         Number($("#cfg-interval")?.value) === p.schedule.intervalMinutes &&
+        Boolean($("#cfg-work-days")?.checked) === p.schedule.workDaysOnly &&
+        Boolean($("#cfg-work-hours")?.checked) === p.schedule.onlyWorkHours &&
         Number($("#cfg-confidence")?.value) === p.detection.confidenceThreshold &&
-        Boolean($("#cfg-fuse-enabled")?.checked) === p.fuse.enabled;
+        Boolean($("#cfg-recheck-enabled")?.checked) === p.recheck.enabled &&
+        Number($("#cfg-recheck-delay")?.value) === p.recheck.delayMinutes &&
+        Boolean($("#cfg-fuse-enabled")?.checked) === p.fuse.enabled &&
+        Boolean($("#cfg-cooldown-enabled")?.checked) === p.cooldownRecheck.enabled &&
+        Number($("#cfg-cooldown-hours")?.value) === p.cooldownRecheck.intervalHours &&
+        Boolean($("#cfg-speed-enabled")?.checked) === p.speedWatch.enabled &&
+        Number($("#cfg-speed-spike")?.value) === p.speedWatch.spikePercent;
       btn.classList.toggle("active", matches);
     });
   }
@@ -1492,7 +1544,7 @@
             <div class="item-meta">
               ${e.model ? `<span class="mono">${esc(e.model)}</span>` : ""}
               ${e.account ? `<span>${esc(tr("账号：", "Account: "))}${esc(maskAccount(e.account))}</span>` : ""}
-              ${e.jobId ? `<button type="button" class="meta-link mono" data-open-job="${esc(e.jobId)}" title="${esc(tr("查看本次检测的题目与回复", "View prompt & response for this check"))}">Job: ${esc(e.jobId.slice(0, 8))} ›</button>` : ""}
+              ${e.jobId ? `<button type="button" class="meta-link" data-open-job="${esc(e.jobId)}" title="${esc(`${tr("查看本次检测的题目与回复", "View prompt & response for this check")} (${e.jobId})`)}">${esc(tr("查看详情", "Details"))} ›</button>` : ""}
             </div>
           </div>
         `;
@@ -1572,6 +1624,21 @@
       pendingActionProvider = "";
     } else if (prevVal && sorted.some((m) => m.id === prevVal)) {
       select.value = prevVal;
+    } else {
+      const activeRuleModel = (state.config?.targets || []).find((r) => r.enabled && sorted.some((m) => m.id === r.model))?.model;
+      let preferredModel = activeRuleModel || "";
+      if (!preferredModel) {
+        for (const p of state.catalog?.subscriptionProviders || []) {
+          const firstChosen = p.chosenModels?.[0];
+          if (!firstChosen) continue;
+          const candidate = firstChosen.includes("/") ? firstChosen : `${p.id}/${firstChosen}`;
+          if (sorted.some((m) => m.id === candidate)) {
+            preferredModel = candidate;
+            break;
+          }
+        }
+      }
+      if (preferredModel) select.value = preferredModel;
     }
     renderProbeAccountsDropdown(prefs?.account || "");
   }
@@ -1682,6 +1749,10 @@
         </div>`
       : "";
 
+    const canViewDetail = Boolean(probe.id && probe.verdict !== "cancelled");
+    const detailBtnHtml = canViewDetail
+      ? `<button class="btn ghost small" type="button" data-open-job="${esc(probe.id)}" data-sample-idx="0">${esc(tr("查看详情", "Details"))}</button>`
+      : "";
     const canRerun = !running && detReady && Boolean(probe.model);
     const rerunBtnHtml = canRerun
       ? `<button class="btn ghost small" type="button" data-probe-rerun='${esc(JSON.stringify({ model: probe.model, account: probe.account || "", api: probe.api || "auto" }))}'>${esc(tr("再测一次", "Re-run"))}</button>`
@@ -1696,6 +1767,7 @@
         </div>
         <div class="row-gap">
           <span class="muted small">${esc(probe.api)} · ${esc(tr("耗时 ", ""))}${esc(durSec)} · ${esc(fmtTime(probe.at))}</span>
+          ${detailBtnHtml}
           ${rerunBtnHtml}
         </div>
       </div>
@@ -2192,6 +2264,7 @@
     $("#btn-lang")?.addEventListener("click", () => {
       const next = window.guardI18n?.isEn() ? "zh" : "en";
       window.guardI18n?.setLang(next, { manual: true });
+      $("#toast")?.classList.add("hidden");
       if (state.config) {
         renderAll(false);
         syncPolicyVisualStates();
@@ -2646,8 +2719,9 @@
       "#cfg-cooldown-autorestore",
       "#cfg-speed-enabled",
       "#cfg-digest-enabled",
+      "#cfg-digest-hour",
     ].forEach((sel) => $(sel)?.addEventListener("change", syncPolicyVisualStates));
-    ["#cfg-cooldown-hours", "#cfg-speed-interval", "#cfg-speed-spike", "#cfg-digest-hour"].forEach((sel) =>
+    ["#cfg-recheck-delay", "#cfg-cooldown-hours", "#cfg-speed-interval", "#cfg-speed-spike"].forEach((sel) =>
       $(sel)?.addEventListener("input", syncPolicyVisualStates),
     );
 
@@ -2766,6 +2840,9 @@
     $$("button[data-test-channel]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const channel = btn.dataset.testChannel;
+        if (channel === "webhook" && !validateWebhookHeadersInput()) {
+          return showToast(tr("请先修正通用 Webhook 自定义 Headers 的 JSON 格式", "Fix invalid JSON in Webhook headers first"), "warn");
+        }
         withButtonLoading(btn, tr("发送测试中…", "Testing…"), async () => {
           try {
             const draft = collectNotifyDraft();

@@ -1601,9 +1601,15 @@ select:focus {
   gap: 12px;
   padding: 10px 16px;
   border-radius: var(--radius);
+  background: color-mix(in srgb, var(--card) 96%, var(--fg) 4%);
+  border: 1px solid color-mix(in srgb, var(--fg) 14%, var(--line));
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+}
+
+:root:not([data-theme="dark"]) .form-footer {
   background: var(--card);
-  border: 1px solid var(--line);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  border-color: color-mix(in srgb, var(--fg) 13%, var(--line));
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
 }
 
 .form-footer.is-dirty {
@@ -1651,16 +1657,20 @@ select:focus {
 
 .toast {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  bottom: 76px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 999;
-  padding: 9px 14px;
-  border-radius: 8px;
+  padding: 9px 18px;
+  border-radius: 999px;
   background: var(--fg);
   color: var(--bg);
   font-size: 13px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-  max-width: 380px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  max-width: min(480px, calc(100vw - 32px));
+  text-align: center;
+  pointer-events: none;
 }
 
 .toast.err {

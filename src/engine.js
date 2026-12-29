@@ -240,10 +240,18 @@ export class GuardEngine extends EventEmitter {
       if (item.timer) clearTimeout(item.timer);
     }
     this.pendingRechecks.clear();
+    let stateDirty = false;
     if (Object.keys(this.stateStore.state.pendingRechecks || {}).length > 0) {
       this.stateStore.state.pendingRechecks = {};
-      this.stateStore.save();
+      stateDirty = true;
     }
+    for (const st of Object.values(this.stateStore.state.accountStates || {})) {
+      if (st && st.recheckDueAt) {
+        st.recheckDueAt = null;
+        stateDirty = true;
+      }
+    }
+    if (stateDirty) this.stateStore.save();
     for (const k of [...this.notificationBatches.keys()]) {
       if (k.startsWith("recheck:")) this.notificationBatches.delete(k);
     }
@@ -389,6 +397,7 @@ export class GuardEngine extends EventEmitter {
     const triggered = [];
 
     for (const anom of anomalies) {
+      if (this.stopped || (!manual && !this.isAutoGuardEnabled())) break;
       const rule = enabledRules.find(
         (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
       );
@@ -445,6 +454,7 @@ export class GuardEngine extends EventEmitter {
       const checked = [];
 
       for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
+        if (this.stopped || (!force && !this.isAutoGuardEnabled())) break;
         if (!rec || rec.restoredAt) continue;
 
         const pInfo = subProviders.find((p) => p.id === rec.provider);
@@ -462,6 +472,7 @@ export class GuardEngine extends EventEmitter {
         if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
 
         const outcome = await this.enqueue(async () => {
+          if (this.stopped || (!force && !this.isAutoGuardEnabled())) return { status: "cancelled" };
           const abortController = new AbortController();
           this.runningTask = {
             type: "cooldown_recheck",
@@ -1022,6 +1033,9 @@ export class GuardEngine extends EventEmitter {
 
   async runSingleCheckNow({ provider, account, model, allowFuse = true, trigger = "manual_single", skipHealthCheck = false }) {
     return this.enqueue(async () => {
+      if (this.stopped || (trigger === "speed_watch" && !this.isAutoGuardEnabled())) {
+        return { status: "cancelled" };
+      }
       if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) throw new Error(fpHealth?.error || "Magpie 本地网关未就绪，请检查网关连接");
@@ -2047,6 +2061,7 @@ export class GuardEngine extends EventEmitter {
     }
 
     return {
+      guardEnabled: this.isAutoGuardEnabled(),
       running: this.runningTask
         ? {
             type: this.runningTask.type,

@@ -167,9 +167,12 @@
             <span class="muted small" id="preset-hint">点选后自动填入下方表单，需点底部「保存策略」生效</span>
           </div>
 
-          <div class="card">
+          <div class="card" id="card-schedule">
             <div class="card-head">
-              <h2>定时巡检</h2>
+              <div class="row-title">
+                <h2>定时巡检</h2>
+                <span id="summary-schedule" class="badge warn hidden">总开关暂停</span>
+              </div>
               <label class="switch">
                 <input id="cfg-schedule-enabled" type="checkbox" />
                 <span>开启</span>
@@ -384,8 +387,8 @@
               <div class="group-body card-body" id="body-digest">
                 <div class="form-grid cols-2">
                   <label>
-                    <span>推送时间（0-23 点）</span>
-                    <input id="cfg-digest-hour" type="number" min="0" max="23" />
+                    <span>推送时间（北京时间）</span>
+                    <select id="cfg-digest-hour"></select>
                   </label>
                 </div>
               </div>

@@ -108,7 +108,17 @@
     if (remainSec < 60) return tr(`${remainSec} 秒后`, `in ${remainSec}s`);
     const min = Math.round(remainSec / 60);
     if (min < 60) return tr(`${min} 分钟后`, `in ${min}m`);
-    const hr = (min / 60).toFixed(1).replace(/\.0$/, "");
+    const totalHours = min / 60;
+    if (totalHours >= 24) {
+      const days = Math.floor(totalHours / 24);
+      const remH = Math.round(totalHours - days * 24);
+      if (remH === 0 || remH === 24) {
+        const d = remH === 24 ? days + 1 : days;
+        return tr(`${d} 天后`, `in ${d}d`);
+      }
+      return tr(`${days} 天 ${remH} 小时后`, `in ${days}d ${remH}h`);
+    }
+    const hr = totalHours.toFixed(1).replace(/\.0$/, "");
     return tr(`${hr} 小时后`, `in ${hr}h`);
   }
 

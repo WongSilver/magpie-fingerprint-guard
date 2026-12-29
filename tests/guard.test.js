@@ -1892,10 +1892,18 @@ describe("Schedule window, HTTP server, and persistence", () => {
 
       try {
         eng.rescheduleAll();
+        ss.state.accountStates["codex::ok@example.com::codex/gpt-6.3-astra"] = {
+          provider: "codex",
+          account: "ok@example.com",
+          model: "codex/gpt-6.3-astra",
+          status: "suspect",
+          recheckDueAt: new Date(Date.now() + 180000).toISOString(),
+        };
         eng.scheduleRecheck(
           { provider: "codex", providerName: "ChatGPT", agent: "codex", account: "ok@example.com", model: "codex/gpt-6.3-astra" },
           { prediction: "gpt-5.6-luna", probability: 0.99 },
         );
+        expect(eng.getRuntimeSnapshot().guardEnabled).toBe(true);
         expect(eng.patrolTimer).not.toBeNull();
         expect(eng.cooldownTimer).not.toBeNull();
         expect(eng.speedTimer).not.toBeNull();
@@ -1911,25 +1919,35 @@ describe("Schedule window, HTTP server, and persistence", () => {
         expect(offRes.status).toBe(200);
         const offBody = await offRes.json();
         expect(offBody.config.enabled).toBe(false);
+        expect(eng.getRuntimeSnapshot().guardEnabled).toBe(false);
         // Sub-settings are preserved intact
         expect(offBody.config.schedule.enabled).toBe(true);
         expect(offBody.config.speedWatch.enabled).toBe(true);
         expect(offBody.config.cooldownRecheck.enabled).toBe(true);
 
-        // All background timers & pending rechecks immediately stopped
+        // All background timers, pending rechecks, and stale recheckDueAt immediately stopped/cleared
         expect(eng.patrolTimer).toBeNull();
         expect(eng.nextPatrolAt).toBeNull();
         expect(eng.cooldownTimer).toBeNull();
         expect(eng.speedTimer).toBeNull();
         expect(eng.digestTimer).toBeNull();
         expect(eng.pendingRechecks.size).toBe(0);
+        expect(ss.state.accountStates["codex::ok@example.com::codex/gpt-6.3-astra"].recheckDueAt).toBeNull();
 
-        // Background triggers are all no-ops while paused
+        // Background triggers & queued speed_watch checks are all no-ops while paused
         await eng.runScheduledPatrol();
         const swRes = await eng.runSpeedWatchScan({ manual: false });
+        const swQueued = await eng.runSingleCheckNow({
+          provider: "codex",
+          account: "ok@example.com",
+          model: "codex/gpt-6.3-astra",
+          trigger: "speed_watch",
+          skipHealthCheck: true,
+        });
         const cdRes = await eng.runDueCooldownRechecks({ force: false });
         const dgRes = await eng.maybeSendDailyDigest(new Date("2026-12-29T02:00:00Z"));
         expect(swRes.scanned).toBe(false);
+        expect(swQueued.status).toBe("cancelled");
         expect(cdRes).toEqual([]);
         expect(dgRes).toBe(false);
         expect(detections).toBe(0);
@@ -1942,6 +1960,7 @@ describe("Schedule window, HTTP server, and persistence", () => {
           body: JSON.stringify({ enabled: true }),
         });
         expect(onRes.status).toBe(200);
+        expect(eng.getRuntimeSnapshot().guardEnabled).toBe(true);
         expect(eng.patrolTimer).not.toBeNull();
         expect(eng.cooldownTimer).not.toBeNull();
         expect(eng.speedTimer).not.toBeNull();
