@@ -2007,4 +2007,59 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("manual pause preserves degraded status while clearing transient fuse/recheck metadata, and restore resets cleanly", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      const ss = new StateStore(dir);
+      const stKey = "codex::lu@example.com::codex/gpt-6.3-astra";
+      ss.state.accountStates[stKey] = {
+        provider: "codex",
+        providerName: "ChatGPT",
+        agent: "codex",
+        account: "lu@example.com",
+        model: "codex/gpt-6.3-astra",
+        status: "degraded",
+        lastPrediction: "gpt-5.6-luna",
+        lastProbability: 0.995,
+        lastFuseAction: "protected_last_account",
+        lastFuseSummary: "⚠️ 触发保底保护：停用后剩余可用账号仅 0 个（低于保底阈值 1 个），已跳过停用，请及时补号或手动处理",
+      };
+      ss.save();
+
+      let enabledState = true;
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: { handlesSampleRetries: true, checkHealth: async () => ({ ok: true }) },
+        magpieClient: {
+          getSubscriptionProviders: async () => [{
+            id: "codex",
+            name: "ChatGPT",
+            agent: "codex",
+            accounts: [{ user: "lu@example.com", enabled: enabledState }],
+          }],
+          disableAccount: async () => { enabledState = false; },
+          enableAccount: async () => { enabledState = true; },
+        },
+        notifyFn: async () => [],
+      });
+
+      await eng.pauseAccountManual({ provider: "codex", agent: "codex", account: "lu@example.com" });
+      expect(enabledState).toBe(false);
+      expect(ss.state.accountStates[stKey].status).toBe("degraded");
+      expect(ss.state.accountStates[stKey].lastPrediction).toBe("gpt-5.6-luna");
+      expect(ss.state.accountStates[stKey].lastFuseAction).toBeNull();
+      expect(ss.state.accountStates[stKey].lastFuseSummary).toBeNull();
+
+      await eng.restoreAccount({ provider: "codex", agent: "codex", account: "lu@example.com" });
+      expect(enabledState).toBe(true);
+      expect(ss.state.accountStates[stKey].status).toBe("restored");
+      expect(ss.state.accountStates[stKey].lastFuseAction).toBeNull();
+      expect(ss.state.accountStates[stKey].lastFuseSummary).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

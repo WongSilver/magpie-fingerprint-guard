@@ -637,6 +637,8 @@ export class GuardEngine extends EventEmitter {
         lastReason: evaluation.reason,
         lastCheckError: null,
         consecutiveDegraded: 0,
+        lastFuseAction: null,
+        lastFuseSummary: null,
       });
 
       let notifyResults = [];
@@ -1603,6 +1605,8 @@ export class GuardEngine extends EventEmitter {
         lastCheckError: null,
         recheckDueAt: null,
         consecutiveDegraded: 0,
+        lastFuseAction: null,
+        lastFuseSummary: null,
       });
       this.stateStore.addEvent({
         type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
@@ -2005,6 +2009,8 @@ export class GuardEngine extends EventEmitter {
         st.recheckDueAt = null;
         st.consecutiveDegraded = 0;
         st.lastAlertAt = null;
+        st.lastFuseAction = null;
+        st.lastFuseSummary = null;
         this.stateStore.state.accountStates[k] = st;
       }
     }
@@ -2030,6 +2036,8 @@ export class GuardEngine extends EventEmitter {
       if (st && st.provider === provider && norm(st.account) === norm(account)) {
         if (st.recheckDueAt) st.recheckDueAt = null;
         if (st.status === "suspect") st.status = null;
+        st.lastFuseAction = null;
+        st.lastFuseSummary = null;
         this.stateStore.state.accountStates[k] = st;
       }
     }

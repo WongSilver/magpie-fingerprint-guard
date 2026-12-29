@@ -941,7 +941,11 @@
         const fuseInfo = findFusedInfo(fusedMap, p.id, acc.user);
         const isFusedByGuard = Boolean(fuseInfo && !fuseInfo.restoredAt && !acc.enabled);
         const isRecoveredReady = Boolean(fuseInfo?.recoveredReady && !fuseInfo.restoredAt && !acc.enabled);
+        const isManualRecovered = Boolean(!acc.enabled && !isFusedByGuard && latest?.status === "recovered_ready");
         const isQuotaZero = acc.enabled && isAccountQuotaExhausted(acc);
+        const degradedDetail = latest?.lastPrediction
+          ? `${tr("降智 ", "degraded ")}${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
+          : tr("确认降智", "degraded");
 
         let primaryBadge = "";
         let category = "online";
@@ -950,17 +954,22 @@
           primaryBadge = `<span class="badge ok">${esc(tr("冷却已恢复", "Recovered"))} · ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
         } else if (isFusedByGuard) {
           category = "issues";
-          const detailTag =
-            latest?.status === "error"
-              ? tr("采样出错", "error")
-              : latest?.lastPrediction
-                ? `${tr("降智 ", "degraded ")}${latest.lastPrediction} (${fmtPct(latest.lastProbability)})`
-                : tr("确认降智", "degraded");
+          const detailTag = latest?.status === "error" ? tr("采样出错", "error") : degradedDetail;
           primaryBadge = `<span class="badge bad">${esc(tr("已熔断", "Fused"))} · ${esc(detailTag)}</span>`;
         } else if (!acc.enabled) {
           category = "paused";
-          const pausedNote = latest?.lastPrediction ? ` · ${latest.lastPrediction} (${fmtPct(latest.lastProbability)})` : "";
-          primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}${esc(pausedNote)}</span>`;
+          if (isManualRecovered) {
+            primaryBadge = `<span class="badge ok">${esc(tr("已暂停 · 已恢复", "Paused · Recovered"))} ${esc(latest?.lastPrediction || tr("一致", "ok"))} (${esc(fmtPct(latest?.lastProbability))})</span>`;
+          } else if (latest?.status === "degraded") {
+            primaryBadge = `<span class="badge bad">${esc(tr("已暂停", "Paused"))} · ${esc(degradedDetail)}</span>`;
+          } else if (latest?.status === "error" || latest?.status === "uncertain") {
+            const errTag = latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain");
+            primaryBadge = `<span class="badge warn">${esc(tr("已暂停", "Paused"))} · ${esc(errTag)}</span>`;
+          } else if (latest?.status === "healthy" && latest.lastPrediction) {
+            primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))} · ${esc(latest.lastPrediction)} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          } else {
+            primaryBadge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}</span>`;
+          }
         } else if (isQuotaZero) {
           category = "issues";
           primaryBadge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
@@ -973,7 +982,12 @@
           primaryBadge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
         } else if (latest.status === "degraded") {
           category = "issues";
-          primaryBadge = `<span class="badge bad">${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
+          if (latest.lastFuseAction === "protected_last_account") {
+            primaryBadge = `<span class="badge bad"${fuseTip}>${esc(tr("保底未停", "Kept (min active)"))} · ${esc(degradedDetail)}</span>`;
+          } else {
+            primaryBadge = `<span class="badge bad"${fuseTip}>${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
+          }
         } else if (latest.status === "restored") {
           primaryBadge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
         } else {
@@ -1036,7 +1050,7 @@
 
         const toggleAccBtn = acc.enabled
           ? `<button class="btn ghost small" type="button" data-acc-pause='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("暂停", "Pause"))}</button>`
-          : isRecoveredReady
+          : isRecoveredReady || isManualRecovered
             ? `<button class="btn small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'><span class="dot ok-dot"></span>${esc(tr("已恢复 · 立即启用", "Recovered · Enable"))}</button>`
             : `<button class="btn small" type="button" data-acc-restore='${esc(JSON.stringify({ provider: p.id, agent: p.agent, account: acc.user }))}'>${esc(tr("恢复启用", "Enable"))}</button>`;
 
