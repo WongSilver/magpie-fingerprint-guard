@@ -35,6 +35,8 @@
   let toastTimer = null;
   let sse = null;
   let sseConnected = false;
+  let connDisconnected = false;
+  let statusPopoverOpen = false;
   let sseHadOpen = false;
   let sseRetryAttempt = 0;
   let sseRetryTimer = null;
@@ -269,7 +271,7 @@
       btn.textContent = prevText;
       btn.disabled = false;
       if (state.runtime) {
-        renderRunningBanner();
+        renderStatusTray();
         renderAccounts();
         renderProbe();
       }
@@ -348,7 +350,7 @@
           return;
         }
         if (document.hidden) return;
-        renderRunningBanner();
+        renderStatusTray();
         if (state.runtime.running.type === "probe_only") updateProbeLiveInPlace();
       }, 1000);
     } else if (!isRunning && runningElapsedTimer) {
@@ -399,23 +401,9 @@
     return data;
   }
 
-  function updateConnBanner(disconnected) {
-    const el = $("#conn-banner");
-    if (!el) return;
-    if (!disconnected) {
-      el.classList.add("hidden");
-      return;
-    }
-    el.innerHTML = `
-      <div class="notice-head">
-        <span class="notice-title"><span class="notice-dot"></span>${esc(tr("实时连接已中断", "Connection interrupted"))}</span>
-        <div class="notice-actions">
-          <button class="btn small" type="button" data-reconnect-sse="1">${esc(tr("立即重连", "Reconnect"))}</button>
-        </div>
-      </div>
-      <div class="notice-detail">${esc(tr("正在后台自动重连（期间自动切换为定时刷新）…", "Reconnecting in background (polling fallback active)…"))}</div>
-    `;
-    el.classList.remove("hidden");
+  function setConnDisconnected(disconnected) {
+    connDisconnected = Boolean(disconnected);
+    renderStatusTray();
   }
 
   function stopFallbackPoll() {
@@ -480,7 +468,7 @@
         sseConnected = true;
         sseHadOpen = true;
         sseRetryAttempt = 0;
-        updateConnBanner(false);
+        setConnDisconnected(false);
         stopFallbackPoll();
         if (reconnected || !bootstrapLoadedOnce) {
           loadBootstrap(true).catch(() => {});
@@ -500,10 +488,10 @@
             maybeToastCompletion(msg.runtime, !bootstrapLoadedOnce);
             const nowRunning = Boolean(state.runtime?.running);
             if (msg.reason === "sample_progress" && prevRunning && nowRunning) {
-              renderRunningBanner();
+              renderStatusTray();
               if (state.runtime.running?.type === "probe_only") updateProbeLiveInPlace();
             } else if (msg.reason === "patrol_progress" && prevRunning && nowRunning) {
-              renderRunningBanner();
+              renderStatusTray();
               renderKpis();
               renderAccounts();
               renderEvents();
@@ -527,7 +515,7 @@
         } catch {}
         if (sse === es) sse = null;
         sseConnected = false;
-        if (sseHadOpen || sseRetryAttempt >= 1) updateConnBanner(true);
+        if (sseHadOpen || sseRetryAttempt >= 1) setConnDisconnected(true);
         startFallbackPoll();
         scheduleSSEReconnect();
       };
@@ -610,98 +598,188 @@
         bankLine.textContent = tr(`lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载`, `lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · Not downloaded`);
       }
     }
-
-    const missBanner = $("#missing-fp-banner");
-    if (det && !det.ok) {
-      missBanner.innerHTML = `
-        <div class="notice-head">
-          <span class="notice-title"><span class="notice-dot"></span>${esc(tr("无法连接 Magpie 本地网关", "Cannot reach local Magpie gateway"))}</span>
-          <div class="notice-actions">
-            <button class="btn small" type="button" data-open-policy-conn="1">${esc(tr("检查设置", "Settings"))}</button>
-          </div>
-        </div>
-        <div class="notice-detail">${esc(det.error || det.url || "")}</div>
-      `;
-      missBanner.classList.remove("hidden");
-    } else if (bank?.error && !bank?.ready) {
-      missBanner.innerHTML = `
-        <div class="notice-head">
-          <span class="notice-title"><span class="notice-dot"></span>${esc(tr("云端指纹库下载失败", "Cloud bank download failed"))}</span>
-          <div class="notice-actions">
-            <button class="btn small" type="button" data-retry-bank="1">${esc(tr("重试下载", "Retry"))}</button>
-          </div>
-        </div>
-        <div class="notice-detail">${esc(bank.error)}</div>
-      `;
-      missBanner.classList.remove("hidden");
-    } else {
-      missBanner.classList.add("hidden");
-    }
   }
 
-  function renderRunningBanner() {
-    const run = state.runtime?.running;
-    const fpReady = state.health?.detector?.ok !== false;
-    const banner = $("#running-banner");
+  function setStatusPopoverOpen(open) {
+    statusPopoverOpen = Boolean(open);
+    const pill = $("#btn-status-pill");
+    const pop = $("#status-popover");
+    if (pill) pill.setAttribute("aria-expanded", statusPopoverOpen ? "true" : "false");
+    if (pop) pop.classList.toggle("hidden", !statusPopoverOpen);
+  }
+
+  function renderStatusTray() {
+    const run = state.runtime?.running || null;
+    const det = state.health?.detector || null;
+    const bank = state.runtime?.bankStatus || det?.bank || null;
+    const fpReady = det?.ok !== false;
     const btnRun = $("#btn-run-patrol");
 
-    if (!run) {
-      banner.classList.add("hidden");
-      if (btnRun && btnRun.dataset.busy !== "1") {
+    if (btnRun && btnRun.dataset.busy !== "1") {
+      if (!run) {
         btnRun.disabled = !fpReady;
         btnRun.textContent = tr("立即巡检", "Run Patrol");
         btnRun.title = fpReady ? "" : tr("Magpie 本地网关未连接", "Local Magpie gateway offline");
+      } else {
+        btnRun.disabled = true;
+        btnRun.textContent = tr("巡检中…", "Running…");
+        btnRun.title = tr("当前有检测任务运行中", "A check is currently running");
       }
-      syncElapsedTicker();
+    }
+    syncElapsedTicker();
+
+    const items = [];
+    if (run) {
+      const labelMap = {
+        scheduled_patrol: tr("定时巡检中", "Scheduled patrol"),
+        manual_patrol: tr("手动巡检中", "Manual patrol"),
+        single_check: tr("单目标检测中", "Checking target"),
+        probe_only: tr("单次校验中", "Quick probe"),
+        speed_triggered_check: tr("速度异常精测中", "Speed check"),
+        cooldown_recheck: tr("冷却复测中", "Cooldown recheck"),
+        recheck: tr("二次确认复测中", "Recheck"),
+      };
+      const baseLabel = labelMap[run.type] || tr("检测中", "Running");
+      const progressTag = run.total > 1 ? ` (${run.progress}/${run.total})` : "";
+      const sp = run.sampleProgress;
+      const sampleShort = sp ? `${sp.sampleIndex}/${sp.totalSamples}` : "";
+      const sampleText = sp
+        ? tr(
+            `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试）" : ""}`,
+            `sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retry)" : ""}`,
+          )
+        : "";
+      const elapsed = fmtElapsed(run.startedAt);
+      const pillParts = [`${baseLabel}${progressTag}`];
+      if (sampleShort) pillParts.push(sampleShort);
+      if (elapsed) pillParts.push(elapsed);
+      const metaParts = [];
+      if (run.cancelling) {
+        metaParts.push(esc(tr("正在中止当前采样，请稍候…", "Aborting active sample…")));
+      } else if (run.current) {
+        metaParts.push(`<strong>${esc(run.current.account ? maskAccount(run.current.account) : run.current.provider)}</strong>`);
+        metaParts.push(`<span class="mono">${esc(run.current.model)}</span>`);
+        if (sampleText) metaParts.push(esc(sampleText));
+        if (elapsed) metaParts.push(esc(elapsed));
+      } else {
+        metaParts.push(esc(tr("准备中…", "Preparing…")));
+        if (elapsed) metaParts.push(esc(elapsed));
+      }
+      items.push({
+        tone: "info",
+        pillText: run.cancelling ? tr("正在取消…", "Cancelling…") : pillParts.join(" · "),
+        title: `${baseLabel}${progressTag}`,
+        actionHtml: `<button class="btn ghost danger small" type="button" data-cancel-task="1" ${run.cancelling ? "disabled" : ""}>${esc(run.cancelling ? tr("取消中…", "Cancelling…") : tr("取消", "Cancel"))}</button>`,
+        detailHtml: metaParts.join(" · "),
+      });
+    }
+
+    if (connDisconnected) {
+      items.push({
+        tone: "warn",
+        pillText: tr("连接已中断", "Disconnected"),
+        title: tr("实时连接已中断", "Connection interrupted"),
+        actionHtml: `<button class="btn small" type="button" data-reconnect-sse="1">${esc(tr("立即重连", "Reconnect"))}</button>`,
+        detailHtml: esc(tr("正在后台自动重连（期间自动切换为定时刷新）…", "Reconnecting in background (polling fallback active)…")),
+      });
+    }
+
+    if (det && !det.ok) {
+      items.push({
+        tone: "warn",
+        pillText: tr("网关离线", "Gateway offline"),
+        title: tr("无法连接 Magpie 本地网关", "Cannot reach local Magpie gateway"),
+        actionHtml: `<button class="btn small" type="button" data-open-policy-conn="1">${esc(tr("检查设置", "Settings"))}</button>`,
+        detailHtml: esc(det.error || det.url || ""),
+      });
+    } else if (bank?.error && !bank?.ready) {
+      items.push({
+        tone: "warn",
+        pillText: tr("指纹库同步失败", "Bank sync failed"),
+        title: tr("云端指纹库下载失败", "Cloud bank download failed"),
+        actionHtml: `<button class="btn small" type="button" data-retry-bank="1">${esc(tr("重试下载", "Retry"))}</button>`,
+        detailHtml: esc(bank.error),
+      });
+    }
+
+    const risks = Object.values(state.runtime?.proxyRiskAlerts || {});
+    if (risks.length > 0) {
+      const r = risks[0];
+      const accList = (r.accounts || []).map(maskAccount).join(", ");
+      items.push({
+        tone: "danger",
+        pillText: tr("代理风控预警", "Proxy risk"),
+        title: tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"),
+        actionHtml: `<button class="btn ghost small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>`,
+        detailHtml: `${esc(maskText(tx(r.hint)))}${accList ? esc(tr(`（涉及：${accList}）`, ` (${accList})`)) : ""}`,
+      });
+    }
+
+    const rechecks = state.runtime?.pendingRechecks || [];
+    if (rechecks.length > 0) {
+      const sorted = [...rechecks].sort((a, b) => {
+        if (a.queued !== b.queued) return a.queued ? -1 : 1;
+        return String(a.dueAt || "").localeCompare(String(b.dueAt || ""));
+      });
+      const first = sorted[0];
+      const who = first.account ? maskAccount(first.account) : first.provider;
+      const timing = first.queued
+        ? tr("排队复测中", "queued")
+        : tr(`${fmtCountdown(first.dueAt)}复测`, `in ${fmtCountdown(first.dueAt).replace(/^in\s+/i, "")}`);
+      const detail =
+        sorted.length === 1
+          ? `${esc(who)} · ${esc(first.firstPrediction || "-")} (${esc(fmtPct(first.firstProbability))}) · ${esc(timing)}`
+          : esc(tr(`${who} 等 ${sorted.length} 个账号 · 最快${timing}`, `${who} + ${sorted.length - 1} more · next ${timing}`));
+      items.push({
+        tone: "warn",
+        pillText: tr(`待复测 (${sorted.length}) · ${timing}`, `Recheck (${sorted.length}) · ${timing}`),
+        title: tr(`待二次确认 (${sorted.length})`, `Pending Recheck (${sorted.length})`),
+        actionHtml: `<button class="btn ghost small" type="button" data-focus-rechecks="1">${esc(tr("查看", "View"))}</button>`,
+        detailHtml: detail,
+      });
+    }
+
+    const tray = $("#status-tray");
+    const pill = $("#btn-status-pill");
+    const pop = $("#status-popover");
+    if (!tray || !pill || !pop) return;
+
+    if (items.length === 0) {
+      tray.classList.add("hidden");
+      setStatusPopoverOpen(false);
       return;
     }
 
-    if (btnRun && btnRun.dataset.busy !== "1") {
-      btnRun.disabled = true;
-      btnRun.textContent = tr("巡检中…", "Running…");
-      btnRun.title = tr("当前有检测任务运行中", "A check is currently running");
-    }
-    const labelMap = {
-      scheduled_patrol: tr("定时巡检中", "Scheduled patrol"),
-      manual_patrol: tr("手动巡检中", "Manual patrol"),
-      single_check: tr("单目标检测中", "Checking target"),
-      probe_only: tr("单次校验中", "Quick probe"),
-      speed_triggered_check: tr("速度异常精测中", "Speed-triggered check"),
-      cooldown_recheck: tr("冷却复测中", "Cooldown recheck"),
-      recheck: tr("二次确认复测中", "Confirmation recheck"),
-    };
-    const sp = run.sampleProgress;
-    const sampleText = sp
-      ? tr(
-          `样本 ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? "（重试）" : ""}`,
-          `sample ${sp.sampleIndex}/${sp.totalSamples}${sp.state === "retrying" ? " (retry)" : ""}`,
-        )
-      : "";
-    const elapsed = fmtElapsed(run.startedAt);
-    const metaParts = [];
-    if (run.cancelling) {
-      metaParts.push(esc(tr("正在中止当前采样，请稍候…", "Aborting active sample…")));
-    } else if (run.current) {
-      metaParts.push(`<strong>${esc(run.current.account ? maskAccount(run.current.account) : run.current.provider)}</strong>`);
-      metaParts.push(`<span class="mono">${esc(run.current.model)}</span>`);
-      if (sampleText) metaParts.push(esc(sampleText));
-      if (elapsed) metaParts.push(esc(elapsed));
-    } else {
-      metaParts.push(esc(tr("准备中…", "Preparing…")));
-      if (elapsed) metaParts.push(esc(elapsed));
-    }
-    const progressTag = run.total > 1 ? ` (${run.progress}/${run.total})` : "";
-    banner.innerHTML = `
-      <div class="notice-head">
-        <span class="notice-title"><span class="notice-dot"></span>${esc(labelMap[run.type] || tr("检测中", "Running"))}${esc(progressTag)}</span>
-        <div class="notice-actions">
-          <button class="btn ghost danger small" type="button" data-cancel-task="1" ${run.cancelling ? "disabled" : ""}>${esc(run.cancelling ? tr("取消中…", "Cancelling…") : tr("取消", "Cancel"))}</button>
+    const primary = items[0];
+    const extraCount = items.length - 1;
+    const dotTone = items.some((x) => x.tone === "info")
+      ? "info"
+      : items.some((x) => x.tone === "danger")
+        ? "danger"
+        : primary.tone;
+
+    pill.innerHTML =
+      `<span class="notice-dot ${dotTone}"></span>` +
+      `<span class="status-pill-text">${esc(primary.pillText)}</span>` +
+      (extraCount > 0 ? `<span class="status-pill-extra">+${extraCount}</span>` : "") +
+      `<span class="status-pill-caret" aria-hidden="true">▾</span>`;
+
+    pop.innerHTML = items
+      .map(
+        (it) => `
+        <div class="status-item-row">
+          <div class="notice-head">
+            <span class="notice-title"><span class="notice-dot ${it.tone}"></span>${esc(it.title)}</span>
+            <div class="notice-actions">${it.actionHtml}</div>
+          </div>
+          ${it.detailHtml ? `<div class="notice-detail">${it.detailHtml}</div>` : ""}
         </div>
-      </div>
-      <div class="notice-detail">${metaParts.join(" · ")}</div>
-    `;
-    banner.classList.remove("hidden");
-    syncElapsedTicker();
+      `,
+      )
+      .join("");
+
+    tray.classList.remove("hidden");
+    setStatusPopoverOpen(statusPopoverOpen);
   }
 
   function renderKpis() {
@@ -760,45 +838,6 @@
     `;
   }
 
-  function renderRecheckQueue() {
-    const list = state.runtime?.pendingRechecks || [];
-    const el = $("#recheck-notice");
-    if (!el) return;
-    if (list.length === 0) {
-      el.classList.add("hidden");
-      return;
-    }
-    const sorted = [...list].sort((a, b) => {
-      if (a.queued !== b.queued) return a.queued ? -1 : 1;
-      return String(a.dueAt || "").localeCompare(String(b.dueAt || ""));
-    });
-    const first = sorted[0];
-    const who = first.account ? maskAccount(first.account) : first.provider;
-    const timing = first.queued
-      ? tr("排队复测中", "Recheck queued")
-      : tr(`${fmtCountdown(first.dueAt)}复测`, `recheck ${fmtCountdown(first.dueAt)}`);
-    const detail =
-      sorted.length === 1
-        ? `${esc(who)} · ${esc(first.firstPrediction || "-")} (${esc(fmtPct(first.firstProbability))}) · ${esc(timing)}`
-        : esc(
-            tr(
-              `${who} 等 ${sorted.length} 个账号 · 最快${timing}`,
-              `${who} + ${sorted.length - 1} more · next ${timing}`,
-            ),
-          );
-    const titleText = tr(`待二次确认 (${sorted.length})`, `Pending Recheck (${sorted.length})`);
-    el.innerHTML = `
-      <div class="notice-head">
-        <span class="notice-title"><span class="notice-dot"></span>${esc(titleText)}</span>
-        <div class="notice-actions">
-          <button class="btn ghost small" type="button" data-focus-rechecks="1">${esc(tr("查看", "View"))}</button>
-        </div>
-      </div>
-      <div class="notice-detail">${detail}</div>
-    `;
-    el.classList.remove("hidden");
-  }
-
   function renderRules() {
     const rules = state.config?.targets || [];
     const el = $("#rules-list");
@@ -838,27 +877,6 @@
         `;
       })
       .join("");
-  }
-
-  function renderProxyRiskBanner() {
-    const risks = Object.values(state.runtime?.proxyRiskAlerts || {});
-    const el = $("#proxy-risk-banner");
-    if (!risks.length) {
-      el.classList.add("hidden");
-      return;
-    }
-    const r = risks[0];
-    const accList = (r.accounts || []).map(maskAccount).join(", ");
-    el.innerHTML = `
-      <div class="notice-head">
-        <span class="notice-title"><span class="notice-dot"></span>${esc(tr("代理 / IP 并发风控预警", "Shared Proxy / IP Risk"))}</span>
-        <div class="notice-actions">
-          <button class="btn ghost small" type="button" data-dismiss-proxy-risk="${esc(r.provider)}">${esc(tr("我知道了", "Dismiss"))}</button>
-        </div>
-      </div>
-      <div class="notice-detail">${esc(maskText(tx(r.hint)))}${accList ? esc(tr(`（涉及：${accList}）`, ` (${accList})`)) : ""}</div>
-    `;
-    el.classList.remove("hidden");
   }
 
   function sortByAccountOrder(items, getKey) {
@@ -1845,10 +1863,8 @@
 
   function renderRuntimeViews() {
     renderHealth();
-    renderProxyRiskBanner();
-    renderRunningBanner();
+    renderStatusTray();
     renderKpis();
-    renderRecheckQueue();
     renderAccounts();
     renderProbe();
     renderEvents();
@@ -2104,7 +2120,7 @@
     $$(".panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     panel.classList.add("active");
-    $("#app")?.classList.toggle("has-sticky-footer", tabName === "policy" || tabName === "notify");
+    setStatusPopoverOpen(false);
   }
 
   function closeRuleForm() {
@@ -2386,12 +2402,15 @@
         }
       });
 
-    $("#running-banner")?.addEventListener("click", (e) => {
-      const cancelBtn = e.target.closest?.("[data-cancel-task]");
-      if (cancelBtn) requestCancelCurrent(cancelBtn);
+    $("#btn-status-pill")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setStatusPopoverOpen(!statusPopoverOpen);
     });
 
     document.addEventListener("click", (e) => {
+      if (statusPopoverOpen && !e.target.closest?.("#status-tray")) {
+        setStatusPopoverOpen(false);
+      }
       const trigger = e.target.closest?.("[data-open-job]");
       if (!trigger) return;
       const jobId = trigger.dataset.openJob || "";
@@ -2458,6 +2477,10 @@
       if (e.key === "Escape") {
         if (jobDetailState.open) {
           closeJobDetail();
+          return;
+        }
+        if (statusPopoverOpen) {
+          setStatusPopoverOpen(false);
           return;
         }
         if (!$("#add-rule-form")?.classList.contains("hidden")) {
@@ -2968,24 +2991,49 @@
 
     $("#btn-check-bank")?.addEventListener("click", () => triggerBankCheck($("#btn-check-bank")));
 
-    $("#conn-banner")?.addEventListener("click", (e) => {
+    $("#status-popover")?.addEventListener("click", async (e) => {
+      const cancelBtn = e.target.closest?.("[data-cancel-task]");
+      if (cancelBtn) {
+        requestCancelCurrent(cancelBtn);
+        return;
+      }
       if (e.target.closest?.("[data-reconnect-sse]")) {
         sseRetryAttempt = 0;
         connectSSE();
         loadBootstrap(true).catch(() => {});
+        return;
       }
-    });
-
-    $("#missing-fp-banner").addEventListener("click", (e) => {
-      if (e.target.closest?.("[data-retry-bank]")) {
-        triggerBankCheck(e.target.closest("[data-retry-bank]"));
-      } else if (e.target.closest?.("[data-open-policy-conn]")) {
+      const retryBankBtn = e.target.closest?.("[data-retry-bank]");
+      if (retryBankBtn) {
+        triggerBankCheck(retryBankBtn);
+        return;
+      }
+      if (e.target.closest?.("[data-open-policy-conn]")) {
+        setStatusPopoverOpen(false);
         activateTab("policy");
         const adv = $("#panel-policy details.card");
         if (adv) {
           adv.open = true;
           adv.scrollIntoView({ behavior: "smooth", block: "nearest" });
         }
+        return;
+      }
+      if (e.target.closest?.("[data-focus-rechecks]")) {
+        setStatusPopoverOpen(false);
+        activateTab("overview");
+        accountFilter = "issues";
+        renderAccounts();
+        $("#accounts-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return;
+      }
+      const dismissBtn = e.target.closest?.("[data-dismiss-proxy-risk]");
+      const prov = dismissBtn?.dataset?.dismissProxyRisk;
+      if (prov) {
+        try {
+          await api("proxy-risk/dismiss", { method: "POST", body: { provider: prov } });
+          if (state.runtime?.proxyRiskAlerts) delete state.runtime.proxyRiskAlerts[prov];
+          renderStatusTray();
+        } catch {}
       }
     });
 
@@ -3062,24 +3110,6 @@
         }
       });
     });
-
-    $("#recheck-notice")?.addEventListener("click", (e) => {
-      if (!e.target.closest?.("[data-focus-rechecks]")) return;
-      activateTab("overview");
-      accountFilter = "issues";
-      renderAccounts();
-      $("#accounts-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    });
-
-    $("#proxy-risk-banner").addEventListener("click", async (e) => {
-      const btn = e.target.closest?.("[data-dismiss-proxy-risk]");
-      const prov = btn?.dataset?.dismissProxyRisk;
-      if (!prov) return;
-      try {
-        await api("proxy-risk/dismiss", { method: "POST", body: { provider: prov } });
-        $("#proxy-risk-banner").classList.add("hidden");
-      } catch {}
-    });
   }
 
   window.guardI18n?.applyDom();
@@ -3121,7 +3151,7 @@
     kpiTickTimer = setInterval(() => {
       if (!document.hidden && state.config && state.runtime) {
         renderKpis();
-        renderRecheckQueue();
+        renderStatusTray();
       }
     }, 15000);
   }

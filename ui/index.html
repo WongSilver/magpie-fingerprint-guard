@@ -36,13 +36,19 @@
         </div>
       </header>
 
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="overview" role="tab">总览</button>
-        <button class="tab" data-tab="probe" role="tab">单次校验</button>
-        <button class="tab" data-tab="policy" role="tab">策略</button>
-        <button class="tab" data-tab="notify" role="tab">推送</button>
-        <button class="tab" data-tab="events" role="tab">日志</button>
-      </nav>
+      <div class="tabs-bar">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="overview" role="tab">总览</button>
+          <button class="tab" data-tab="probe" role="tab">单次校验</button>
+          <button class="tab" data-tab="policy" role="tab">策略</button>
+          <button class="tab" data-tab="notify" role="tab">推送</button>
+          <button class="tab" data-tab="events" role="tab">日志</button>
+        </nav>
+        <div id="status-tray" class="status-tray hidden">
+          <button id="btn-status-pill" class="status-pill" type="button" aria-expanded="false" aria-controls="status-popover"></button>
+          <div id="status-popover" class="status-popover hidden" role="region" aria-label="运行状态与提醒"></div>
+        </div>
+      </div>
 
       <!-- Tab 1: 总览 -->
       <section id="panel-overview" class="panel active">
@@ -751,15 +757,7 @@
         </div>
       </section>
 
-      <!-- Non-intrusive Floating Notice & Activity Dock (0px layout shift) -->
-      <div id="notice-dock" class="notice-dock" aria-live="polite">
-        <div id="toast" class="toast hidden" role="status"></div>
-        <div id="running-banner" class="float-notice info hidden"></div>
-        <div id="recheck-notice" class="float-notice warn hidden"></div>
-        <div id="proxy-risk-banner" class="float-notice danger hidden"></div>
-        <div id="missing-fp-banner" class="float-notice warn hidden"></div>
-        <div id="conn-banner" class="float-notice warn hidden"></div>
-      </div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
       <!-- Global Check Detail Modal -->
       <div id="job-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="job-detail-title">
