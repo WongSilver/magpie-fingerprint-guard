@@ -828,11 +828,6 @@ export class GuardEngine extends EventEmitter {
         }
         return;
       }
-      const intervalMs = Math.max(5, Number(cfg.schedule.intervalMinutes || 120)) * 60 * 1000;
-      const last = this.stateStore.state.lastPatrolAt ? Date.parse(this.stateStore.state.lastPatrolAt) : NaN;
-      if (Number.isFinite(last) && Date.now() - last < Math.min(intervalMs * 0.5, 5 * 60 * 1000)) {
-        return;
-      }
       const res = await this.runPatrol({ trigger: "schedule" });
       if (res?.skipped === "gateway_unavailable") {
         this.gatewayOfflineStreak = Math.min(this.gatewayOfflineStreak + 1, 3);
@@ -921,12 +916,22 @@ export class GuardEngine extends EventEmitter {
   async runPatrol({ trigger = "manual", skipHealthCheck = false, preResolvedItems = null } = {}) {
     return this.enqueue(async () => {
       const cfg = this.configStore.get();
+      const emptySummary = (skipped) => ({ trigger, skipped, total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 });
+      if (this.stopped) return emptySummary("stopped");
+      if (trigger === "schedule") {
+        if (!this.isAutoGuardEnabled() || !cfg.schedule.enabled) return emptySummary("disabled");
+        const intervalMs = Math.max(5, Number(cfg.schedule.intervalMinutes || 120)) * 60 * 1000;
+        const last = this.stateStore.state.lastPatrolAt ? Date.parse(this.stateStore.state.lastPatrolAt) : NaN;
+        if (Number.isFinite(last) && Date.now() - last < Math.min(intervalMs * 0.5, 5 * 60 * 1000)) {
+          return emptySummary("recent");
+        }
+      }
       const startedAt = Date.now();
 
       if (!skipHealthCheck && typeof this.fpClient?.checkHealth === "function") {
         const fpHealth = await this.fpClient.checkHealth();
         if (!fpHealth?.ok) {
-          const summary = { trigger, skipped: "gateway_unavailable", total: 0, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
+          const summary = emptySummary("gateway_unavailable");
           if (this.stateStore.state.events[0]?.type !== "patrol_skipped_gateway") {
             this.stateStore.addEvent({
               type: "patrol_skipped_gateway",
@@ -1396,10 +1401,17 @@ export class GuardEngine extends EventEmitter {
           return;
         }
         this.pendingRechecks.delete(key);
+        let stateDirty = false;
         if (this.stateStore.state.pendingRechecks?.[key]) {
           delete this.stateStore.state.pendingRechecks[key];
-          this.stateStore.save();
+          stateDirty = true;
         }
+        const skInit = this.resolveStateKey(entry.provider, entry.account, entry.model);
+        if (this.stateStore.state.accountStates[skInit]?.recheckDueAt) {
+          this.stateStore.state.accountStates[skInit].recheckDueAt = null;
+          stateDirty = true;
+        }
+        if (stateDirty) this.stateStore.save();
 
         const abortController = new AbortController();
         this.activeRecheckBatchId = batchId;
@@ -1501,6 +1513,11 @@ export class GuardEngine extends EventEmitter {
         delete this.stateStore.state.pendingRechecks[k];
         changed = true;
       }
+    }
+    const sk = this.resolveStateKey(provider, account, model);
+    if (this.stateStore.state.accountStates[sk]?.recheckDueAt) {
+      this.stateStore.state.accountStates[sk].recheckDueAt = null;
+      changed = true;
     }
     if (changed) this.stateStore.save();
     if (affectedBatchId && !this.hasPendingRechecksForBatch(affectedBatchId)) {
@@ -1954,6 +1971,12 @@ export class GuardEngine extends EventEmitter {
     for (const [key, entry] of Object.entries(this.stateStore.state.pendingRechecks || {})) {
       if (entry?.provider === provider && norm(entry?.account) === targetAcc) {
         delete this.stateStore.state.pendingRechecks[key];
+        changed = true;
+      }
+    }
+    for (const st of Object.values(this.stateStore.state.accountStates || {})) {
+      if (st && st.provider === provider && norm(st.account) === targetAcc && st.recheckDueAt) {
+        st.recheckDueAt = null;
         changed = true;
       }
     }

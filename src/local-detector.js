@@ -511,7 +511,10 @@ class ScopedGatewayProxy {
     const srv = this.server;
     this.server = null;
     this.port = 0;
-    await new Promise((resolve) => srv.close(() => resolve()));
+    await new Promise((resolve) => {
+      srv.close(() => resolve());
+      srv.closeAllConnections?.();
+    });
   }
 }
 

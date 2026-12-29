@@ -40,7 +40,9 @@
   let sseRetryTimer = null;
   let fallbackPollTimer = null;
   let runningElapsedTimer = null;
+  let kpiTickTimer = null;
   let lastBootstrapAt = 0;
+  let bootReqSeq = 0;
   let lastSeenCompletionId = null;
   let bootstrapLoadedOnce = false;
   const dirty = { policy: false, notify: false };
@@ -480,7 +482,7 @@
         sseRetryAttempt = 0;
         updateConnBanner(false);
         stopFallbackPoll();
-        if (reconnected) {
+        if (reconnected || !bootstrapLoadedOnce) {
           loadBootstrap(true).catch(() => {});
         }
       };
@@ -535,8 +537,10 @@
   }
 
   async function loadBootstrap(silent = false) {
+    const reqSeq = ++bootReqSeq;
     try {
       const data = await api("bootstrap", { timeoutMs: 18000 });
+      if (reqSeq !== bootReqSeq) return true;
       const firstLoad = !bootstrapLoadedOnce;
       bootstrapLoadedOnce = true;
       lastBootstrapAt = Date.now();
@@ -551,6 +555,7 @@
       renderAll(!silent);
       return true;
     } catch (err) {
+      if (reqSeq !== bootReqSeq) return false;
       if (!bootstrapLoadedOnce) {
         const errHtml = `<div class="empty">${esc(tr("加载失败：", "Load failed: "))}${esc(tx(err.message))} <button class="btn small" type="button" data-retry-boot="1" style="margin-left:8px;">${esc(tr("重试加载", "Retry"))}</button></div>`;
         if ($("#accounts-list")) $("#accounts-list").innerHTML = errHtml;
@@ -2239,6 +2244,17 @@
     });
   }
 
+  function syncStatusIfPolling() {
+    if (sseConnected) return;
+    api("status", { timeoutMs: 6000 })
+      .then((res) => {
+        if (!res?.runtime) return;
+        state.runtime = res.runtime;
+        renderRuntimeViews();
+      })
+      .catch(() => {});
+  }
+
   function bindEvents() {
     bindAccountsDragSort();
     $$(".tab").forEach((btn) => {
@@ -2328,6 +2344,7 @@
       withButtonLoading($("#btn-run-patrol"), tr("启动中…", "Starting…"), async () => {
         try {
           await api("patrol/run", { method: "POST" });
+          syncStatusIfPolling();
           showToast(tr("已开始巡检，顶部将实时显示样本进度", "Patrol started; live progress shown above"), "ok");
         } catch (err) {
           showToast(err.message, "err");
@@ -2538,6 +2555,7 @@
       withButtonLoading($("#btn-run-probe"), tr("启动中…", "Starting…"), async () => {
         try {
           await api("probe", { method: "POST", body: { model, account, api: apiProto } });
+          syncStatusIfPolling();
           showToast(
             tr(`已开始单次校验 ${model}（纯看结果，不熔断不推送）`, `Started read-only probe for ${model}`),
             "ok",
@@ -2684,6 +2702,7 @@
           if (checkData) {
             const params = JSON.parse(checkData);
             await api("check-one", { method: "POST", body: params });
+            syncStatusIfPolling();
             showToast(
               tr(`已开始检测 ${params.account || params.provider} (${params.model})`, `Started check: ${params.account || params.provider} (${params.model})`),
               "ok",
@@ -3068,6 +3087,23 @@
       loadBootstrap(true).catch(() => {});
     }
   });
+  function startKpiTicker() {
+    if (kpiTickTimer) return;
+    kpiTickTimer = setInterval(() => {
+      if (!document.hidden && state.config && state.runtime) {
+        renderKpis();
+        renderRecheckQueue();
+      }
+    }, 15000);
+  }
+
+  function stopKpiTicker() {
+    if (kpiTickTimer) {
+      clearInterval(kpiTickTimer);
+      kpiTickTimer = null;
+    }
+  }
+
   window.addEventListener("pagehide", () => {
     if (sse) {
       try {
@@ -3076,17 +3112,21 @@
       sse = null;
     }
     stopFallbackPoll();
+    stopKpiTicker();
     if (runningElapsedTimer) {
       clearInterval(runningElapsedTimer);
       runningElapsedTimer = null;
     }
   });
-  setInterval(() => {
-    if (!document.hidden && state.config && state.runtime) {
-      renderKpis();
-      renderRecheckQueue();
+  window.addEventListener("pageshow", (e) => {
+    startKpiTicker();
+    if (e.persisted && !sseConnected) {
+      sseRetryAttempt = 0;
+      connectSSE();
+      loadBootstrap(true).catch(() => {});
     }
-  }, 15000);
+  });
+  startKpiTicker();
   loadBootstrap(false);
   connectSSE();
 })();

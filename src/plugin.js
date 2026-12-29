@@ -139,6 +139,8 @@ export async function startGuardService(options = {}) {
   await triggerEnsure();
   if (!srv) scheduleRecovery();
 
+  let closePromise = null;
+
   const handle = {
     get port() {
       return srv?.port ?? port;
@@ -146,22 +148,25 @@ export async function startGuardService(options = {}) {
     get role() {
       return srv ? "owner" : "attached";
     },
-    async close() {
-      if (closed) return;
+    close() {
+      if (closePromise) return closePromise;
       closed = true;
-      if (recoveryTimer) {
-        clearTimeout(recoveryTimer);
-        recoveryTimer = null;
-      }
-      process.off("SIGTERM", onSignal);
-      process.off("SIGINT", onSignal);
-      await booting?.catch(() => {});
-      engine?.stop();
-      await detector?.close();
-      await srv?.close();
-      engine = null;
-      detector = null;
-      srv = null;
+      closePromise = (async () => {
+        if (recoveryTimer) {
+          clearTimeout(recoveryTimer);
+          recoveryTimer = null;
+        }
+        process.off("SIGTERM", onSignal);
+        process.off("SIGINT", onSignal);
+        await booting?.catch(() => {});
+        engine?.stop();
+        await detector?.close();
+        await srv?.close();
+        engine = null;
+        detector = null;
+        srv = null;
+      })();
+      return closePromise;
     },
   };
 

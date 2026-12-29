@@ -486,9 +486,6 @@ export async function startGuardServer({
               engine.rescheduleAuxTimers?.();
             }
           }
-          if (!scheduleChanged && !auxChanged && typeof engine.reschedulePatrol !== "function" && typeof engine.rescheduleAll === "function") {
-            engine.rescheduleAll();
-          }
           sendJson(res, 200, { ok: true, config: sanitizeConfigForUI(saved), nextPatrolAt: engine.nextPatrolAt }, corsHeaders);
           return;
         }
@@ -741,13 +738,16 @@ export async function startGuardServer({
       }
       for (const r of sseClients) {
         try {
-          r.end();
+          r.destroy();
         } catch {
           // ignore
         }
       }
       sseClients.clear();
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
     },
   };
 }

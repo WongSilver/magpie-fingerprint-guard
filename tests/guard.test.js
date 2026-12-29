@@ -232,7 +232,7 @@ describe("GuardEngine two-step confirmation & auto-fuse", () => {
     const dir = makeTmpDir();
     const configStore = new ConfigStore(dir);
     configStore.save({
-      schedule: { enabled: false },
+      schedule: { enabled: true },
       targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
     });
     const stateStore = new StateStore(dir);
@@ -1981,9 +1981,27 @@ describe("Schedule window, HTTP server, and persistence", () => {
         expect(eng.cooldownTimer).not.toBeNull();
         expect(eng.speedTimer).not.toBeNull();
         expect(eng.digestTimer).not.toBeNull();
+
+        // Scheduled patrol queued behind a manual patrol skips duplicate execution inside serial queue
+        detections = 0;
+        const pManual = eng.runPatrol({ trigger: "manual", skipHealthCheck: true });
+        const pSched = eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        const [manualRes, schedRes] = await Promise.all([pManual, pSched]);
+        expect(manualRes.total).toBe(1);
+        expect(schedRes.skipped).toBe("recent");
+        expect(detections).toBe(1);
+
+        // Server close completes promptly even with active keep-alive / SSE connections
+        const sseCtrl = new AbortController();
+        const sseRes = await fetch(`http://127.0.0.1:${srv.port}/api/events?token=${srv.token}`, { signal: sseCtrl.signal });
+        expect(sseRes.status).toBe(200);
+        const closeStart = Date.now();
+        await srv.close();
+        expect(Date.now() - closeStart).toBeLessThan(1500);
+        sseCtrl.abort();
       } finally {
         eng.stop();
-        await srv.close();
+        await srv.close().catch(() => {});
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
