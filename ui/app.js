@@ -10,6 +10,7 @@
     formatPlan,
     fmtTime,
     fmtShortDate,
+    fmtShortDateTime,
     fmtAgo,
     fmtCountdown,
     fmtPct,
@@ -588,14 +589,24 @@
       if (bank?.updating) {
         bankLine.textContent = tr(`lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · 正在同步云端指纹库…`, `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · Syncing cloud bank…`);
       } else if (bank?.ready) {
+        const syncedShort = fmtShortDateTime(bank.lastCheckedAt);
+        const syncedTag = syncedShort ? tr(` · 最后同步 ${syncedShort}`, ` · Synced ${syncedShort}`) : "";
         bankLine.textContent = tr(
-          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} 模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}`,
-          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} models · Built ${fmtShortDate(bank.builtAt) || "-"}`,
+          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} 模型 · 构建于 ${fmtShortDate(bank.builtAt) || "-"}${syncedTag}`,
+          `lmfpd-sdk v${bank.sdkVersion || "0.4.0"} · ${bank.modelCount || 0} models · Built ${fmtShortDate(bank.builtAt) || "-"}${syncedTag}`,
         );
+        const tipParts = [];
+        if (bank.builtAt) tipParts.push(tr(`指纹库构建：${fmtTime(bank.builtAt)}`, `Bank built: ${fmtTime(bank.builtAt)}`));
+        if (bank.lastCheckedAt) {
+          tipParts.push(tr(`最后检查更新：${fmtTime(bank.lastCheckedAt)}（${fmtAgo(bank.lastCheckedAt)}）`, `Last checked: ${fmtTime(bank.lastCheckedAt)} (${fmtAgo(bank.lastCheckedAt)})`));
+        }
+        bankLine.title = tipParts.join(" · ");
       } else if (bank?.error) {
         bankLine.textContent = tr(`指纹库同步失败：${bank.error}`, `Bank sync failed: ${bank.error}`);
+        bankLine.title = "";
       } else {
         bankLine.textContent = tr(`lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · 尚未下载`, `lmfpd-sdk v${bank?.sdkVersion || "0.4.0"} · Not downloaded`);
+        bankLine.title = "";
       }
     }
   }

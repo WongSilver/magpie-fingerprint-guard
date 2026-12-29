@@ -85,6 +85,14 @@
     return m ? `${m[2]}-${m[3]}` : String(iso).slice(0, 10);
   }
 
+  function fmtShortDateTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   function fmtAgo(iso) {
     if (!iso) return "-";
     const t = Date.parse(iso);
@@ -247,6 +255,7 @@
     formatPlan,
     fmtTime,
     fmtShortDate,
+    fmtShortDateTime,
     fmtAgo,
     fmtCountdown,
     fmtPct,

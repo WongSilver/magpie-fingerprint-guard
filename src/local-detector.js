@@ -736,6 +736,7 @@ export class LocalFingerprintDetector {
             remoteBuiltAt: remote.builtAt,
             error: null,
           };
+          this.onBankUpdated?.(this.bankStatus);
           return { ok: true, updated: false, upToDate: true, builtAt: local.builtAt, modelCount: local.modelCount, source: remote.source };
         }
 
