@@ -742,6 +742,21 @@ details[open] > .details-summary::before {
   opacity: 0.6;
 }
 
+.item-row.is-editing {
+  background: color-mix(in srgb, var(--fg) 2.5%, var(--bg));
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  padding: 11px 13px 10px;
+  margin-top: 6px;
+}
+
+.flat-list > .item-row.is-editing:first-child {
+  border-top: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  padding-top: 11px;
+  margin-top: 0;
+}
+
 .drag-handle {
   display: inline-flex;
   align-items: center;
@@ -1138,6 +1153,25 @@ body.is-reordering * {
   padding: 14px;
   margin-bottom: 12px;
   background: color-mix(in srgb, var(--fg) 2%, var(--bg));
+}
+
+.subform.is-inline-edit {
+  margin: 0 0 10px;
+  border-radius: 0 0 8px 8px;
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-top: 1px dashed var(--line);
+}
+
+.subform.is-inline-edit + .item-row {
+  border-top-color: transparent;
+}
+
+.subform.is-inline-edit:last-child {
+  margin-bottom: 2px;
+}
+
+.subform.is-inline-edit .subform-title {
+  display: none;
 }
 
 .subform-actions {

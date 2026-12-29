@@ -72,32 +72,34 @@
             <h2>监控规则</h2>
             <button id="btn-add-rule-toggle" class="btn primary small" type="button">+ 添加模型</button>
           </div>
-          <div id="add-rule-form" class="subform hidden">
-            <div class="subform-title" id="rule-form-title">新增监控规则</div>
-            <div class="form-grid cols-3">
-              <label>
-                <span>监控模型</span>
-                <select id="new-rule-model"></select>
-              </label>
-              <label>
-                <span>账号范围</span>
-                <select id="new-rule-scope">
-                  <option value="all_enabled">全部启用账号</option>
-                  <option value="selected">仅指定账号</option>
-                </select>
-              </label>
-              <label>
-                <span>白名单别名（可选）</span>
-                <input id="new-rule-allowed" type="text" placeholder="留空严格匹配，逗号分隔" />
-              </label>
-            </div>
-            <div id="new-rule-accounts-wrap" class="hidden" style="margin-top: 12px;">
-              <span class="field-label">勾选账号</span>
-              <div id="new-rule-accounts" class="chip-list"></div>
-            </div>
-            <div class="subform-actions">
-              <button id="btn-add-rule-confirm" class="btn primary small" type="button">保存规则</button>
-              <button id="btn-add-rule-cancel" class="btn ghost small" type="button">取消</button>
+          <div id="add-rule-anchor">
+            <div id="add-rule-form" class="subform hidden">
+              <div class="subform-title" id="rule-form-title">新增监控规则</div>
+              <div id="rule-form-grid" class="form-grid cols-3">
+                <label>
+                  <span>监控模型</span>
+                  <select id="new-rule-model"></select>
+                </label>
+                <label id="new-rule-scope-field">
+                  <span>账号范围</span>
+                  <select id="new-rule-scope">
+                    <option value="all_enabled">全部启用账号</option>
+                    <option value="selected">仅指定账号</option>
+                  </select>
+                </label>
+                <label>
+                  <span>白名单别名（可选）</span>
+                  <input id="new-rule-allowed" type="text" placeholder="留空严格匹配，逗号分隔" />
+                </label>
+              </div>
+              <div id="new-rule-accounts-wrap" class="hidden" style="margin-top: 12px;">
+                <span class="field-label">勾选账号</span>
+                <div id="new-rule-accounts" class="chip-list"></div>
+              </div>
+              <div class="subform-actions">
+                <button id="btn-add-rule-confirm" class="btn primary small" type="button">保存规则</button>
+                <button id="btn-add-rule-cancel" class="btn ghost small" type="button">取消</button>
+              </div>
             </div>
           </div>
           <div id="rules-list" class="flat-list"><div class="empty">加载中…</div></div>

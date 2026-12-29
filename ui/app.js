@@ -1142,24 +1142,66 @@
     `;
   }
 
+  function isRuleFormOpen() {
+    const form = $("#add-rule-form");
+    return Boolean(form && !form.classList.contains("hidden"));
+  }
+
+  function parkRuleForm() {
+    const form = $("#add-rule-form");
+    const anchor = $("#add-rule-anchor");
+    if (!form || !anchor) return;
+    form.classList.remove("is-inline-edit");
+    if (form.parentElement !== anchor) anchor.appendChild(form);
+  }
+
+  function mountRuleForm() {
+    const form = $("#add-rule-form");
+    if (!form) return;
+    if (!editingRuleId) {
+      parkRuleForm();
+      return;
+    }
+    const list = $("#rules-list");
+    const row = list ? [...list.children].find((n) => n.dataset?.ruleId === editingRuleId) : null;
+    if (!row) {
+      closeRuleForm({ rerender: false });
+      return;
+    }
+    form.classList.add("is-inline-edit");
+    row.after(form);
+  }
+
   function renderRules() {
     const rules = state.config?.targets || [];
     const el = $("#rules-list");
+    const form = $("#add-rule-form");
+    const focused = form && form.contains(document.activeElement) ? document.activeElement : null;
+    const selStart = typeof focused?.selectionStart === "number" ? focused.selectionStart : null;
+    const selEnd = typeof focused?.selectionEnd === "number" ? focused.selectionEnd : null;
+
+    parkRuleForm();
+    if (editingRuleId && !rules.some((r) => r.id === editingRuleId)) {
+      closeRuleForm({ rerender: false });
+    }
     if (rules.length === 0) {
       el.innerHTML = `<div class="empty">${esc(tr("还没有监控规则，点击右上角「+ 添加模型」选择一个模型即可开始巡检。", "No monitoring rules yet. Click + Add Rule above to get started."))}</div>`;
       return;
     }
+    const subProviderIds = new Set((state.catalog?.subscriptionProviders || []).map((p) => p.id));
     el.innerHTML = rules
       .map((r) => {
-        const scopeText =
-          r.accountScope === "selected" && r.accounts.length
+        const isEditing = editingRuleId === r.id && isRuleFormOpen();
+        const scopeText = !subProviderIds.has(r.provider)
+          ? tr("API 通道（默认路由）", "API channel (default route)")
+          : r.accountScope === "selected" && r.accounts.length
             ? tr(`指定账号 (${r.accounts.length}个): ${r.accounts.map(maskAccount).join(", ")}`, `Selected (${r.accounts.length}): ${r.accounts.map(maskAccount).join(", ")}`)
             : tr("全部启用中账号", "All enabled accounts");
         const allowText = r.allowedPredictions?.length
           ? tr(` · 白名单: ${r.allowedPredictions.join(", ")}`, ` · Aliases: ${r.allowedPredictions.join(", ")}`)
           : "";
         return `
-          <div class="item-row${r.enabled ? "" : " is-paused"}">
+          <div class="item-row${r.enabled ? "" : " is-paused"}${isEditing ? " is-editing" : ""}" data-rule-id="${esc(r.id)}">
             <div class="item-main">
               <div class="item-title">
                 <span class="mono">${esc(r.model)}</span>
@@ -1174,13 +1216,23 @@
                 <input type="checkbox" data-rule-toggle="${esc(r.id)}" ${r.enabled ? "checked" : ""} />
                 <span>${esc(r.enabled ? tr("启用", "On") : tr("停用", "Off"))}</span>
               </label>
-              <button class="btn ghost small" type="button" data-rule-edit="${esc(r.id)}">${esc(tr("编辑", "Edit"))}</button>
+              <button class="btn ghost small" type="button" data-rule-edit="${esc(r.id)}">${esc(isEditing ? tr("收起", "Close") : tr("编辑", "Edit"))}</button>
               <button class="btn ghost danger small" type="button" data-rule-del="${esc(r.id)}">${esc(tr("删除", "Delete"))}</button>
             </div>
           </div>
         `;
       })
       .join("");
+
+    mountRuleForm();
+    if (focused && form?.contains(focused)) {
+      focused.focus({ preventScroll: true });
+      if (selStart !== null && selEnd !== null && typeof focused.setSelectionRange === "function") {
+        try {
+          focused.setSelectionRange(selStart, selEnd);
+        } catch {}
+      }
+    }
   }
 
   function sortByAccountOrder(items, getKey) {
@@ -1989,7 +2041,8 @@
     return sorted;
   }
 
-  function populateAddRuleDropdown() {
+  function populateAddRuleDropdown({ force = false } = {}) {
+    if (!force && isRuleFormOpen()) return;
     if (renderModelOptions($("#new-rule-model")).length > 0) {
       renderAccountCheckboxesForSelectedModel();
     }
@@ -1998,13 +2051,24 @@
   function renderAccountCheckboxesForSelectedModel() {
     const modelId = $("#new-rule-model").value || "";
     const provider = modelId.includes("/") ? modelId.split("/")[0] : "";
+    const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
+    const isSubscription = Boolean(pInfo);
+    const scopeField = $("#new-rule-scope-field");
+    const grid = $("#rule-form-grid");
+    if (scopeField) scopeField.classList.toggle("hidden", !isSubscription);
+    if (grid) {
+      grid.classList.toggle("cols-3", isSubscription);
+      grid.classList.toggle("cols-2", !isSubscription);
+    }
+    if (!isSubscription) {
+      $("#new-rule-scope").value = "all_enabled";
+    }
     const scope = $("#new-rule-scope").value;
     const wrap = $("#new-rule-accounts-wrap");
     const box = $("#new-rule-accounts");
-    wrap.classList.toggle("hidden", scope !== "selected");
-    if (scope !== "selected") return;
+    wrap.classList.toggle("hidden", !isSubscription || scope !== "selected");
+    if (!isSubscription || scope !== "selected") return;
 
-    const pInfo = (state.catalog?.subscriptionProviders || []).find((p) => p.id === provider);
     const accounts = pInfo?.accounts || [];
     if (accounts.length === 0) {
       box.innerHTML = `<span class="muted small">${esc(tr("该供应商没有多个订阅账号", "This provider has no multiple subscription accounts"))}</span>`;
@@ -2663,18 +2727,25 @@
     setStatusPopoverOpen(false);
   }
 
-  function closeRuleForm() {
+  function closeRuleForm({ rerender = true } = {}) {
+    const wasEditing = Boolean(editingRuleId);
     editingRuleId = null;
+    parkRuleForm();
     $("#add-rule-form")?.classList.add("hidden");
     const modelSel = $("#new-rule-model");
     if (modelSel) modelSel.disabled = false;
     if ($("#new-rule-allowed")) $("#new-rule-allowed").value = "";
     if ($("#rule-form-title")) $("#rule-form-title").textContent = tr("新增监控规则", "Add Monitoring Rule");
     if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存规则", "Save Rule");
+    if (rerender && wasEditing) renderRules();
   }
 
   function openRuleFormForEdit(rule) {
     if (!rule) return;
+    if (editingRuleId === rule.id && isRuleFormOpen()) {
+      closeRuleForm();
+      return;
+    }
     editingRuleId = rule.id;
     const form = $("#add-rule-form");
     const modelSel = $("#new-rule-model");
@@ -2702,6 +2773,7 @@
     if ($("#rule-form-title")) $("#rule-form-title").textContent = tr(`编辑规则：${rule.model}`, `Edit Rule: ${rule.model}`);
     if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存修改", "Save Changes");
     form.classList.remove("hidden");
+    renderRules();
     form.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -3172,13 +3244,17 @@
     $("#btn-add-rule-toggle").addEventListener("click", () => {
       const form = $("#add-rule-form");
       if (!form) return;
-      if (!form.classList.contains("hidden") && !editingRuleId) {
+      if (isRuleFormOpen() && !editingRuleId) {
         closeRuleForm();
         return;
       }
+      const wasEditing = Boolean(editingRuleId);
       editingRuleId = null;
+      parkRuleForm();
+      if (wasEditing) renderRules();
       const modelSel = $("#new-rule-model");
       if (modelSel) modelSel.disabled = false;
+      populateAddRuleDropdown({ force: true });
       $("#new-rule-scope").value = "all_enabled";
       $("#new-rule-allowed").value = "";
       renderAccountCheckboxesForSelectedModel();
@@ -3186,7 +3262,7 @@
       if ($("#btn-add-rule-confirm")) $("#btn-add-rule-confirm").textContent = tr("保存规则", "Save Rule");
       form.classList.remove("hidden");
     });
-    $("#btn-add-rule-cancel").addEventListener("click", closeRuleForm);
+    $("#btn-add-rule-cancel").addEventListener("click", () => closeRuleForm());
     $("#new-rule-model").addEventListener("change", renderAccountCheckboxesForSelectedModel);
     $("#new-rule-scope").addEventListener("change", renderAccountCheckboxesForSelectedModel);
 
@@ -3354,7 +3430,7 @@
         try {
           const res = await api("config", { method: "PUT", body: { targets: nextTargets } });
           state.config = res.config;
-          closeRuleForm();
+          closeRuleForm({ rerender: false });
           renderRules();
           renderAccounts();
           showToast(isEdit ? tr("监控规则已更新", "Rule updated") : tr("监控规则已添加", "Rule added"), "ok");
@@ -3396,7 +3472,7 @@
       const delId = delBtn?.dataset?.ruleDel;
       if (!delId) return;
       if (!requireInlineConfirm(delBtn, tr("确认删除？", "Confirm?"))) return;
-      if (editingRuleId === delId) closeRuleForm();
+      if (editingRuleId === delId) closeRuleForm({ rerender: false });
       const nextTargets = (state.config?.targets || []).filter((r) => r.id !== delId);
       mutateRule(nextTargets, tr("规则已删除", "Rule deleted"));
     });
