@@ -249,16 +249,31 @@
                 </label>
               </div>
               <div class="card-body" id="body-fuse">
-                <div class="form-grid cols-3">
+                <div class="form-grid cols-2" id="fuse-fields-grid">
                   <label>
-                    <span>熔断时长</span>
+                    <span>熔断后恢复方式</span>
+                    <select id="cfg-fuse-recovery">
+                      <option value="recheck_auto">定时复测，恢复后自动回池（推荐）</option>
+                      <option value="recheck_notify">定时复测，恢复后仅通知</option>
+                      <option value="manual">仅手动恢复</option>
+                      <option value="timed">到点直接恢复（不复测）</option>
+                    </select>
+                    <small class="muted" id="fuse-recovery-hint">定期验真，确认恢复真模型后自动启用</small>
+                  </label>
+                  <label id="field-cooldown-hours">
+                    <span>复测间隔（小时）</span>
+                    <input id="cfg-cooldown-hours" type="number" min="1" max="168" step="1" />
+                    <small class="muted">仍处于降智则继续停用，下周期再测</small>
+                  </label>
+                  <label id="field-fuse-duration" class="hidden">
+                    <span>暂停时长</span>
                     <select id="cfg-fuse-duration">
-                      <option value="0">手动恢复（推荐）</option>
                       <option value="1">暂停 1 小时</option>
                       <option value="24">暂停 24 小时</option>
                       <option value="72">暂停 3 天</option>
                       <option value="168">暂停 7 天</option>
                     </select>
+                    <small class="muted">到点直接放回池中，不校验指纹</small>
                   </label>
                   <label>
                     <span>保底保留账号数</span>
@@ -292,39 +307,6 @@
                 <button id="btn-check-bank" class="btn ghost small" type="button">检查更新</button>
               </div>
             </div>
-
-            <details class="group-row" id="card-cooldown">
-              <summary class="group-summary">
-                <div class="row-title">
-                  <span class="caret">▸</span>
-                  <span class="row-name">熔断冷却复测</span>
-                  <span id="summary-cooldown" class="badge muted">每 12h</span>
-                </div>
-                <div class="row-gap" data-stop-toggle>
-                  <label class="switch">
-                    <input id="cfg-cooldown-enabled" type="checkbox" />
-                    <span>开启</span>
-                  </label>
-                </div>
-              </summary>
-              <div class="group-body card-body" id="body-cooldown">
-                <div class="form-grid cols-2">
-                  <label>
-                    <span>复测间隔（小时）</span>
-                    <input id="cfg-cooldown-hours" type="number" min="1" max="168" step="1" />
-                  </label>
-                  <label>
-                    <span>恢复后自动回池</span>
-                    <div class="check-field">
-                      <label class="switch">
-                        <input id="cfg-cooldown-autorestore" type="checkbox" />
-                        <span>测出真模型后自动启用</span>
-                      </label>
-                    </div>
-                  </label>
-                </div>
-              </div>
-            </details>
 
             <details class="group-row" id="card-speed">
               <summary class="group-summary">

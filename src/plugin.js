@@ -11,18 +11,23 @@ function parsePort(val, fallback) {
   return fallback;
 }
 
-async function isCompatibleServiceRunning(port) {
+async function probeServiceState(port) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/_guard/health`, {
       signal: AbortSignal.timeout(1200),
       redirect: "error",
     });
-    if (!res.ok) return false;
-    const data = await res.json();
-    return data?.ok === true && data?.app === "magpie-fingerprint-guard";
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok === true && data?.app === "magpie-fingerprint-guard") return "ok";
+    if (res.status === 503 && data?.draining === true && data?.app === "magpie-fingerprint-guard") return "draining";
+    return "down";
   } catch {
-    return false;
+    return "down";
   }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function startGuardService(options = {}) {
@@ -39,7 +44,19 @@ export async function startGuardService(options = {}) {
 
   const ensureRunning = async () => {
     if (closed || srv) return;
-    if (await isCompatibleServiceRunning(port)) return;
+    const probe = await probeServiceState(port);
+    if (probe === "ok") return;
+    if (probe === "draining") {
+      // Old plugin host is shutting down right now; wait briefly in short steps so handoff completes in ~100ms instead of 1-3s.
+      for (const waitMs of [80, 120, 180, 250, 400]) {
+        if (closed) return;
+        await sleep(waitMs);
+        const next = await probeServiceState(port);
+        if (next === "ok") return;
+        if (next === "down") break;
+      }
+    }
+    if (closed || srv) return;
 
     const configStore = new ConfigStore(dataDir);
     if (pluginAutoCheckBank !== undefined && !configStore.existsOnDisk()) {
@@ -62,38 +79,51 @@ export async function startGuardService(options = {}) {
       magpieClient,
     });
 
-    try {
-      const started = await startGuardServer({
-        port,
-        configStore,
-        stateStore,
-        fpClient: det,
-        magpieClient,
-        engine: eng,
-      });
-      if (closed) {
-        eng.stop();
-        await det.close();
-        await started.close();
-        return;
-      }
-      srv = started;
-      engine = eng;
-      detector = det;
-      started.server.once("close", () => {
-        if (!closed && srv === started) {
-          srv = null;
-          scheduleRecovery(true);
+    const handoffDelays = [100, 150, 250, 400];
+    for (let attempt = 0; attempt <= handoffDelays.length; attempt++) {
+      try {
+        const started = await startGuardServer({
+          port,
+          configStore,
+          stateStore,
+          fpClient: det,
+          magpieClient,
+          engine: eng,
+        });
+        if (closed) {
+          eng.stop();
+          await det.close();
+          await started.close();
+          return;
         }
-      });
-      engine.start();
-    } catch (err) {
-      eng.stop();
-      await det.close().catch(() => {});
-      if (err?.code === "EADDRINUSE" && (await isCompatibleServiceRunning(port))) {
+        srv = started;
+        engine = eng;
+        detector = det;
+        started.server.once("close", () => {
+          if (!closed && srv === started) {
+            srv = null;
+            scheduleRecovery(true);
+          }
+        });
+        engine.start();
         return;
+      } catch (err) {
+        if (err?.code === "EADDRINUSE") {
+          const st = await probeServiceState(port);
+          if (st === "ok") {
+            eng.stop();
+            await det.close().catch(() => {});
+            return;
+          }
+          if (!closed && attempt < handoffDelays.length) {
+            await sleep(handoffDelays[attempt]);
+            continue;
+          }
+        }
+        eng.stop();
+        await det.close().catch(() => {});
+        throw err;
       }
-      throw err;
     }
   };
 
@@ -112,7 +142,7 @@ export async function startGuardService(options = {}) {
     if (closed || srv) return;
     if (resetBackoff) recoveryAttempt = 0;
     if (recoveryTimer) clearTimeout(recoveryTimer);
-    const delays = [1000, 2000, 4000, 8000, 10000];
+    const delays = [250, 500, 1000, 2000, 3000];
     const delayMs = delays[Math.min(recoveryAttempt, delays.length - 1)];
     recoveryAttempt++;
     recoveryTimer = setTimeout(() => {

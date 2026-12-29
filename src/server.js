@@ -192,6 +192,7 @@ export async function startGuardServer({
   const token = loadOrCreateAuthToken(configStore?.dataDir || stateStore?.dataDir || "");
   const sseClients = new Set();
   const knownUiOrigins = new Set();
+  let draining = false;
 
   const addKnownUiOrigin = (originStr) => {
     if (knownUiOrigins.has(originStr)) {
@@ -295,6 +296,10 @@ export async function startGuardServer({
       }
 
       if (pathname === "/_guard/health" && req.method === "GET") {
+        if (draining) {
+          sendJson(res, 503, { ok: false, draining: true, app: "magpie-fingerprint-guard", protocol: 1, version, port, pid: process.pid }, corsHeaders);
+          return;
+        }
         sendJson(res, 200, { ok: true, app: "magpie-fingerprint-guard", protocol: 1, version, port, pid: process.pid }, corsHeaders);
         return;
       }
@@ -733,6 +738,7 @@ export async function startGuardServer({
     token,
     server,
     async close() {
+      draining = true;
       engine.off("update", onEngineUpdate);
       if (sseFlushTimer) {
         clearTimeout(sseFlushTimer);

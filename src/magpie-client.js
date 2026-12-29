@@ -56,6 +56,10 @@ export function isQuotaExhausted(account, nowMs = Date.now()) {
   return false;
 }
 
+export function isMagpieQuotaCapError(error) {
+  return /usage cap reached|held at the usage cap|allowance used up|usage_limit_reached/i.test(String(error || ""));
+}
+
 export class MagpieClient {
   constructor({ getConfig, fetchImpl = globalThis.fetch, quotaCacheTtlMs = 15000 } = {}) {
     this.getConfig = getConfig;
@@ -370,10 +374,10 @@ export class MagpieClient {
     return list;
   }
 
-  async getSubscriptionProviders() {
+  async getSubscriptionProviders({ forceQuotas = false } = {}) {
     const [data, quotasMap] = await Promise.all([
       this.api("GET", "/api/providers", { timeoutMs: 10000 }),
-      this.getQuotasMap().catch(() => new Map()),
+      this.getQuotasMap({ force: forceQuotas }).catch(() => new Map()),
     ]);
     return this.parseSubscriptionProviders(data, quotasMap);
   }

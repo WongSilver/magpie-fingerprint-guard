@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { ConfigStore, MASKED_PLACEHOLDER, sanitizeConfigForUI } from "../src/config.js";
+import { ConfigStore, MASKED_PLACEHOLDER, getFuseRecoveryMode, sanitizeConfigForUI } from "../src/config.js";
 import { GuardEngine, computeNextPatrolTimeMs, evaluateFingerprintJob, isWithinScheduleWindow } from "../src/engine.js";
 import {
   LocalFingerprintDetector,
@@ -17,8 +17,9 @@ import {
   readBankManifest,
   verifyBankFileChecksum,
 } from "../src/local-detector.js";
-import { MagpieClient, isQuotaExhausted } from "../src/magpie-client.js";
+import { MagpieClient, isMagpieQuotaCapError, isQuotaExhausted } from "../src/magpie-client.js";
 import { buildNotificationContent, dispatchNotifications, fmtBeijingTime, signDingTalk, signFeishu, signWebhookBody } from "../src/notifier.js";
+import { startGuardService } from "../src/plugin.js";
 import { startGuardServer } from "../src/server.js";
 import { analyzeUsageTail, scanUsageSpeedAsync } from "../src/speed-watch.js";
 import { StateStore, isValidJobId } from "../src/storage.js";
@@ -2125,6 +2126,249 @@ describe("Schedule window, HTTP server, and persistence", () => {
       } finally {
         eng.stop();
         await srv.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.9.18: mutually exclusive fuse recovery mode, restart-safe in-flight recheck, fresh retry prompt, usage-cap skip, and fast handoff", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. Mutually exclusive recovery mode normalization
+      const cs = new ConfigStore(dir);
+      expect(getFuseRecoveryMode(cs.get())).toBe("recheck_notify");
+
+      cs.save({ fuse: { durationHours: 24 } });
+      expect(getFuseRecoveryMode(cs.get())).toBe("timed");
+      expect(cs.get().cooldownRecheck.enabled).toBe(false);
+      expect(cs.get().cooldownRecheck.autoRestore).toBe(false);
+
+      cs.save({ cooldownRecheck: { enabled: true, intervalHours: 8, autoRestore: true } });
+      expect(getFuseRecoveryMode(cs.get())).toBe("recheck_auto");
+      expect(cs.get().fuse.durationHours).toBe(0);
+      expect(cs.get().cooldownRecheck.intervalHours).toBe(8);
+
+      cs.save({ fuse: { durationHours: 0 }, cooldownRecheck: { enabled: false, autoRestore: true } });
+      expect(getFuseRecoveryMode(cs.get())).toBe("manual");
+      expect(cs.get().cooldownRecheck.autoRestore).toBe(false);
+
+      // 2. Mid-recheck process stop preserves pendingRechecks on disk so next boot resumes cleanly
+      const recDir = makeTmpDir();
+      try {
+        const rcs = new ConfigStore(recDir);
+        rcs.save({ schedule: { enabled: false }, recheck: { enabled: true, delayMinutes: 0.1 }, fuse: { enabled: false } });
+        const rss1 = new StateStore(recDir);
+        let startedResolve;
+        const startedP = new Promise((r) => { startedResolve = r; });
+
+        const eng1 = new GuardEngine({
+          configStore: rcs,
+          stateStore: rss1,
+          fpClient: {
+            handlesSampleRetries: true,
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async (_opts, { signal }) => {
+              startedResolve();
+              await new Promise((resolve) => {
+                const t = setTimeout(resolve, 5000);
+                signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+              });
+              return makeJob({ id: "j-aborted", state: "cancelled", targetState: "cancelled", decision: null });
+            },
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "sjz@example.com", enabled: true }] }],
+          },
+          notifyFn: async () => [],
+        });
+
+        eng1.scheduleRecheck(
+          { provider: "codex", providerName: "ChatGPT", agent: "codex", account: "sjz@example.com", model: "codex/gpt-6.3-astra" },
+          { prediction: "gpt-5.6-luna", probability: 0.99 },
+        );
+        // Trigger quickly for test
+        const key = "codex::sjz@example.com::codex/gpt-6.3-astra";
+        eng1.armRecheckTimer(key, rss1.state.pendingRechecks[key], 15);
+        await startedP;
+        // Mid-flight: hidden from duplicate pending list while running, but STILL persisted on disk!
+        expect(eng1.getRuntimeSnapshot().pendingRechecks.length).toBe(0);
+        expect(Object.keys(rss1.state.pendingRechecks)).toContain(key);
+        // Simulate SIGTERM restart mid-recheck
+        eng1.stop();
+        await eng1.queue;
+        // Disk state STILL holds pending recheck for the next process
+        const rss2 = new StateStore(recDir);
+        expect(Object.keys(rss2.state.pendingRechecks)).toContain(key);
+
+        let resumedCalls = 0;
+        const eng2 = new GuardEngine({
+          configStore: rcs,
+          stateStore: rss2,
+          fpClient: {
+            handlesSampleRetries: true,
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async () => {
+              resumedCalls++;
+              return makeJob({ id: "j-resumed", prediction: "gpt-6.3-astra", probability: 0.99 });
+            },
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "sjz@example.com", enabled: true }] }],
+          },
+          notifyFn: async () => [],
+        });
+        eng2.restorePendingRechecks();
+        expect(eng2.pendingRechecks.size).toBe(1);
+        // Shorten timer to run right away and verify completion clears disk
+        eng2.armRecheckTimer(key, rss2.state.pendingRechecks[key], 10);
+        await new Promise((r) => setTimeout(r, 80));
+        await eng2.queue;
+        expect(resumedCalls).toBe(1);
+        expect(Object.keys(rss2.state.pendingRechecks).length).toBe(0);
+        expect(rss2.state.accountStates[eng2.resolveStateKey("codex", "sjz@example.com", "codex/gpt-6.3-astra")].status).toBe("healthy");
+        eng2.stop();
+      } finally {
+        fs.rmSync(recDir, { recursive: true, force: true });
+      }
+
+      // 3. Fresh challenge prompt is regenerated on sample retry (avoids repeating content-filtered prompt)
+      let genSeq = 0;
+      const seenPrompts = [];
+      const retryDet = new LocalFingerprintDetector({
+        dataDir: dir,
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:9", bankSource: dir }, bank: { autoCheck: false } }),
+        loadDetectorImpl: async () => ({
+          builtAt: "2026-12-29T00:00:00Z",
+          analyze: () => ({
+            decision: "scored",
+            prediction: "gpt-6.3-astra",
+            prediction_name: "GPT-6.3 Astra",
+            results: [{ model: "gpt-6.3-astra", display_name: "GPT-6.3 Astra", probability: 0.99, score: 4.1 }],
+          }),
+        }),
+        generateChallengesImpl: (count = 3, used = []) => {
+          const out = [];
+          for (let i = 0; i < count; i++) {
+            genSeq++;
+            const len = 295 + genSeq;
+            out.push({ id: `ch-${genSeq}`, expected_count: used.includes(len) ? len + 10 : len, prompt: `Unique prompt #${genSeq}` });
+          }
+          return out;
+        },
+        requestSampleImpl: async (_cfg, ch) => {
+          seenPrompts.push(ch.prompt);
+          if (ch.id === "ch-1") {
+            return { state: "failed", text: "", raw_text: "", count: 0, expected_count: ch.expected_count, error: "Invalid prompt: flagged by usage policy" };
+          }
+          return { state: "complete", text: "10, 20, 30", raw_text: "10, 20, 30", count: ch.expected_count, expected_count: ch.expected_count, error: null };
+        },
+      });
+      retryDet.proxy.ensureStarted = async () => 19999;
+      retryDet.proxy.registerRoute = () => ({ token: "t", provenance: { session: "s", requestedModel: "codex/gpt-6.3-astra", mismatch: false } });
+      retryDet.proxy.unregisterRoute = () => {};
+      retryDet.lookupRouteProvenance = async () => {};
+      retryDet.getModelsAndAccounts = async () => ({ models: [{ id: "codex/gpt-6.3-astra", nativeEndpoints: ["responses"] }], accounts: [] });
+
+      const retryJob = await retryDet.runSingleDetection(
+        { model: "codex/gpt-6.3-astra", retryOnError: 1 },
+        { sampleRetryDelayMs: 5 },
+      );
+      expect(retryJob.state).toBe("completed");
+      expect(seenPrompts[0]).toBe("Unique prompt #1");
+      expect(seenPrompts[1]).toBe("Unique prompt #4");
+      expect(retryJob.results[0].samples[0].prompt).toBe("Unique prompt #4");
+
+      // 4. Magpie usage-cap 429 during patrol skips cleanly without marking healthy account as red error
+      expect(isMagpieQuotaCapError('HTTP 429: X-Magpie-Account: usage cap reached: every account that serves "gpt-6.3-astra" is held at the usage cap set on it')).toBe(true);
+      expect(isMagpieQuotaCapError("HTTP 502 Bad Gateway")).toBe(false);
+
+      const capDir = makeTmpDir();
+      try {
+        const capCs = new ConfigStore(capDir);
+        capCs.save({
+          schedule: { enabled: true },
+          notifications: { notifyOnError: true },
+          targets: [{ id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled" }],
+        });
+        const capSs = new StateStore(capDir);
+        const stKey = "codex::capped@example.com::codex/gpt-6.3-astra";
+        capSs.state.accountStates[stKey] = {
+          provider: "codex",
+          account: "capped@example.com",
+          model: "codex/gpt-6.3-astra",
+          status: "healthy",
+          lastPrediction: "gpt-6.3-astra",
+          lastProbability: 0.99,
+        };
+        capSs.save();
+
+        let errAlerts = 0;
+        const capEng = new GuardEngine({
+          configStore: capCs,
+          stateStore: capSs,
+          fpClient: {
+            handlesSampleRetries: true,
+            checkHealth: async () => ({ ok: true }),
+            runSingleDetection: async () => ({
+              id: "j-cap",
+              state: "failed",
+              results: [{
+                target: { model: "codex/gpt-6.3-astra", account: "capped@example.com" },
+                state: "failed",
+                samples: [{ state: "failed", error: 'HTTP 429: X-Magpie-Account: usage cap reached: every account that serves "gpt-6.3-astra" is held at the usage cap set on it' }],
+                analysis: null,
+                error: null,
+              }],
+            }),
+          },
+          magpieClient: {
+            getSubscriptionProviders: async () => [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "capped@example.com", enabled: true }] }],
+          },
+          notifyFn: async () => { errAlerts++; return []; },
+        });
+        const pSum = await capEng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(pSum.skippedQuota).toBe(1);
+        expect(pSum.error).toBe(0);
+        expect(errAlerts).toBe(0);
+        expect(capSs.state.accountStates[stKey].status).toBe("healthy");
+        expect(capSs.state.events[0].type).toBe("check_skipped_quota");
+        capEng.stop();
+      } finally {
+        fs.rmSync(capDir, { recursive: true, force: true });
+      }
+
+      // 5. Fast service handoff: new startGuardService takes over port immediately when old host closes
+      const hDir = makeTmpDir();
+      const freePort = await new Promise((resolve, reject) => {
+        const s = http.createServer();
+        s.once("error", reject);
+        s.listen(0, "127.0.0.1", () => {
+          const p = s.address().port;
+          s.close(() => resolve(p));
+        });
+      });
+      try {
+        const h1 = await startGuardService({ port: freePort, dataDir: hDir });
+        const boundPort = h1.port;
+        expect(boundPort).toBe(freePort);
+        expect(h1.role).toBe("owner");
+        // Close h1 and start h2 concurrently to simulate Magpie plugin-host reload
+        const t0 = Date.now();
+        const closeP = new Promise((r) => setTimeout(() => h1.close().then(r), 80));
+        const h2 = await startGuardService({ port: boundPort, dataDir: hDir });
+        await closeP;
+        // Wait briefly if h2 initially attached right before h1 closed; with fast recovery it takes over well under 1s
+        for (let i = 0; i < 20 && h2.role !== "owner"; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(h2.role).toBe("owner");
+        expect(Date.now() - t0).toBeLessThan(1200);
+        const hRes = await fetch(`http://127.0.0.1:${boundPort}/_guard/health`);
+        expect(hRes.status).toBe(200);
+        await h2.close();
+      } finally {
+        fs.rmSync(hDir, { recursive: true, force: true });
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

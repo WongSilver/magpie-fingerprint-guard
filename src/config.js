@@ -331,6 +331,41 @@ function normalizeApi(raw, fallback) {
   return VALID_APIS.includes(fb) ? fb : "auto";
 }
 
+export function getFuseRecoveryMode(cfg) {
+  const hours = Number(cfg?.fuse?.durationHours || 0);
+  if (hours > 0) return "timed";
+  if (cfg?.cooldownRecheck?.enabled) {
+    return cfg?.cooldownRecheck?.autoRestore ? "recheck_auto" : "recheck_notify";
+  }
+  return "manual";
+}
+
+function normalizeFuseRecovery(f, cr, prev, def) {
+  const intervalHours = clampNum(cr.intervalHours ?? prev.cooldownRecheck.intervalHours, 1, 168, def.cooldownRecheck.intervalHours);
+  let durationHours = clampInt(f.durationHours ?? prev.fuse.durationHours, 0, 720, def.fuse.durationHours);
+  let cooldownEnabled = pickBool(cr.enabled, prev.cooldownRecheck.enabled);
+  let autoRestore = pickBool(cr.autoRestore, prev.cooldownRecheck.autoRestore);
+
+  // Enforce a single mutually exclusive recovery mode so timed auto-resume and cooldown recheck never conflict.
+  const explicitDuration = f.durationHours !== undefined;
+  const explicitCooldown = cr.enabled !== undefined;
+  if (explicitDuration && durationHours > 0 && !explicitCooldown) {
+    cooldownEnabled = false;
+    autoRestore = false;
+  } else if (explicitCooldown && cooldownEnabled && !explicitDuration) {
+    durationHours = 0;
+  } else if (durationHours > 0 && cooldownEnabled) {
+    cooldownEnabled = false;
+    autoRestore = false;
+  }
+  if (!cooldownEnabled) autoRestore = false;
+
+  return {
+    durationHours,
+    cooldownRecheck: { enabled: cooldownEnabled, intervalHours, autoRestore },
+  };
+}
+
 export function normalizeConfig(input, existing = null) {
   const def = createDefaultConfig();
   const prev = mergeDefaults(def, existing);
@@ -376,6 +411,8 @@ export function normalizeConfig(input, existing = null) {
       ? prev.accountOrder
       : [];
 
+  const recovery = normalizeFuseRecovery(f, cr, prev, def);
+
   return {
     enabled: pickBool(src.enabled, prev.enabled),
     schedule: {
@@ -417,7 +454,7 @@ export function normalizeConfig(input, existing = null) {
     fuse: {
       enabled: pickBool(f.enabled, prev.fuse.enabled),
       minActiveAccounts: clampInt(f.minActiveAccounts ?? prev.fuse.minActiveAccounts, 0, 50, def.fuse.minActiveAccounts),
-      durationHours: clampInt(f.durationHours ?? prev.fuse.durationHours, 0, 720, def.fuse.durationHours),
+      durationHours: recovery.durationHours,
       alertCooldownMinutes: clampInt(
         f.alertCooldownMinutes ?? prev.fuse.alertCooldownMinutes,
         1,
@@ -425,11 +462,7 @@ export function normalizeConfig(input, existing = null) {
         def.fuse.alertCooldownMinutes,
       ),
     },
-    cooldownRecheck: {
-      enabled: pickBool(cr.enabled, prev.cooldownRecheck.enabled),
-      intervalHours: clampNum(cr.intervalHours ?? prev.cooldownRecheck.intervalHours, 1, 168, def.cooldownRecheck.intervalHours),
-      autoRestore: pickBool(cr.autoRestore, prev.cooldownRecheck.autoRestore),
-    },
+    cooldownRecheck: recovery.cooldownRecheck,
     speedWatch: {
       enabled: pickBool(sw.enabled, prev.speedWatch.enabled),
       intervalMinutes: clampInt(sw.intervalMinutes ?? prev.speedWatch.intervalMinutes, 5, 240, def.speedWatch.intervalMinutes),

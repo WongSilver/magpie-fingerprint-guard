@@ -1,8 +1,8 @@
 import { EventEmitter } from "node:events";
-import { stripProviderPrefix } from "./config.js";
+import { getFuseRecoveryMode, stripProviderPrefix } from "./config.js";
 import { buildJobDetailRecord, evaluateFingerprintJob, isModelMatch, makeErrorEvaluation } from "./evaluator.js";
 import { sleepAbortable } from "./local-detector.js";
-import { isQuotaExhausted } from "./magpie-client.js";
+import { isMagpieQuotaCapError, isQuotaExhausted } from "./magpie-client.js";
 import { dispatchNotifications, fmtBeijingTime } from "./notifier.js";
 import { computeNextPatrolTimeMs, getBeijingHour, isWithinScheduleWindow } from "./scheduler.js";
 import { scanUsageSpeedAsync } from "./speed-watch.js";
@@ -46,6 +46,7 @@ export class GuardEngine extends EventEmitter {
     this.nextPatrolAt = null;
     this.gatewayOfflineStreak = 0;
     this.cooldownTimer = null;
+    this.cooldownBootTimer = null;
     this.speedTimer = null;
     this.digestTimer = null;
     this.bankTimer = null;
@@ -189,6 +190,12 @@ export class GuardEngine extends EventEmitter {
     for (const [rawKey, entry] of Object.entries(saved)) {
       const dueMs = Date.parse(entry?.dueAt || "");
       if (!entry?.model || !Number.isFinite(dueMs) || now - dueMs > maxStaleMs) {
+        if (entry?.model) {
+          const sk = this.resolveStateKey(entry.provider, entry.account, entry.model);
+          if (this.stateStore.state.accountStates[sk]?.recheckDueAt) {
+            this.stateStore.state.accountStates[sk].recheckDueAt = null;
+          }
+        }
         changed = true;
         continue;
       }
@@ -205,6 +212,10 @@ export class GuardEngine extends EventEmitter {
   }
 
   clearAuxTimers() {
+    if (this.cooldownBootTimer) {
+      clearTimeout(this.cooldownBootTimer);
+      this.cooldownBootTimer = null;
+    }
     for (const key of ["cooldownTimer", "speedTimer", "digestTimer", "bankTimer"]) {
       if (this[key]) {
         clearInterval(this[key]);
@@ -324,6 +335,17 @@ export class GuardEngine extends EventEmitter {
         () => this.runDueCooldownRechecks().catch((e) => console.warn(`[fingerprint-guard] Cooldown recheck error: ${e?.message || e}`)),
         15 * 60 * 1000,
       );
+      // Run an initial due-check shortly after startup so periodic host restarts cannot starve cooldown probes.
+      const hasFused = Object.values(this.stateStore.state.fusedAccounts || {}).some((rec) => rec && !rec.restoredAt);
+      if (hasFused) {
+        this.cooldownBootTimer = setTimeout(() => {
+          this.cooldownBootTimer = null;
+          if (!this.stopped) {
+            this.runDueCooldownRechecks().catch((e) => console.warn(`[fingerprint-guard] Cooldown recheck error: ${e?.message || e}`));
+          }
+        }, 45 * 1000);
+        if (typeof this.cooldownBootTimer.unref === "function") this.cooldownBootTimer.unref();
+      }
     }
     if (autoOn && cfg.speedWatch?.enabled) {
       this.speedTimer = startInterval(
@@ -447,16 +469,17 @@ export class GuardEngine extends EventEmitter {
     try {
       if (typeof this.fpClient?.checkHealth === "function" && !(await this.fpClient.checkHealth())?.ok) return [];
 
-      const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+      const subProviders = await this.magpieClient.getSubscriptionProviders({ forceQuotas: true }).catch(() => []);
       if (!subProviders.length) return [];
 
-      const intervalMs = Math.max(1, Number(cfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
       const checked = [];
 
       for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
-        if (this.stopped || (!force && !this.isAutoGuardEnabled())) break;
+        const liveCfg = this.configStore.get();
+        if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !liveCfg.cooldownRecheck?.enabled))) break;
         if (!rec || rec.restoredAt) continue;
 
+        const intervalMs = Math.max(1, Number(liveCfg.cooldownRecheck?.intervalHours || 12)) * 3600 * 1000;
         const pInfo = subProviders.find((p) => p.id === rec.provider);
         const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
         if (!accInfo || accInfo.enabled) {
@@ -472,7 +495,8 @@ export class GuardEngine extends EventEmitter {
         if (!force && Number.isFinite(lastTs) && Date.now() - lastTs < intervalMs) continue;
 
         const outcome = await this.enqueue(async () => {
-          if (this.stopped || (!force && !this.isAutoGuardEnabled())) return { status: "cancelled" };
+          const curCfg = this.configStore.get();
+          if (this.stopped || (!force && (!this.isAutoGuardEnabled() || !curCfg.cooldownRecheck?.enabled))) return { status: "cancelled" };
           const abortController = new AbortController();
           this.runningTask = {
             type: "cooldown_recheck",
@@ -485,7 +509,7 @@ export class GuardEngine extends EventEmitter {
           };
           this.emitUpdate("cooldown_start");
           try {
-            const rule = (cfg.targets || []).find((r) => r.model === rec.model && r.provider === rec.provider) || {
+            const rule = (curCfg.targets || []).find((r) => r.model === rec.model && r.provider === rec.provider) || {
               provider: rec.provider,
               model: rec.model,
               allowedPredictions: [],
@@ -860,7 +884,7 @@ export class GuardEngine extends EventEmitter {
     const enabledRules = (cfg.targets || []).filter((r) => r.enabled);
     if (!enabledRules.length) return [];
 
-    const subProviders = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+    const subProviders = await this.magpieClient.getSubscriptionProviders({ forceQuotas: true }).catch(() => []);
     const providerMap = new Map(subProviders.map((p) => [p.id, p]));
     const fpAccounts = subProviders.length === 0
       ? (await this.fpClient.getModelsAndAccounts().catch(() => null))?.accounts || []
@@ -949,7 +973,7 @@ export class GuardEngine extends EventEmitter {
       }
 
       const items = Array.isArray(preResolvedItems) ? preResolvedItems : await this.resolvePatrolItems(cfg);
-      const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0 };
+      const summary = { trigger, total: items.length, ok: 0, suspect: 0, degraded: 0, uncertain: 0, error: 0, skippedQuota: 0 };
       if (!items.length) {
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
         this.stateStore.state.lastPatrolDurationMs = Date.now() - startedAt;
@@ -996,7 +1020,8 @@ export class GuardEngine extends EventEmitter {
             signal: abortController.signal,
           });
           if (outcome.status === "cancelled" || abortController.signal.aborted) break;
-          if (outcome.status in summary) summary[outcome.status]++;
+          if (outcome.status === "skipped") summary.skippedQuota++;
+          else if (outcome.status in summary) summary[outcome.status]++;
           else summary.error++;
 
           this.runningTask.progress = i + 1;
@@ -1025,7 +1050,7 @@ export class GuardEngine extends EventEmitter {
           this.recordCompletion({
             type: "patrol",
             level,
-            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
+            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.skippedQuota ? ` · 跳过 ${summary.skippedQuota}` : ""}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
           });
         }
         this.emitUpdate("patrol_done");
@@ -1396,24 +1421,30 @@ export class GuardEngine extends EventEmitter {
       this.emitUpdate("recheck_queued");
 
       this.enqueue(async () => {
-        if (this.stopped || !this.pendingRechecks.has(key)) {
+        const activeEntry = this.pendingRechecks.get(key);
+        if (this.stopped || !activeEntry) {
           if (recheckBatchKey && !this.hasPendingRechecksForBatch(batchId)) {
             await this.flushNotificationBatch(recheckBatchKey);
           }
           return;
         }
-        this.pendingRechecks.delete(key);
-        let stateDirty = false;
-        if (this.stateStore.state.pendingRechecks?.[key]) {
-          delete this.stateStore.state.pendingRechecks[key];
-          stateDirty = true;
-        }
-        const skInit = this.resolveStateKey(entry.provider, entry.account, entry.model);
-        if (this.stateStore.state.accountStates[skInit]?.recheckDueAt) {
-          this.stateStore.state.accountStates[skInit].recheckDueAt = null;
-          stateDirty = true;
-        }
-        if (stateDirty) this.stateStore.save();
+        // Keep state.pendingRechecks[key] persisted on disk until a terminal result or explicit cancel so a host restart mid-recheck resumes cleanly.
+        activeEntry.running = true;
+
+        const clearPersistedRecheck = () => {
+          this.pendingRechecks.delete(key);
+          let dirty = false;
+          if (this.stateStore.state.pendingRechecks?.[key]) {
+            delete this.stateStore.state.pendingRechecks[key];
+            dirty = true;
+          }
+          const skClear = this.resolveStateKey(entry.provider, entry.account, entry.model);
+          if (this.stateStore.state.accountStates[skClear]?.recheckDueAt) {
+            this.stateStore.state.accountStates[skClear].recheckDueAt = null;
+            dirty = true;
+          }
+          if (dirty) this.stateStore.save();
+        };
 
         const abortController = new AbortController();
         this.activeRecheckBatchId = batchId;
@@ -1428,21 +1459,20 @@ export class GuardEngine extends EventEmitter {
         };
         this.emitUpdate("recheck_start");
         let outcome = null;
+        let skippedUnavailable = false;
         try {
           let accountEnabled = true;
           if (entry.account && typeof this.magpieClient?.getSubscriptionProviders === "function") {
-            const subs = await this.magpieClient.getSubscriptionProviders().catch(() => []);
+            const subs = await this.magpieClient.getSubscriptionProviders({ forceQuotas: true }).catch(() => []);
             if (subs.length > 0) {
               const pInfo = subs.find((p) => p.id === entry.provider);
               const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(entry.account));
               if (!accInfo || !accInfo.enabled || isQuotaExhausted(accInfo)) {
+                skippedUnavailable = true;
                 const sk = this.resolveStateKey(entry.provider, entry.account, entry.model);
                 const st = this.stateStore.state.accountStates[sk];
-                if (st) {
-                  st.recheckDueAt = null;
-                  if (st.status === "suspect") st.status = null;
-                  this.stateStore.save();
-                }
+                if (st && st.status === "suspect") st.status = null;
+                clearPersistedRecheck();
                 return;
               }
               accountEnabled = true;
@@ -1468,8 +1498,11 @@ export class GuardEngine extends EventEmitter {
             },
           );
         } finally {
+          if (!this.stopped && !skippedUnavailable) {
+            clearPersistedRecheck();
+          }
           if (this.activeRecheckBatchId === batchId) this.activeRecheckBatchId = null;
-          if (recheckBatchKey && !this.hasPendingRechecksForBatch(batchId)) {
+          if (recheckBatchKey && !this.stopped && !this.hasPendingRechecksForBatch(batchId)) {
             await this.flushNotificationBatch(recheckBatchKey);
           }
           this.runningTask = null;
@@ -1479,6 +1512,8 @@ export class GuardEngine extends EventEmitter {
               this.recordCompletion({ type: "recheck", level: "success", message: `二次确认恢复正常（排除误判）：${label}` });
             } else if (outcome.status === "degraded") {
               this.recordCompletion({ type: "recheck", level: "warning", message: `二次确认降智：${label}（${outcome.fuseResult?.shortSummary || "已告警"}）` });
+            } else if (outcome.status === "cancelled" && !this.stopped) {
+              this.recordCompletion({ type: "recheck", level: "info", message: `已取消二次确认：${label}` });
             }
           }
           this.emitUpdate("recheck_done");
@@ -1490,6 +1525,7 @@ export class GuardEngine extends EventEmitter {
     this.pendingRechecks.set(key, {
       timer,
       queued: false,
+      running: false,
       batchId,
       dueAt: entry.dueAt,
       provider: entry.provider,
@@ -1652,6 +1688,33 @@ export class GuardEngine extends EventEmitter {
     }
 
     if (evaluation.verdict === "error" || evaluation.verdict === "uncertain") {
+      if (
+        evaluation.verdict === "error" &&
+        Boolean(item.account) &&
+        (trigger === "schedule" || trigger === "manual" || trigger === "recheck") &&
+        isMagpieQuotaCapError(evaluation.reason)
+      ) {
+        if (prevState.recheckDueAt || prevState.status === "suspect") {
+          this.updateAccountState(key, item, {
+            ...(prevState.status === "suspect" ? { status: null } : {}),
+            recheckDueAt: null,
+          });
+        }
+        this.stateStore.addEvent({
+          type: "check_skipped_quota",
+          level: "info",
+          phase,
+          trigger,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          jobId: evaluation.jobId,
+          title: `跳过检测（已达额度上限）：${item.account}`,
+          detail: evaluation.reason,
+        });
+        return { status: "skipped", evaluation };
+      }
       const keepDegradedOnDisabled =
         evaluation.verdict === "error" && Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
       if (keepDegradedOnDisabled) {
@@ -1914,7 +1977,8 @@ export class GuardEngine extends EventEmitter {
         };
       }
 
-      const hours = cfg.fuse.durationHours || 0;
+      const recoveryMode = getFuseRecoveryMode(cfg);
+      const hours = recoveryMode === "timed" ? cfg.fuse.durationHours || 0 : 0;
       let disableErr = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) await new Promise((r) => setTimeout(r, 300));
@@ -1928,7 +1992,15 @@ export class GuardEngine extends EventEmitter {
       }
       if (disableErr) throw disableErr;
 
-      const durationText = hours > 0 ? `停用 ${hours} 小时后自动恢复` : "停用直到手动恢复";
+      const intervalH = cfg.cooldownRecheck?.intervalHours ?? 12;
+      const durationText =
+        recoveryMode === "timed"
+          ? `停用 ${hours} 小时后直接恢复`
+          : recoveryMode === "recheck_auto"
+            ? `已停用，每 ${intervalH}h 复测恢复后自动回池`
+            : recoveryMode === "recheck_notify"
+              ? `已停用，每 ${intervalH}h 复测恢复后通知`
+              : "停用直到手动恢复";
       const shortAction = hours > 0 ? `已停 ${hours}h · 剩 ${enabledOthers.length} 个可用` : `已停用 · 剩 ${enabledOthers.length} 个可用`;
       this.stateStore.state.fusedAccounts[this.resolveFuseKey(item.provider, targetAcc.user)] = {
         provider: item.provider,
@@ -2081,16 +2153,18 @@ export class GuardEngine extends EventEmitter {
   }
 
   getRuntimeSnapshot() {
-    const pending = [...this.pendingRechecks.entries()].map(([key, item]) => ({
-      key,
-      provider: item.provider,
-      account: item.account,
-      model: item.model,
-      dueAt: item.dueAt,
-      queued: Boolean(item.queued),
-      firstPrediction: item.firstEval?.prediction || null,
-      firstProbability: item.firstEval?.probability ?? null,
-    }));
+    const pending = [...this.pendingRechecks.entries()]
+      .filter(([, item]) => !item.running)
+      .map(([key, item]) => ({
+        key,
+        provider: item.provider,
+        account: item.account,
+        model: item.model,
+        dueAt: item.dueAt,
+        queued: Boolean(item.queued),
+        firstPrediction: item.firstEval?.prediction || null,
+        firstProbability: item.firstEval?.probability ?? null,
+      }));
 
     const activeProxyRisks = {};
     const riskCutoff = Date.now() - 2 * 60 * 60 * 1000;

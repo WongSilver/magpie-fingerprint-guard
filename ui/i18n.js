@@ -65,12 +65,20 @@
     "预测不符且置信度达标时判为降智（默认 85%）": "Flag degraded when mismatch confidence meets threshold (default 85%)",
     "复测间隔（分钟）": "Recheck delay (min)",
     "自动熔断": "Auto Circuit Breaker",
-    "熔断时长": "Fuse duration",
-    "手动恢复（推荐）": "Manual restore (rec.)",
+    "熔断后恢复方式": "Recovery after fusing",
+    "定时复测，恢复后自动回池（推荐）": "Recheck & auto-enable (rec.)",
+    "定时复测，恢复后仅通知": "Recheck & notify only",
+    "仅手动恢复": "Manual restore only",
+    "到点直接恢复（不复测）": "Resume after timeout (no check)",
+    "定期验真，确认恢复真模型后自动启用": "Periodically re-tests and auto-enables once genuine model returns",
+    "复测间隔（小时）": "Recheck interval (h)",
+    "仍处于降智则继续停用，下周期再测": "Stays paused if still degraded; retries next cycle",
+    "暂停时长": "Pause duration",
     "暂停 1 小时": "Pause 1h",
     "暂停 24 小时": "Pause 24h",
     "暂停 3 天": "Pause 3 days",
     "暂停 7 天": "Pause 7 days",
+    "到点直接放回池中，不校验指纹": "Magpie resumes automatically after timeout without re-checking",
     "保底保留账号数": "Min active accounts",
     "默认 1，防全停": "Default 1, prevents full outage",
     "告警冷却（分钟）": "Alert cooldown (min)",
@@ -80,10 +88,6 @@
     "lmfpd-sdk v0.4.0 · 读取中…": "lmfpd-sdk v0.4.0 · Loading…",
     "自动热更": "Auto-update",
     "检查更新": "Check",
-    "熔断冷却复测": "Cooldown Recheck",
-    "复测间隔（小时）": "Recheck interval (h)",
-    "恢复后自动回池": "Auto-restore on recovery",
-    "测出真模型后自动启用": "Re-enable automatically when genuine model returns",
     "速度 / 模型突变预检": "Speed / Drift Pre-Check",
     "扫描": "Scan",
     "扫描间隔（分钟）": "Scan interval (min)",
@@ -247,6 +251,7 @@
       .replace(/^冷却复测恢复并已自动启用：/, "Cooldown check recovered & re-enabled: ")
       .replace(/^已恢复启用账号：/, "Account re-enabled: ")
       .replace(/^已手动暂停账号：/, "Account paused: ")
+      .replace(/^跳过检测（已达额度上限）：/, "Check skipped (usage cap reached): ")
       .replace(/^检测出错（不熔断）：/, "Check error (no fuse): ")
       .replace(/^置信度不足（不熔断）：/, "Low confidence (no fuse): ")
       .replace(/^已发送每日巡检简报$/, "Daily digest sent")
@@ -267,9 +272,10 @@
       .replace(/^已取消单次校验：/, "Probe cancelled: ")
       .replace(/^单次校验出错：/, "Probe error: ")
       .replace(/^巡检任务已取消$/, "Patrol cancelled")
-      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, e) =>
-        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${e ? ` · Err ${e}` : ""}`,
+      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 跳过 (\d+))?(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, sk, e) =>
+        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${sk ? ` · Skipped ${sk}` : ""}${e ? ` · Err ${e}` : ""}`,
       )
+      .replace(/^已取消二次确认：/, "Recheck cancelled: ")
       .replace(/^已取消检测：/, "Check cancelled: ")
       .replace(/^检测正常：/, "Healthy: ")
       .replace(/^疑似降智：(.+?)，已排程二次确认$/, "Suspected degraded: $1 — recheck scheduled")
@@ -279,7 +285,9 @@
       .replace(/^二次确认降智：/, "Recheck confirmed degraded: ")
       .replace(/^采样部分失败\s*\(([^)]+?)\s*成功\)：/, "Partial sample failure ($1 ok): ")
       .replace(/已自动熔断停用账号\s+(\S+)（停用直到手动恢复，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (manual restore, $2 active left)")
-      .replace(/已自动熔断停用账号\s+(\S+)（停用\s+(\d+)\s+小时后自动恢复，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (auto-resume in $2h, $3 active left)")
+      .replace(/已自动熔断停用账号\s+(\S+)（停用\s+(\d+)\s+小时后(?:自动|直接)恢复，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (auto-resume in $2h, $3 active left)")
+      .replace(/已自动熔断停用账号\s+(\S+)（已停用，每\s+(\d+)h\s+复测恢复后自动回池，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (auto-enable on $2h check, $3 active left)")
+      .replace(/已自动熔断停用账号\s+(\S+)（已停用，每\s+(\d+)h\s+复测恢复后通知，池内仍保留\s+(\d+)\s+个正常可用账号）/g, "Auto-fused $1 (notify on $2h check, $3 active left)")
       .replace(/已自动熔断停用账号\s+(\S+)/g, "Auto-fused $1")
       .replace(/自动熔断未开启（仅告警）/g, "Auto-fuse disabled (alert only)")
       .replace(/非订阅账号目标，不支持账号级熔断/g, "API target — account-level fusing N/A")

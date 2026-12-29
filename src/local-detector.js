@@ -489,6 +489,9 @@ class ScopedGatewayProxy {
               });
             }
           }
+        } catch (err) {
+          // Expected when lmfpd-sdk closes the stream early after collecting enough numbers.
+          if (!res.destroyed && !res.writableEnded && !upstreamAbort.signal.aborted) throw err;
         } finally {
           if (idleTimer) clearTimeout(idleTimer);
           if (!endedNormally) {
@@ -1109,6 +1112,7 @@ export class LocalFingerprintDetector {
 
     const resolvedApi = chooseApi(api, modelInfo);
     const challenges = this.generateChallenges(3);
+    const usedLengths = challenges.map((c) => c.expected_count).filter(Number.isFinite);
     const jobId = `fg-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
     const deadlineMs = Date.now() + Math.max(30, Number(deadlineSeconds) || 300) * 1000;
@@ -1157,7 +1161,7 @@ export class LocalFingerprintDetector {
     };
 
     const runOneSample = async (idx) => {
-      const ch = challenges[idx];
+      let ch = challenges[idx];
       let lastSample = null;
       let lastProv = provenanceList[idx];
 
@@ -1176,6 +1180,17 @@ export class LocalFingerprintDetector {
           return;
         }
         if (attempt > 0) {
+          // Regenerate a fresh challenge on retry so an upstream content-filter/refusal on one prompt doesn't repeat.
+          try {
+            const fresh = this.generateChallenges(1, usedLengths)?.[0];
+            if (fresh?.prompt) {
+              ch = fresh;
+              challenges[idx] = fresh;
+              if (Number.isFinite(fresh.expected_count)) usedLengths.push(fresh.expected_count);
+            }
+          } catch {
+            // keep existing challenge if custom generator doesn't accept usedLengths
+          }
           emitProgress(idx + 1, attempt + 1, "retrying");
           try {
             await sleepAbortable(sampleRetryDelayMs, combinedSignal);

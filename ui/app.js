@@ -440,7 +440,7 @@
 
   function scheduleSSEReconnect() {
     if (sseRetryTimer) return;
-    const delays = [1000, 2000, 4000, 8000, 15000];
+    const delays = [500, 1000, 2000, 4000, 8000, 15000];
     const delay = delays[Math.min(sseRetryAttempt, delays.length - 1)];
     sseRetryAttempt++;
     sseRetryTimer = setTimeout(() => {
@@ -782,6 +782,24 @@
     setStatusPopoverOpen(statusPopoverOpen);
   }
 
+  function deriveFuseRecoveryMode(cfg) {
+    if (Number(cfg?.fuse?.durationHours || 0) > 0) return "timed";
+    if (cfg?.cooldownRecheck?.enabled) {
+      return cfg?.cooldownRecheck?.autoRestore ? "recheck_auto" : "recheck_notify";
+    }
+    return "manual";
+  }
+
+  function formatFuseRecoveryShort(cfg) {
+    const mode = deriveFuseRecoveryMode(cfg);
+    const hours = Number(cfg?.fuse?.durationHours || 24);
+    const interval = Number(cfg?.cooldownRecheck?.intervalHours ?? 12);
+    if (mode === "recheck_auto") return tr(`每 ${interval}h 复测自动回池`, `Auto-enable (${interval}h check)`);
+    if (mode === "recheck_notify") return tr(`每 ${interval}h 复测通知`, `Notify on recovery (${interval}h)`);
+    if (mode === "timed") return tr(`停 ${hours}h 直接恢复`, `Pause ${hours}h (no check)`);
+    return tr("仅手动恢复", "Manual restore");
+  }
+
   function renderKpis() {
     const cfg = state.config;
     const rt = state.runtime;
@@ -809,6 +827,7 @@
       if (sum.suspect) parts.push(tr(`疑似 ${sum.suspect}`, `Suspect ${sum.suspect}`));
       if (sum.degraded) parts.push(tr(`降智 ${sum.degraded}`, `Degraded ${sum.degraded}`));
       if (sum.uncertain) parts.push(tr(`存疑 ${sum.uncertain}`, `Uncertain ${sum.uncertain}`));
+      if (sum.skippedQuota) parts.push(tr(`跳过 ${sum.skippedQuota}`, `Skipped ${sum.skippedQuota}`));
       if (sum.error) parts.push(tr(`出错 ${sum.error}`, `Err ${sum.error}`));
       return parts.join(" · ") || tr(`本次巡检 ${total} 项`, `${total} checked`);
     })();
@@ -828,7 +847,7 @@
       <button type="button" class="kpi" data-kpi-action="issues" title="${esc(tr("筛选查看异常与熔断账号", "Filter degraded & fused accounts"))}">
         <div class="kpi-label">${esc(tr("自动熔断", "Auto Circuit Breaker"))}</div>
         <div class="kpi-value">${esc(cfg.fuse.enabled ? tr(`已开启（${fusedActive} 熔断中）`, `Active (${fusedActive} fused)`) : tr("仅告警", "Alert only"))}</div>
-        <div class="kpi-sub">${esc(tr(`保底留 ${cfg.fuse.minActiveAccounts} 号 · ${cfg.fuse.durationHours > 0 ? `停 ${cfg.fuse.durationHours}h` : "停至手动恢复"}`, `Keep ≥${cfg.fuse.minActiveAccounts} active · ${cfg.fuse.durationHours > 0 ? `Pause ${cfg.fuse.durationHours}h` : "Manual restore"}`))}</div>
+        <div class="kpi-sub">${esc(cfg.fuse.enabled ? `${tr(`保底留 ${cfg.fuse.minActiveAccounts} 号`, `Keep ≥${cfg.fuse.minActiveAccounts} active`)} · ${formatFuseRecoveryShort(cfg)}` : tr("确认降智后只推送不自动停用", "Alerts only; no automatic pause"))}</div>
       </button>
       <button type="button" class="kpi" data-kpi-action="events" title="${esc(tr("查看完整巡检日志", "Open Event Log"))}">
         <div class="kpi-label">${esc(tr("最近一次巡检", "Last Patrol"))}</div>
@@ -1238,13 +1257,11 @@
     $("#cfg-bank-autocheck").checked = cfg.bank?.autoCheck !== false;
 
     $("#cfg-fuse-enabled").checked = cfg.fuse.enabled;
-    $("#cfg-fuse-duration").value = String(cfg.fuse.durationHours);
+    $("#cfg-fuse-recovery").value = deriveFuseRecoveryMode(cfg);
+    $("#cfg-fuse-duration").value = String(cfg.fuse.durationHours > 0 ? cfg.fuse.durationHours : 24);
+    $("#cfg-cooldown-hours").value = cfg.cooldownRecheck?.intervalHours ?? 12;
     $("#cfg-fuse-min-active").value = cfg.fuse.minActiveAccounts;
     $("#cfg-alert-cooldown").value = cfg.fuse.alertCooldownMinutes;
-
-    $("#cfg-cooldown-enabled").checked = cfg.cooldownRecheck?.enabled !== false;
-    $("#cfg-cooldown-hours").value = cfg.cooldownRecheck?.intervalHours ?? 12;
-    $("#cfg-cooldown-autorestore").checked = Boolean(cfg.cooldownRecheck?.autoRestore);
 
     $("#cfg-speed-enabled").checked = cfg.speedWatch?.enabled !== false;
     $("#cfg-speed-interval").value = cfg.speedWatch?.intervalMinutes ?? 20;
@@ -1285,13 +1302,11 @@
     $("#cfg-recheck-delay").value = preset.recheck.delayMinutes;
 
     $("#cfg-fuse-enabled").checked = preset.fuse.enabled;
-    $("#cfg-fuse-duration").value = String(preset.fuse.durationHours);
+    $("#cfg-fuse-recovery").value = deriveFuseRecoveryMode(preset);
+    $("#cfg-fuse-duration").value = String(preset.fuse.durationHours > 0 ? preset.fuse.durationHours : 24);
+    $("#cfg-cooldown-hours").value = preset.cooldownRecheck.intervalHours;
     $("#cfg-fuse-min-active").value = preset.fuse.minActiveAccounts;
     $("#cfg-alert-cooldown").value = preset.fuse.alertCooldownMinutes;
-
-    $("#cfg-cooldown-enabled").checked = preset.cooldownRecheck.enabled;
-    $("#cfg-cooldown-hours").value = preset.cooldownRecheck.intervalHours;
-    $("#cfg-cooldown-autorestore").checked = preset.cooldownRecheck.autoRestore;
 
     $("#cfg-speed-enabled").checked = preset.speedWatch.enabled;
     $("#cfg-speed-interval").value = preset.speedWatch.intervalMinutes;
@@ -1313,9 +1328,29 @@
     $("#body-schedule")?.classList.toggle("is-dimmed", !schedOn);
     $("#field-recheck-delay")?.classList.toggle("is-dimmed", !$("#cfg-recheck-enabled").checked);
     $("#body-fuse")?.classList.toggle("is-dimmed", !$("#cfg-fuse-enabled").checked);
-    $("#body-cooldown")?.classList.toggle("is-dimmed", !$("#cfg-cooldown-enabled").checked);
     $("#body-speed")?.classList.toggle("is-dimmed", !$("#cfg-speed-enabled").checked);
     $("#body-digest")?.classList.toggle("is-dimmed", !$("#cfg-digest-enabled").checked);
+
+    const recMode = $("#cfg-fuse-recovery")?.value || "recheck_notify";
+    const isRecheckMode = recMode === "recheck_auto" || recMode === "recheck_notify";
+    const isTimedMode = recMode === "timed";
+    $("#field-cooldown-hours")?.classList.toggle("hidden", !isRecheckMode);
+    $("#field-fuse-duration")?.classList.toggle("hidden", !isTimedMode);
+    const fuseGrid = $("#fuse-fields-grid");
+    if (fuseGrid) {
+      fuseGrid.classList.toggle("cols-3", recMode === "manual");
+      fuseGrid.classList.toggle("cols-2", recMode !== "manual");
+    }
+    const recHint = $("#fuse-recovery-hint");
+    if (recHint) {
+      const hintMap = {
+        recheck_auto: tr("定期验真，确认恢复真模型后自动启用", "Periodically re-tests and auto-enables once genuine model returns"),
+        recheck_notify: tr("定期验真，恢复真模型后发通知由你手动启用", "Periodically re-tests and notifies you to re-enable manually"),
+        manual: tr("停用后不自动复测，需在总览手动恢复启用", "Stays paused with no rechecks until you enable it manually"),
+        timed: tr("到点由 Magpie 直接放回池中，不校验指纹", "Magpie resumes automatically after timeout without re-checking"),
+      };
+      recHint.textContent = hintMap[recMode] || "";
+    }
 
     const schedBadge = $("#summary-schedule");
     if (schedBadge) {
@@ -1349,19 +1384,6 @@
           ? tr("起止时间不能相同", "Start & end cannot match")
           : `${wdOn ? tr("工作日 ", "Mon–Fri ") : tr("每天 ", "Daily ")}${sh}:00 – ${eh}:00`;
       }
-    }
-
-    const cdOn = $("#cfg-cooldown-enabled")?.checked;
-    const cdHours = $("#cfg-cooldown-hours")?.value || 12;
-    const cdAuto = $("#cfg-cooldown-autorestore")?.checked;
-    const cdSum = $("#summary-cooldown");
-    if (cdSum) {
-      cdSum.className = `badge ${cdOn ? (guardOn ? "info" : "warn") : "muted"}`;
-      cdSum.textContent = cdOn
-        ? guardOn
-          ? tr(`每 ${cdHours}h · ${cdAuto ? "自动回池" : "仅通知"}`, `Every ${cdHours}h · ${cdAuto ? "Auto-enable" : "Notify only"}`)
-          : tr(`每 ${cdHours}h · 已暂停`, `Every ${cdHours}h · Paused`)
-        : tr("已关闭", "Off");
     }
 
     const spOn = $("#cfg-speed-enabled")?.checked;
@@ -1401,8 +1423,8 @@
         Boolean($("#cfg-recheck-enabled")?.checked) === p.recheck.enabled &&
         Number($("#cfg-recheck-delay")?.value) === p.recheck.delayMinutes &&
         Boolean($("#cfg-fuse-enabled")?.checked) === p.fuse.enabled &&
-        Boolean($("#cfg-cooldown-enabled")?.checked) === p.cooldownRecheck.enabled &&
-        Number($("#cfg-cooldown-hours")?.value) === p.cooldownRecheck.intervalHours &&
+        ($("#cfg-fuse-recovery")?.value || "manual") === deriveFuseRecoveryMode(p) &&
+        (!p.cooldownRecheck.enabled || Number($("#cfg-cooldown-hours")?.value) === p.cooldownRecheck.intervalHours) &&
         Boolean($("#cfg-speed-enabled")?.checked) === p.speedWatch.enabled &&
         Number($("#cfg-speed-spike")?.value) === p.speedWatch.spikePercent;
       btn.classList.toggle("active", matches);
@@ -2804,8 +2826,8 @@
       "#cfg-work-end",
       "#cfg-recheck-enabled",
       "#cfg-fuse-enabled",
-      "#cfg-cooldown-enabled",
-      "#cfg-cooldown-autorestore",
+      "#cfg-fuse-recovery",
+      "#cfg-fuse-duration",
       "#cfg-speed-enabled",
       "#cfg-digest-enabled",
       "#cfg-digest-hour",
@@ -2841,6 +2863,11 @@
         return showToast(tr("指定巡检时段的开始小时与结束小时不能相同", "Start hour and end hour cannot be the same"), "warn");
       }
 
+      const recMode = $("#cfg-fuse-recovery")?.value || "recheck_notify";
+      const fuseDurationHours = recMode === "timed" ? Math.max(1, Number($("#cfg-fuse-duration").value) || 24) : 0;
+      const cooldownEnabled = recMode === "recheck_auto" || recMode === "recheck_notify";
+      const cooldownAutoRestore = recMode === "recheck_auto";
+
       const body = {
         schedule: {
           enabled: $("#cfg-schedule-enabled").checked,
@@ -2864,14 +2891,14 @@
         },
         fuse: {
           enabled: $("#cfg-fuse-enabled").checked,
-          durationHours: Number($("#cfg-fuse-duration").value),
+          durationHours: fuseDurationHours,
           minActiveAccounts: Number($("#cfg-fuse-min-active").value),
           alertCooldownMinutes: Number($("#cfg-alert-cooldown").value),
         },
         cooldownRecheck: {
-          enabled: $("#cfg-cooldown-enabled").checked,
+          enabled: cooldownEnabled,
           intervalHours: Number($("#cfg-cooldown-hours").value),
-          autoRestore: $("#cfg-cooldown-autorestore").checked,
+          autoRestore: cooldownAutoRestore,
         },
         speedWatch: {
           enabled: $("#cfg-speed-enabled").checked,
