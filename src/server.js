@@ -273,20 +273,20 @@ export async function startGuardServer({
   };
 
   const server = http.createServer(async (req, res) => {
+    const origin = req.headers.origin;
+    const corsHeaders = {
+      Vary: "Origin",
+      ...(origin && isAllowedOrigin(origin, knownUiOrigins)
+        ? {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+          }
+        : {}),
+    };
     try {
       const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
       const pathname = url.pathname;
-      const origin = req.headers.origin;
-      const corsHeaders = {
-        Vary: "Origin",
-        ...(origin && isAllowedOrigin(origin, knownUiOrigins)
-          ? {
-              "Access-Control-Allow-Origin": origin,
-              "Access-Control-Allow-Headers": "Authorization, Content-Type",
-              "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-            }
-          : {}),
-      };
 
       if (req.method === "OPTIONS") {
         res.writeHead(204, corsHeaders);
@@ -704,11 +704,13 @@ export async function startGuardServer({
         return;
       }
 
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", ...corsHeaders });
       res.end("Not found");
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(res, Number(err?.status) || 500, { error: err?.message || String(err) });
+        const rawStatus = Number(err?.status);
+        const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+        sendJson(res, status, { error: err?.message || String(err) }, corsHeaders);
       }
     }
   });

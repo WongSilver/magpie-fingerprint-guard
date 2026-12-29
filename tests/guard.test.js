@@ -2062,4 +2062,72 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("server error responses include CORS headers for Origin: null and surface friendly last-account error", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      const ss = new StateStore(dir);
+      const mockFetch = async (url) => {
+        if (String(url).includes("/api/providers")) {
+          return new Response(JSON.stringify({
+            providers: [{
+              id: "codex",
+              name: "ChatGPT",
+              account: { agent: "codex", logins: [{ user: "solo@example.com", on: true, active: true }] },
+            }],
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (String(url).includes("/api/login/off")) {
+          return new Response(
+            JSON.stringify({ error: "solo@example.com is the only codex account in use; turn another on first to pause it" }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      };
+      const mc = new MagpieClient({
+        getConfig: () => ({ connection: { magpieWebUrl: "http://127.0.0.1:20808", magpieWebKey: "" } }),
+        fetchImpl: mockFetch,
+      });
+      mc.authenticated = true;
+      mc.resolvedUrl = "http://127.0.0.1:20808";
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: { handlesSampleRetries: true, checkHealth: async () => ({ ok: true }) },
+        magpieClient: mc,
+        notifyFn: async () => [],
+      });
+      const srv = await startGuardServer({
+        port: 0,
+        configStore: cs,
+        stateStore: ss,
+        fpClient: eng.fpClient,
+        magpieClient: mc,
+        engine: eng,
+      });
+      try {
+        const res = await fetch(`http://127.0.0.1:${srv.port}/api/accounts/pause`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${srv.token}`,
+            "Content-Type": "application/json",
+            Origin: "null",
+          },
+          body: JSON.stringify({ provider: "codex", agent: "codex", account: "solo@example.com", hours: 0 }),
+        });
+        expect(res.status).toBe(400);
+        expect(res.headers.get("access-control-allow-origin")).toBe("null");
+        const body = await res.json();
+        expect(body.error).toContain("Magpie 限制");
+        expect(body.error).toContain("solo@example.com");
+      } finally {
+        eng.stop();
+        await srv.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

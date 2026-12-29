@@ -255,7 +255,7 @@
     el.textContent = maskText(tx(msg));
     el.className = "toast" + (kind ? " " + kind : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), kind === "err" ? 5500 : 3800);
   }
 
   async function withButtonLoading(btn, loadingText, fn) {

@@ -397,10 +397,21 @@ export class MagpieClient {
   }
 
   async disableAccount({ agent, user, hours = 0 }) {
-    return this.api("POST", "/api/login/off", {
-      body: { agent, user, hours: Math.max(0, Math.round(Number(hours) || 0)) },
-      timeoutMs: 12000,
-    });
+    try {
+      return await this.api("POST", "/api/login/off", {
+        body: { agent, user, hours: Math.max(0, Math.round(Number(hours) || 0)) },
+        timeoutMs: 12000,
+      });
+    } catch (err) {
+      if (err?.status === 400 && /is the only .+ account in use/i.test(String(err?.message || ""))) {
+        const friendly = new Error(
+          `Magpie 限制：${user} 是当前唯一启用中的账号，无法单独暂停（如需停用全部账号，请到 Magpie「供应商」页停用整个渠道，或先启用其他账号）`,
+        );
+        friendly.status = 400;
+        throw friendly;
+      }
+      throw err;
+    }
   }
 
   async enableAccount({ agent, user }) {
