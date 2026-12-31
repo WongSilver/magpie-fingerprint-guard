@@ -3019,4 +3019,149 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v0.10.4: auth_invalid accounts auto-verify and recover once Magpie reports refreshed login (`seen`)", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      const ss = new StateStore(dir);
+      cs.save({
+        enabled: true,
+        schedule: { enabled: true, intervalMinutes: 120, delayBetweenTargetsSec: 0, onlyWorkHours: false, workDaysOnly: false },
+        recheck: { enabled: true, delayMinutes: 3 },
+        fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0, alertCooldownMinutes: 60, autoDisableAuthInvalid: true },
+        cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+        detection: { retryOnError: 0 },
+        notifications: { notifyOnDegraded: true, notifyOnAuthInvalid: true },
+        targets: [
+          {
+            id: "r-codex",
+            enabled: true,
+            provider: "codex",
+            model: "codex/gpt-6.3-astra",
+            accountScope: "all_enabled",
+            accounts: [],
+            allowedPredictions: [],
+          },
+        ],
+      });
+
+      const accounts = [
+        { user: "relog-disabled@icloud.com", enabled: true, seen: "2026-12-28T01:00:00Z" },
+        { user: "relog-active@icloud.com", enabled: true, seen: "2026-12-28T01:00:00Z" },
+      ];
+      const alerts = [];
+      const enabledCalls = [];
+      let probeCalls = 0;
+      const modeByAcc = {
+        "relog-disabled@icloud.com": "auth",
+        "relog-active@icloud.com": "auth",
+      };
+
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: {
+          checkHealth: async () => ({ ok: true }),
+          runSingleDetection: async ({ account }) => {
+            probeCalls++;
+            if (modeByAcc[account] === "ok") {
+              return makeJob({ id: `j-ok-${probeCalls}`, prediction: "gpt-6.3-astra", probability: 0.99 });
+            }
+            return {
+              id: `j-auth-${probeCalls}`,
+              state: "failed",
+              results: [
+                {
+                  state: "failed",
+                  samples: [{ state: "failed", error: "HTTP 401: ChatGPT: Encountered invalidated oauth token (token_revoked)" }],
+                  provenance: [{ mismatch: false }],
+                  analysis: null,
+                  error: null,
+                },
+              ],
+            };
+          },
+        },
+        magpieClient: {
+          getSubscriptionProviders: async () => [
+            { id: "codex", name: "ChatGPT", agent: "codex", accounts: accounts.map((a) => ({ ...a })) },
+          ],
+          disableAccount: async ({ user }) => {
+            const a = accounts.find((x) => x.user === user);
+            if (a) a.enabled = false;
+          },
+          enableAccount: async ({ user }) => {
+            enabledCalls.push(user);
+            const a = accounts.find((x) => x.user === user);
+            if (a) a.enabled = true;
+          },
+        },
+        notifyFn: async (_cfg, ev) => {
+          alerts.push(ev);
+          return [{ channel: "mock", ok: true }];
+        },
+      });
+
+      try {
+        // 1. Both hit 401: first gets disabled, second stays enabled (minActiveAccounts=1 floor)
+        const s1 = await eng.runPatrol({ trigger: "manual", skipHealthCheck: true });
+        expect(s1.authInvalid).toBe(2);
+        expect(accounts[0].enabled).toBe(false);
+        expect(accounts[1].enabled).toBe(true);
+        const disabledKey = "codex::relog-disabled@icloud.com::codex/gpt-6.3-astra";
+        const activeKey = "codex::relog-active@icloud.com::codex/gpt-6.3-astra";
+        expect(ss.state.accountStates[disabledKey].authInvalidSeenAt).toBe("2026-12-28T01:00:00Z");
+        expect(ss.state.accountStates[activeKey].authInvalidSeenAt).toBe("2026-12-28T01:00:00Z");
+
+        // 2. While `seen` is unchanged: both scheduled patrol and cooldown tick skip completely (0 probes!)
+        const probesAfter1 = probeCalls;
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const sSkip = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(sSkip.total).toBe(0);
+        expect(sSkip.skippedResting).toBe(1);
+        const cdSkip = await eng.runDueCooldownRechecks();
+        expect(cdSkip).toEqual([]);
+        expect(probeCalls).toBe(probesAfter1);
+
+        // 3. User re-logs in `relog-active@icloud.com` in Magpie (`seen` advances), but token STILL returns 401 -> single check, updates authInvalidSeenAt, NO loop & NO duplicate alert!
+        const alertsBeforeRelogFail = alerts.length;
+        accounts[1].seen = "2026-12-31T04:00:00Z";
+        await eng.runDueCooldownRechecks();
+        await eng.queue;
+        expect(probeCalls).toBe(probesAfter1 + 1);
+        expect(ss.state.accountStates[activeKey].status).toBe("auth_invalid");
+        expect(ss.state.accountStates[activeKey].authInvalidSeenAt).toBe("2026-12-31T04:00:00Z");
+        expect(alerts.length).toBe(alertsBeforeRelogFail);
+        // Second tick with same seen does NOT loop!
+        await eng.runDueCooldownRechecks();
+        await eng.queue;
+        expect(probeCalls).toBe(probesAfter1 + 1);
+
+        // 4. User successfully re-logs in BOTH accounts in Magpie (`seen` advances again, tokens now valid) -> BOTH auto-verify and recover with ZERO manual clicks!
+        modeByAcc["relog-disabled@icloud.com"] = "ok";
+        modeByAcc["relog-active@icloud.com"] = "ok";
+        accounts[0].seen = "2026-12-31T04:15:00Z";
+        accounts[1].seen = "2026-12-31T04:15:00Z";
+
+        const cdRes = await eng.runDueCooldownRechecks();
+        await eng.queue;
+        expect(cdRes.length).toBe(1);
+        expect(cdRes[0].status).toBe("recovered");
+        expect(cdRes[0].restored).toBe(true);
+        expect(enabledCalls).toContain("relog-disabled@icloud.com");
+        expect(accounts[0].enabled).toBe(true);
+        expect(ss.state.accountStates[disabledKey].status).toBe("healthy");
+        expect(ss.state.accountStates[disabledKey].authInvalidSeenAt).toBeNull();
+        expect(ss.state.accountStates[activeKey].status).toBe("healthy");
+        expect(ss.state.accountStates[activeKey].authInvalidSeenAt).toBeNull();
+        expect(alerts.some((a) => a.title === "✅ 账号重登已恢复")).toBe(true);
+        expect(alerts.some((a) => a.title === "✅ 账号已恢复并启用")).toBe(true);
+      } finally {
+        eng.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

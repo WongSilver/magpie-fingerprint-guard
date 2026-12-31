@@ -359,6 +359,7 @@ export class MagpieClient {
         paused: Boolean(l.paused),
         offUntil: l.offUntil || null,
         until: l.until || null,
+        seen: l.seen || null,
         enabled: isLoginEnabled(l, offPickSet),
         quotas: quotasMap.get(`${p.id}::${String(l.user || "").toLowerCase()}`) || [],
       }));
