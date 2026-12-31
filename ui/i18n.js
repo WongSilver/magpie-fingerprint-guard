@@ -266,6 +266,8 @@
       .replace(/^复测正常（排除误判）：/, "Recheck healthy (false alarm): ")
       .replace(/^已停用账号复测仍降智（静默，不重复告警）：/, "Paused account still degraded (silent): ")
       .replace(/^已停用账号复测恢复真模型（可手动启用）：/, "Paused account recovered (ready to enable): ")
+      .replace(/^已降智账号复测仍降智（静默，不重复告警）：/, "Degraded account still degraded (silent): ")
+      .replace(/^已降智账号复测恢复真模型：/, "Degraded account recovered: ")
       .replace(/^冷却复测仍处于降智（继续静置）：/, "Cooldown check still degraded: ")
       .replace(/^冷却复测采样出错（下周期再试）：/, "Cooldown check error: ")
       .replace(/^冷却复测已恢复真模型：/, "Cooldown check recovered: ")
@@ -287,8 +289,8 @@
       .replace(/^已重测 (\d+) 个失败项（成功恢复 (\d+) 项）$/, "Retried $1 failed item(s) ($2 recovered)")
       .replace(/^已取消重测失败项$/, "Retry failed items cancelled")
       .replace(/^已取消同题对比（已完成 (\d+\/\d+)）$/, "Shared compare cancelled ($1 done)")
-      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 失效 (\d+))?(?: · 漂移 (\d+))?(?: · 跳过 (\d+))?(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, ai, dr, sk, e) =>
-        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${ai ? ` · Auth ${ai}` : ""}${dr ? ` · Drift ${dr}` : ""}${sk ? ` · Skipped ${sk}` : ""}${e ? ` · Err ${e}` : ""}`,
+      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 失效 (\d+))?(?: · 漂移 (\d+))?(?: · 跳过 (\d+))?(?: · 静置跳过 (\d+))?(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, ai, dr, sk, sr, e) =>
+        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${ai ? ` · Auth ${ai}` : ""}${dr ? ` · Drift ${dr}` : ""}${sk ? ` · Skipped ${sk}` : ""}${sr ? ` · Resting ${sr}` : ""}${e ? ` · Err ${e}` : ""}`,
       )
       .replace(/账号凭证已失效，请前往 Magpie 重新登录或更新密钥/g, "Account credentials invalidated — please sign in again in Magpie")
       .replace(/凭证失效已停用，重新登录后手动恢复/g, "paused on auth error; re-login and enable manually")
@@ -312,9 +314,6 @@
       .replace(/^已取消单次校验：/, "Probe cancelled: ")
       .replace(/^单次校验出错：/, "Probe error: ")
       .replace(/^巡检任务已取消$/, "Patrol cancelled")
-      .replace(/^巡检完成（共 (\d+) 项）：正常 (\d+) · 疑似 (\d+) · 降智 (\d+)(?: · 跳过 (\d+))?(?: · 出错 (\d+))?$/, (_, t, ok, s1, d, sk, e) =>
-        `Patrol done (${t}): OK ${ok} · Suspect ${s1} · Degraded ${d}${sk ? ` · Skipped ${sk}` : ""}${e ? ` · Err ${e}` : ""}`,
-      )
       .replace(/^已取消二次确认：/, "Recheck cancelled: ")
       .replace(/^已取消检测：/, "Check cancelled: ")
       .replace(/^检测正常：/, "Healthy: ")

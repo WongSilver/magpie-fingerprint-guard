@@ -430,7 +430,8 @@ export class GuardEngine extends EventEmitter {
 
       const key = this.resolveStateKey(anom.provider, anom.account, rule.model);
       const rkey = canonicalRecheckKey(anom.provider, anom.account, rule.model);
-      if (this.pendingRechecks.has(rkey) || this.stateStore.state.accountStates[key]?.status === "degraded") continue;
+      const stStatus = this.stateStore.state.accountStates[key]?.status;
+      if (this.pendingRechecks.has(rkey) || stStatus === "degraded" || stStatus === "auth_invalid") continue;
 
       const lastTrig = this.stateStore.state.speedTriggerCooldowns[key] ? Date.parse(this.stateStore.state.speedTriggerCooldowns[key]) : 0;
       if (Date.now() - lastTrig < cooldownMs) continue;
@@ -838,7 +839,9 @@ export class GuardEngine extends EventEmitter {
         degradedCount++;
         fusedCount++;
       } else if (e.type === "confirmed_degraded") degradedCount++;
-      else if (e.type === "cooldown_recovered" || e.type === "cooldown_auto_restored") recoveredCount++;
+      else if (e.type === "cooldown_recovered" || e.type === "cooldown_auto_restored" || e.type === "degraded_recovered") {
+        recoveredCount++;
+      }
     }
 
     let enabledTotal = 0;
@@ -961,6 +964,7 @@ export class GuardEngine extends EventEmitter {
           const wanted = new Set(rule.accounts.map(norm));
           candidates = candidates.filter((a) => wanted.has(norm(a.user)));
         }
+        const activePoolCount = pInfo.accounts.filter((a) => a.enabled && !isQuotaExhausted(a)).length;
         candidates = candidates.filter((a) => a.enabled && !isQuotaExhausted(a));
         for (const acc of candidates) {
           items.push({
@@ -970,6 +974,7 @@ export class GuardEngine extends EventEmitter {
             agent: pInfo.agent,
             account: acc.user,
             accountEnabled: acc.enabled,
+            activePoolCount,
             model: rule.model,
           });
         }
@@ -999,6 +1004,30 @@ export class GuardEngine extends EventEmitter {
       });
     }
     return items;
+  }
+
+  shouldSkipScheduledItem(item, cfg, nowMs = Date.now()) {
+    const key = this.resolveStateKey(item.provider, item.account, item.model);
+    const st = this.stateStore.state.accountStates[key];
+    if (!st) return null;
+    if (st.status === "auth_invalid") return "auth_invalid";
+    if (st.status !== "degraded") return null;
+
+    if (
+      cfg.fuse?.enabled &&
+      item.account &&
+      st.lastFuseAction === "protected_last_account" &&
+      Number.isFinite(item.activePoolCount) &&
+      item.activePoolCount - 1 >= cfg.fuse.minActiveAccounts
+    ) {
+      return null;
+    }
+
+    if (!cfg.cooldownRecheck?.enabled) return "degraded_resting";
+    const intervalMs = Math.max(1, Number(cfg.cooldownRecheck.intervalHours || 12)) * 3600 * 1000;
+    const lastTs = Date.parse(st.lastCheckedAt || "");
+    if (Number.isFinite(lastTs) && nowMs - lastTs < intervalMs) return "degraded_resting";
+    return null;
   }
 
   async runPatrol({ trigger = "manual", skipHealthCheck = false, preResolvedItems = null } = {}) {
@@ -1034,7 +1063,17 @@ export class GuardEngine extends EventEmitter {
         }
       }
 
-      const items = Array.isArray(preResolvedItems) ? preResolvedItems : await this.resolvePatrolItems(cfg);
+      const allItems = Array.isArray(preResolvedItems) ? preResolvedItems : await this.resolvePatrolItems(cfg);
+      const items = [];
+      let skippedResting = 0;
+      if (trigger === "schedule") {
+        for (const item of allItems) {
+          if (this.shouldSkipScheduledItem(item, cfg, startedAt)) skippedResting++;
+          else items.push(item);
+        }
+      } else {
+        items.push(...allItems);
+      }
       const summary = {
         trigger,
         total: items.length,
@@ -1046,6 +1085,7 @@ export class GuardEngine extends EventEmitter {
         routeDrift: 0,
         error: 0,
         skippedQuota: 0,
+        skippedResting,
       };
       if (!items.length) {
         this.stateStore.state.lastPatrolAt = new Date().toISOString();
@@ -1135,7 +1175,7 @@ export class GuardEngine extends EventEmitter {
           this.recordCompletion({
             type: "patrol",
             level,
-            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.authInvalid ? ` · 失效 ${summary.authInvalid}` : ""}${summary.routeDrift ? ` · 漂移 ${summary.routeDrift}` : ""}${summary.skippedQuota ? ` · 跳过 ${summary.skippedQuota}` : ""}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
+            message: `巡检完成（共 ${summary.total} 项）：正常 ${summary.ok} · 疑似 ${summary.suspect} · 降智 ${summary.degraded}${summary.authInvalid ? ` · 失效 ${summary.authInvalid}` : ""}${summary.routeDrift ? ` · 漂移 ${summary.routeDrift}` : ""}${summary.skippedQuota ? ` · 跳过 ${summary.skippedQuota}` : ""}${summary.skippedResting ? ` · 静置跳过 ${summary.skippedResting}` : ""}${summary.error ? ` · 出错 ${summary.error}` : ""}`,
           });
         }
         this.emitUpdate("patrol_done");
@@ -1737,8 +1777,8 @@ export class GuardEngine extends EventEmitter {
             restoredCount === n
               ? `✅ 本轮 ${n} 个账号已恢复并启用`
               : restoredCount > 0
-                ? `✅ 本轮 ${n} 个熔断账号已恢复（${restoredCount} 已启用）`
-                : `✅ 本轮 ${n} 个熔断账号已恢复`;
+                ? `✅ 本轮 ${n} 个降智账号已恢复（${restoredCount} 已启用）`
+                : `✅ 本轮 ${n} 个降智账号已恢复`;
         } else if (type === "auth_invalid") {
           level = "critical";
           title =
@@ -2033,10 +2073,11 @@ export class GuardEngine extends EventEmitter {
     return this.handleCheckDegraded(key, item, evaluation, ctx);
   }
 
-  async handleCheckOk(key, item, evaluation, { phase, trigger, notifyBatchKey, nowIso, cfg }) {
+  async handleCheckOk(key, item, evaluation, { phase, trigger, notifyBatchKey, nowIso, prevState, cfg }) {
     this.cancelPendingRecheckKey(item.provider, item.account, item.model);
     const wasSuspect = phase === "recheck";
     const isDisabledAcc = Boolean(item.account) && item.accountEnabled === false;
+    const wasDegraded = !isDisabledAcc && !wasSuspect && prevState.status === "degraded";
     const fk = item.account ? this.resolveFuseKey(item.provider, item.account) : "";
     if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
       this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
@@ -2056,28 +2097,30 @@ export class GuardEngine extends EventEmitter {
       lastFuseAction: null,
       lastFuseSummary: null,
     });
-    this.stateStore.addEvent({
-      type: wasSuspect ? "recheck_recovered" : isDisabledAcc ? "disabled_account_recovered" : "check_ok",
-      level: "success",
-      phase,
-      trigger,
-      provider: item.provider,
-      providerName: item.providerName,
-      account: item.account,
-      model: item.model,
-      prediction: evaluation.prediction,
-      probability: evaluation.probability,
-      jobId: evaluation.jobId,
-      title: wasSuspect
-        ? `复测正常（排除误判）：${item.account || item.model}`
-        : isDisabledAcc
-          ? `已停用账号复测恢复真模型（可手动启用）：${item.account}`
-          : `巡检正常：${item.account || item.model}`,
-      detail: evaluation.reason,
-    });
 
-    if (wasSuspect && cfg.notifications.notifyOnFalsePositive) {
-      await this.sendOrBufferNotification(
+    let notifyResults = [];
+    if (wasDegraded) {
+      notifyResults = await this.sendOrBufferNotification(
+        cfg,
+        {
+          type: "cooldown_recovered",
+          level: "success",
+          at: nowIso,
+          provider: item.provider,
+          providerName: item.providerName,
+          account: item.account,
+          model: item.model,
+          prediction: evaluation.prediction,
+          probability: evaluation.probability,
+          jobId: evaluation.jobId,
+          restored: false,
+          title: "✅ 降智账号已恢复",
+          shortAction: "已恢复正常",
+        },
+        notifyBatchKey,
+      );
+    } else if (wasSuspect && cfg.notifications.notifyOnFalsePositive) {
+      notifyResults = await this.sendOrBufferNotification(
         cfg,
         {
           type: "recheck_recovered",
@@ -2096,16 +2139,46 @@ export class GuardEngine extends EventEmitter {
         notifyBatchKey,
       );
     }
-    return { status: "ok", evaluation };
+
+    this.stateStore.addEvent({
+      type: wasSuspect
+        ? "recheck_recovered"
+        : isDisabledAcc
+          ? "disabled_account_recovered"
+          : wasDegraded
+            ? "degraded_recovered"
+            : "check_ok",
+      level: "success",
+      phase,
+      trigger,
+      provider: item.provider,
+      providerName: item.providerName,
+      account: item.account,
+      model: item.model,
+      prediction: evaluation.prediction,
+      probability: evaluation.probability,
+      jobId: evaluation.jobId,
+      notifyResults,
+      title: wasSuspect
+        ? `复测正常（排除误判）：${item.account || item.model}`
+        : isDisabledAcc
+          ? `已停用账号复测恢复真模型（可手动启用）：${item.account}`
+          : wasDegraded
+            ? `已降智账号复测恢复真模型：${item.account || item.model}`
+            : `巡检正常：${item.account || item.model}`,
+      detail: evaluation.reason,
+    });
+
+    return { status: "ok", evaluation, notifyResults };
   }
 
   handleCheckRouteDrift(key, item, evaluation, { phase, trigger, nowIso, prevState }) {
     this.cancelPendingRecheckKey(item.provider, item.account, item.model);
-    const keepDegradedOnDisabled = Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+    const keepDegraded = prevState.status === "degraded";
     this.updateAccountState(
       key,
       item,
-      keepDegradedOnDisabled
+      keepDegraded
         ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
         : { status: "route_drift", lastCheckedAt: nowIso, lastJobId: evaluation.jobId, lastReason: evaluation.reason, recheckDueAt: null },
     );
@@ -2140,11 +2213,12 @@ export class GuardEngine extends EventEmitter {
 
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAuthAlertAt = prevState.lastAuthAlertAt ? Date.parse(prevState.lastAuthAlertAt) : 0;
+    const wasAlreadyAuthInvalid = prevState.status === "auth_invalid";
     const shouldAlert =
       cfg.notifications.notifyOnAuthInvalid !== false &&
       !isDisabledAcc &&
       fuseResult.action !== "already_disabled" &&
-      (fuseResult.action === "fused" || Date.now() - lastAuthAlertAt >= cooldownMs);
+      (fuseResult.action === "fused" || (!wasAlreadyAuthInvalid && Date.now() - lastAuthAlertAt >= cooldownMs));
 
     let notifyResults = [];
     if (shouldAlert) {
@@ -2241,12 +2315,11 @@ export class GuardEngine extends EventEmitter {
       return { status: "skipped", evaluation };
     }
 
-    const keepDegradedOnDisabled =
-      evaluation.verdict === "error" && Boolean(item.account) && item.accountEnabled === false && prevState.status === "degraded";
+    const keepDegraded = prevState.status === "degraded";
     this.updateAccountState(
       key,
       item,
-      keepDegradedOnDisabled
+      keepDegraded
         ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
         : {
             status: evaluation.verdict,
@@ -2333,7 +2406,8 @@ export class GuardEngine extends EventEmitter {
       };
     }
 
-    if (phase === "primary" && cfg.recheck.enabled) {
+    const wasAlreadyDegraded = prevState.status === "degraded";
+    if (phase === "primary" && cfg.recheck.enabled && !wasAlreadyDegraded) {
       const dueAt = this.scheduleRecheck(item, { ...evaluation, at: nowIso }, { batchId });
       this.updateAccountState(key, item, {
         status: "suspect",
@@ -2389,6 +2463,39 @@ export class GuardEngine extends EventEmitter {
 
     this.cancelPendingRecheckKey(item.provider, item.account, item.model);
     const fuseResult = await this.maybeFuseAccount(item, evaluation, { allowFuse, nowIso });
+    if (wasAlreadyDegraded && fuseResult.action !== "fused") {
+      this.updateAccountState(key, item, {
+        status: "degraded",
+        lastCheckedAt: nowIso,
+        lastPrediction: evaluation.prediction,
+        lastProbability: evaluation.probability,
+        lastJobId: evaluation.jobId,
+        lastReason: evaluation.reason,
+        lastCheckError: null,
+        recheckDueAt: null,
+        lastFuseAction: fuseResult.action,
+        lastFuseSummary: fuseResult.summary,
+      });
+      this.stateStore.addEvent({
+        type: "degraded_still_degraded",
+        level: "info",
+        phase,
+        trigger,
+        provider: item.provider,
+        providerName: item.providerName,
+        account: item.account,
+        model: item.model,
+        prediction: evaluation.prediction,
+        probability: evaluation.probability,
+        jobId: evaluation.jobId,
+        fuseAction: fuseResult.action,
+        fuseSummary: fuseResult.summary,
+        title: `已降智账号复测仍降智（静默，不重复告警）：${item.account || item.model}`,
+        detail: `${evaluation.reason}；${fuseResult.summary}`,
+      });
+      return { status: "degraded", evaluation, fuseResult, proxyRisk: null, notifyResults: [] };
+    }
+
     const proxyRisk = this.detectConcurrentProxyRisk(item.provider, item.account);
     const cooldownMs = (cfg.fuse.alertCooldownMinutes || 60) * 60 * 1000;
     const lastAlertAt = prevState.lastAlertAt ? Date.parse(prevState.lastAlertAt) : 0;

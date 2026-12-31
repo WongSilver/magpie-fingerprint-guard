@@ -2826,4 +2826,197 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v0.10.3: confirmed degraded (protected last account) & auth_invalid rest on cooldown cadence, never re-enter suspect/spam alerts, auto-fuse when pool replenishes, and notify on recovery", async () => {
+    const dir = makeTmpDir();
+    try {
+      const cs = new ConfigStore(dir);
+      const ss = new StateStore(dir);
+      cs.save({
+        enabled: true,
+        schedule: { enabled: true, intervalMinutes: 120, delayBetweenTargetsSec: 0, onlyWorkHours: false, workDaysOnly: false },
+        recheck: { enabled: true, delayMinutes: 3 },
+        fuse: { enabled: true, minActiveAccounts: 1, durationHours: 0, alertCooldownMinutes: 60 },
+        cooldownRecheck: { enabled: true, intervalHours: 12, autoRestore: true },
+        detection: { retryOnError: 0 },
+        notifications: { notifyOnDegraded: true, notifyOnAuthInvalid: true, notifyOnSuspect: false },
+        targets: [
+          {
+            id: "r-codex",
+            enabled: true,
+            provider: "codex",
+            model: "codex/gpt-6.3-astra",
+            accountScope: "all_enabled",
+            accounts: [],
+            allowedPredictions: [],
+          },
+        ],
+      });
+
+      const accounts = [{ user: "last@icloud.com", enabled: true }];
+      const alerts = [];
+      const disabled = [];
+      let mode = "degraded";
+      let probeCalls = 0;
+
+      const eng = new GuardEngine({
+        configStore: cs,
+        stateStore: ss,
+        fpClient: {
+          checkHealth: async () => ({ ok: true }),
+          runSingleDetection: async ({ account }) => {
+            probeCalls++;
+            if (mode === "ok") return makeJob({ id: `j-ok-${probeCalls}`, prediction: "gpt-6.3-astra", probability: 0.99 });
+            if (mode === "error") return makeJob({ id: `j-err-${probeCalls}`, state: "failed", targetState: "failed" });
+            if (mode === "auth") {
+              return {
+                id: `j-auth-${probeCalls}`,
+                state: "failed",
+                results: [
+                  {
+                    state: "failed",
+                    samples: [{ state: "failed", error: "HTTP 401: ChatGPT: Encountered invalidated oauth token for user (token_revoked)" }],
+                    provenance: [{ mismatch: false }],
+                    analysis: null,
+                    error: null,
+                  },
+                ],
+              };
+            }
+            return makeJob({ id: `j-deg-${probeCalls}-${account}`, prediction: "gpt-5.6-luna", probability: 0.999 });
+          },
+        },
+        magpieClient: {
+          getSubscriptionProviders: async () => [
+            { id: "codex", name: "ChatGPT", agent: "codex", accounts: accounts.map((a) => ({ ...a })) },
+          ],
+          disableAccount: async ({ user }) => {
+            disabled.push(user);
+            const found = accounts.find((a) => a.user === user);
+            if (found) found.enabled = false;
+          },
+        },
+        notifyFn: async (_cfg, ev) => {
+          alerts.push(ev);
+          return [{ channel: "mock", ok: true }];
+        },
+      });
+
+      try {
+        const key = "codex::last@icloud.com::codex/gpt-6.3-astra";
+        // 1. Seed initial confirmed degraded (protected_last_account) via recheck completion
+        const item = {
+          rule: cs.get().targets[0],
+          provider: "codex",
+          providerName: "ChatGPT",
+          agent: "codex",
+          account: "last@icloud.com",
+          accountEnabled: true,
+          activePoolCount: 1,
+          model: "codex/gpt-6.3-astra",
+        };
+        const rConfirm = await eng.executeCheck(item, { phase: "recheck", trigger: "recheck" });
+        expect(rConfirm.status).toBe("degraded");
+        expect(rConfirm.fuseResult.action).toBe("protected_last_account");
+        expect(alerts.length).toBe(1);
+        expect(alerts[0].title).toBe("🚨 账号降智（保底未停）");
+        expect(probeCalls).toBe(1);
+
+        // 2. Next scheduled patrol within 12h cooldown -> SKIPPED completely (0 probes, 0 alerts, 0 rechecks!)
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const sSkip = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(sSkip.total).toBe(0);
+        expect(sSkip.skippedResting).toBe(1);
+        expect(probeCalls).toBe(1);
+        expect(alerts.length).toBe(1);
+        expect(eng.pendingRechecks.size).toBe(0);
+
+        // 3. After 12h cooldown elapses, scheduled patrol runs 1 low-frequency check -> still degraded -> NO 3m recheck, NO duplicate alert!
+        ss.state.accountStates[key].lastCheckedAt = new Date(Date.now() - 13 * 3600 * 1000).toISOString();
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const sDue = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(sDue.total).toBe(1);
+        expect(sDue.degraded).toBe(1);
+        expect(sDue.suspect).toBe(0);
+        expect(probeCalls).toBe(2);
+        expect(eng.pendingRechecks.size).toBe(0);
+        expect(alerts.length).toBe(1); // still silent!
+        expect(ss.state.events[0].type).toBe("degraded_still_degraded");
+        expect(ss.state.events[0].level).toBe("info");
+
+        // 4. Transient error on already-degraded enabled account preserves degraded status (does not clobber to error)
+        mode = "error";
+        const rErr = await eng.runSingleCheckNow({
+          provider: "codex",
+          account: "last@icloud.com",
+          model: "codex/gpt-6.3-astra",
+          skipHealthCheck: true,
+        });
+        expect(rErr.status).toBe("error");
+        expect(ss.state.accountStates[key].status).toBe("degraded");
+        expect(ss.state.accountStates[key].lastCheckError).toBeTruthy();
+
+        // 5. Recovery check (ok) on degraded enabled account -> transitions to healthy and sends recovery alert!
+        mode = "ok";
+        ss.state.accountStates[key].lastCheckedAt = new Date(Date.now() - 13 * 3600 * 1000).toISOString();
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const sRec = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(sRec.ok).toBe(1);
+        expect(ss.state.accountStates[key].status).toBe("healthy");
+        expect(ss.state.events[0].type).toBe("degraded_recovered");
+        expect(alerts.length).toBe(2);
+        expect(alerts[1].title).toBe("✅ 降智账号已恢复");
+
+        // 6. Pool replenished scenario: degraded protected_last_account gets a new healthy peer -> scheduled patrol does NOT wait 12h, runs 1 check & fuses it!
+        mode = "degraded";
+        await eng.executeCheck(item, { phase: "recheck", trigger: "recheck" });
+        expect(ss.state.accountStates[key].status).toBe("degraded");
+        expect(ss.state.accountStates[key].lastFuseAction).toBe("protected_last_account");
+        const alertsBeforeReplenish = alerts.length;
+
+        accounts.push({ user: "fresh@icloud.com", enabled: true });
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        // Make fresh@icloud.com return ok while last@icloud.com remains degraded
+        const origDetect = eng.fpClient.runSingleDetection;
+        eng.fpClient.runSingleDetection = async ({ account }) => {
+          probeCalls++;
+          if (account === "fresh@icloud.com") return makeJob({ id: `j-fresh-${probeCalls}`, prediction: "gpt-6.3-astra", probability: 0.99 });
+          return makeJob({ id: `j-last-${probeCalls}`, prediction: "gpt-5.6-luna", probability: 0.999 });
+        };
+        const sReplenish = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        eng.fpClient.runSingleDetection = origDetect;
+        expect(sReplenish.total).toBe(2);
+        expect(sReplenish.skippedResting).toBe(0);
+        expect(disabled).toContain("last@icloud.com");
+        expect(alerts.length).toBe(alertsBeforeReplenish + 1);
+        expect(alerts[alerts.length - 1].title).toBe("🚨 账号降智已熔断");
+
+        // 7. auth_invalid enabled account -> skipped on scheduled patrol, silent on repeated manual check
+        mode = "auth";
+        const rAuth1 = await eng.runSingleCheckNow({
+          provider: "codex",
+          account: "fresh@icloud.com",
+          model: "codex/gpt-6.3-astra",
+          skipHealthCheck: true,
+        });
+        expect(rAuth1.status).toBe("auth_invalid");
+        const alertsAfterAuth1 = alerts.length;
+        const probesBeforeAuthSched = probeCalls;
+        ss.state.lastPatrolAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const sAuthSkip = await eng.runPatrol({ trigger: "schedule", skipHealthCheck: true });
+        expect(sAuthSkip.total).toBe(0);
+        expect(sAuthSkip.skippedResting).toBe(1);
+        expect(probeCalls).toBe(probesBeforeAuthSched);
+
+        // Manual check while still auth_invalid runs but stays silent (no duplicate alert)
+        const sAuthManual = await eng.runPatrol({ trigger: "manual", skipHealthCheck: true });
+        expect(sAuthManual.authInvalid).toBe(1);
+        expect(alerts.length).toBe(alertsAfterAuth1);
+      } finally {
+        eng.stop();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
