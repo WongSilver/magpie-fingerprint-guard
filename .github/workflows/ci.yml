@@ -88,9 +88,10 @@ jobs:
           fi
 
           shopt -s nocasematch
+          BUGFIX_RE='^(fix|bugfix|hotfix)(\([^)]*\))?(!)?:'
           IS_BUGFIX=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [[ "$PR_TITLE" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
+            if [[ "$PR_TITLE" =~ $BUGFIX_RE ]]; then
               IS_BUGFIX=true
             fi
             if [[ ",$PR_LABELS," == *",bug,"* || ",$PR_LABELS," == *",fix,"* || ",$PR_LABELS," == *",bugfix,"* || ",$PR_LABELS," == *",regression,"* ]]; then
@@ -98,7 +99,7 @@ jobs:
             fi
           else
             while IFS= read -r subj; do
-              if [[ "$subj" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
+              if [[ "$subj" =~ $BUGFIX_RE ]]; then
                 IS_BUGFIX=true
                 break
               fi
