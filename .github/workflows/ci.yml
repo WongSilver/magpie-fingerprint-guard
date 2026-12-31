@@ -39,15 +39,14 @@ jobs:
         run: bun test
 
   red-green-check:
-    name: Red-Green regression gate (bugfix PRs)
-    if: github.event_name == 'pull_request'
+    name: Red-Green regression gate (bugfix PRs & main pushes)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -58,32 +57,58 @@ jobs:
         id: scope
         shell: bash
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || '' }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || '' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
 
-          if [[ ",$PR_LABELS," == *",skip-red-green,"* ]]; then
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo "run_red=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped Red-Green gate because base commit ($BASE_SHA) is unavailable (initial or rewritten push)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [[ ",$PR_LABELS," == *",skip-red-green,"* ]]; then
             echo "run_red=false" >> "$GITHUB_OUTPUT"
             echo "Skipped Red-Green gate because label 'skip-red-green' is present." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
+          COMMIT_BODIES=$(git log --format=%B "$BASE_SHA..$HEAD_SHA")
+          if grep -qi '\[skip-red-green\]' <<< "$COMMIT_BODIES"; then
+            echo "run_red=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped Red-Green gate because '[skip-red-green]' marker is present in commit message." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           shopt -s nocasematch
           IS_BUGFIX=false
-          if [[ "$PR_TITLE" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
-            IS_BUGFIX=true
-          fi
-          if [[ ",$PR_LABELS," == *",bug,"* || ",$PR_LABELS," == *",fix,"* || ",$PR_LABELS," == *",bugfix,"* || ",$PR_LABELS," == *",regression,"* ]]; then
-            IS_BUGFIX=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [[ "$PR_TITLE" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
+              IS_BUGFIX=true
+            fi
+            if [[ ",$PR_LABELS," == *",bug,"* || ",$PR_LABELS," == *",fix,"* || ",$PR_LABELS," == *",bugfix,"* || ",$PR_LABELS," == *",regression,"* ]]; then
+              IS_BUGFIX=true
+            fi
+          else
+            while IFS= read -r subj; do
+              if [[ "$subj" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
+                IS_BUGFIX=true
+                break
+              fi
+            done < <(git log --format=%s "$BASE_SHA..$HEAD_SHA")
           fi
           shopt -u nocasematch
 
           if [ "$IS_BUGFIX" != "true" ]; then
             echo "run_red=false" >> "$GITHUB_OUTPUT"
-            echo "Not a bugfix PR (no fix/bugfix title prefix or bug/fix label); Red check skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo "Not a bugfix change (event=$EVENT_NAME, no fix/bugfix/hotfix prefix or bug label); Red check skipped." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -101,16 +126,16 @@ jobs:
             fi
           done < <(git diff --name-only --diff-filter=ACMRT "$BASE_SHA" "$HEAD_SHA")
 
-          echo "Bugfix PR detected: prod_files=$PROD_COUNT test_files=$TEST_COUNT"
+          echo "Bugfix detected ($EVENT_NAME): prod_files=$PROD_COUNT test_files=$TEST_COUNT"
 
           if [ "$PROD_COUNT" -eq 0 ]; then
             echo "run_red=false" >> "$GITHUB_OUTPUT"
-            echo "Bugfix PR touches no production files under src/ui/page/scripts; Red check skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo "Bugfix touches no production files under src/ui/page/scripts; Red check skipped." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
           if [ "$TEST_COUNT" -eq 0 ]; then
-            echo "::error::Bugfix PR modifies production code without adding or updating any regression test under tests/*.test.js. Add a regression test or apply the 'skip-red-green' label with justification."
+            echo "::error::Bugfix modifies production code without adding or updating any regression test under tests/*.test.js. Add a regression test, or use the 'skip-red-green' label / '[skip-red-green]' commit marker for pure UI/CSS-only changes."
             exit 1
           fi
 
@@ -120,8 +145,8 @@ jobs:
         if: steps.scope.outputs.run_red == 'true'
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.scope.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.scope.outputs.head_sha }}
         run: |
           set -euo pipefail
           git checkout --detach "$BASE_SHA"
@@ -131,7 +156,7 @@ jobs:
             git checkout "$HEAD_SHA" -- "$f"
           done
 
-          echo "Running PR test file(s) against unpatched base commit $BASE_SHA:"
+          echo "Running changed test file(s) against unpatched base commit $BASE_SHA:"
           printf '  - %s\n' "${TEST_FILES[@]}"
 
           set +e
@@ -147,7 +172,7 @@ jobs:
           fi
 
           if ! grep -qE '\(fail\)|[1-9][0-9]* fail' "$RUNNER_TEMP/red.log"; then
-            echo "::error::Red check did not produce a behavioral test failure on base commit (likely a syntax/import error from referencing newly added symbols). Assert via existing public behavior, or apply 'skip-red-green' if a new export is unavoidable."
+            echo "::error::Red check did not produce a behavioral test failure on base commit (likely a syntax/import error from referencing newly added symbols). Assert via existing public behavior, or use 'skip-red-green' if a new export is unavoidable."
             exit 1
           fi
 
