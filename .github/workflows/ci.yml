@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Run Bun test suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Check JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in src/*.js ui/*.js page/*.js scripts/*.mjs; do
+            [ -f "$f" ] || continue
+            node --check "$f"
+          done
+
+      - name: Run full test suite (Green)
+        run: bun test
+
+  red-green-check:
+    name: Red-Green regression gate (bugfix PRs)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Detect bugfix scope and changed tests
+        id: scope
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ",$PR_LABELS," == *",skip-red-green,"* ]]; then
+            echo "run_red=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped Red-Green gate because label 'skip-red-green' is present." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          shopt -s nocasematch
+          IS_BUGFIX=false
+          if [[ "$PR_TITLE" =~ ^(fix|bugfix|hotfix)(\([^)]*\))?(!)?: ]]; then
+            IS_BUGFIX=true
+          fi
+          if [[ ",$PR_LABELS," == *",bug,"* || ",$PR_LABELS," == *",fix,"* || ",$PR_LABELS," == *",bugfix,"* || ",$PR_LABELS," == *",regression,"* ]]; then
+            IS_BUGFIX=true
+          fi
+          shopt -u nocasematch
+
+          if [ "$IS_BUGFIX" != "true" ]; then
+            echo "run_red=false" >> "$GITHUB_OUTPUT"
+            echo "Not a bugfix PR (no fix/bugfix title prefix or bug/fix label); Red check skipped." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PROD_COUNT=0
+          TEST_COUNT=0
+          : > "$RUNNER_TEMP/changed-tests.txt"
+
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if [[ "$file" == tests/*.test.js || "$file" == tests/**/*.test.js ]]; then
+              echo "$file" >> "$RUNNER_TEMP/changed-tests.txt"
+              TEST_COUNT=$((TEST_COUNT + 1))
+            elif [[ "$file" == src/* || "$file" == ui/* || "$file" == page/* || "$file" == scripts/* ]]; then
+              PROD_COUNT=$((PROD_COUNT + 1))
+            fi
+          done < <(git diff --name-only --diff-filter=ACMRT "$BASE_SHA" "$HEAD_SHA")
+
+          echo "Bugfix PR detected: prod_files=$PROD_COUNT test_files=$TEST_COUNT"
+
+          if [ "$PROD_COUNT" -eq 0 ]; then
+            echo "run_red=false" >> "$GITHUB_OUTPUT"
+            echo "Bugfix PR touches no production files under src/ui/page/scripts; Red check skipped." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$TEST_COUNT" -eq 0 ]; then
+            echo "::error::Bugfix PR modifies production code without adding or updating any regression test under tests/*.test.js. Add a regression test or apply the 'skip-red-green' label with justification."
+            exit 1
+          fi
+
+          echo "run_red=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify regression tests FAIL on base commit (Red)
+        if: steps.scope.outputs.run_red == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$BASE_SHA"
+
+          mapfile -t TEST_FILES < "$RUNNER_TEMP/changed-tests.txt"
+          for f in "${TEST_FILES[@]}"; do
+            git checkout "$HEAD_SHA" -- "$f"
+          done
+
+          echo "Running PR test file(s) against unpatched base commit $BASE_SHA:"
+          printf '  - %s\n' "${TEST_FILES[@]}"
+
+          set +e
+          bun test "${TEST_FILES[@]}" > "$RUNNER_TEMP/red.log" 2>&1
+          STATUS=$?
+          set -e
+
+          cat "$RUNNER_TEMP/red.log"
+
+          if [ "$STATUS" -eq 0 ]; then
+            echo "::error::Red check failed: regression test(s) ALREADY PASSED on base commit ($BASE_SHA) without the fix! They do not reproduce the bug."
+            exit 1
+          fi
+
+          if ! grep -qE '\(fail\)|[1-9][0-9]* fail' "$RUNNER_TEMP/red.log"; then
+            echo "::error::Red check did not produce a behavioral test failure on base commit (likely a syntax/import error from referencing newly added symbols). Assert via existing public behavior, or apply 'skip-red-green' if a new export is unavoidable."
+            exit 1
+          fi
+
+          echo "✅ Red check passed: regression test(s) failed as expected on base commit ($BASE_SHA)." >> "$GITHUB_STEP_SUMMARY"
