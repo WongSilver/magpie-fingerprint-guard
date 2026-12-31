@@ -443,6 +443,7 @@ export class GuardEngine extends EventEmitter {
         (r) => r.provider === anom.provider && norm(stripProviderPrefix(r.model)) === norm(anom.modelBase),
       );
       if (!rule) continue;
+      if (anom.anomaly === "model_moved" && isModelMatch(rule.model, anom.movedTo, "", rule.allowedPredictions)) continue;
       if (subProviders.length > 0 && !enabledAccountSet.has(`${anom.provider}::${norm(anom.account)}`)) continue;
       if (rule.accountScope === "selected" && rule.accounts.length > 0 && !rule.accounts.some((x) => norm(x) === norm(anom.account))) {
         continue;
@@ -691,6 +692,9 @@ export class GuardEngine extends EventEmitter {
       }
 
       this.reloginCheckedSeen.delete(key);
+      this.reloginCheckedSeen.delete(`fused::${fk}`);
+      rec.authInvalidSeenAt = null;
+      if (rec.reasonType === "auth_invalid") rec.reasonType = "degraded";
       this.updateAccountState(key, item, {
         status: restored ? "healthy" : "recovered_ready",
         lastCheckedAt: nowIso,
@@ -804,7 +808,7 @@ export class GuardEngine extends EventEmitter {
       rec.reasonType = "degraded";
       rec.authInvalidSeenAt = null;
     }
-    if (evaluation.verdict === "error" && prevState.status === "degraded") {
+    if (evaluation.verdict === "error" && (prevState.status === "degraded" || prevState.status === "auth_invalid")) {
       this.updateAccountState(key, item, {
         lastCheckedAt: nowIso,
         lastCheckError: evaluation.reason,
@@ -817,6 +821,7 @@ export class GuardEngine extends EventEmitter {
         lastProbability: evaluation.probability,
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
+        ...(evaluation.verdict === "degraded" ? { lastCheckError: null, authInvalidSeenAt: null } : {}),
       });
     }
     this.stateStore.addEvent({
@@ -2137,6 +2142,11 @@ export class GuardEngine extends EventEmitter {
     if (isDisabledAcc && fk && this.stateStore.state.fusedAccounts[fk] && !this.stateStore.state.fusedAccounts[fk].restoredAt) {
       this.stateStore.state.fusedAccounts[fk].recoveredReady = true;
       this.stateStore.state.fusedAccounts[fk].recoveredAt = nowIso;
+      this.stateStore.state.fusedAccounts[fk].authInvalidSeenAt = null;
+      if (this.stateStore.state.fusedAccounts[fk].reasonType === "auth_invalid") {
+        this.stateStore.state.fusedAccounts[fk].reasonType = "degraded";
+      }
+      this.reloginCheckedSeen.delete(`fused::${fk}`);
     }
     this.updateAccountState(key, item, {
       status: isDisabledAcc ? "recovered_ready" : "healthy",
@@ -2234,11 +2244,11 @@ export class GuardEngine extends EventEmitter {
 
   handleCheckRouteDrift(key, item, evaluation, { phase, trigger, nowIso, prevState }) {
     this.cancelPendingRecheckKey(item.provider, item.account, item.model);
-    const keepDegraded = prevState.status === "degraded";
+    const keepTerminal = prevState.status === "degraded" || prevState.status === "auth_invalid";
     this.updateAccountState(
       key,
       item,
-      keepDegraded
+      keepTerminal
         ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
         : { status: "route_drift", lastCheckedAt: nowIso, lastJobId: evaluation.jobId, lastReason: evaluation.reason, recheckDueAt: null },
     );
@@ -2376,11 +2386,11 @@ export class GuardEngine extends EventEmitter {
       return { status: "skipped", evaluation };
     }
 
-    const keepDegraded = prevState.status === "degraded";
+    const keepTerminal = prevState.status === "degraded" || prevState.status === "auth_invalid";
     this.updateAccountState(
       key,
       item,
-      keepDegraded
+      keepTerminal
         ? { lastCheckedAt: nowIso, lastCheckError: evaluation.reason, recheckDueAt: null }
         : {
             status: evaluation.verdict,
@@ -2442,6 +2452,8 @@ export class GuardEngine extends EventEmitter {
         lastProbability: evaluation.probability,
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
+        lastCheckError: null,
+        authInvalidSeenAt: null,
         recheckDueAt: null,
       });
       this.stateStore.addEvent({
@@ -2477,6 +2489,8 @@ export class GuardEngine extends EventEmitter {
         lastProbability: evaluation.probability,
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
+        lastCheckError: null,
+        authInvalidSeenAt: null,
         recheckDueAt: dueAt,
         consecutiveDegraded: (prevState.consecutiveDegraded || 0) + 1,
       });
@@ -2533,6 +2547,7 @@ export class GuardEngine extends EventEmitter {
         lastJobId: evaluation.jobId,
         lastReason: evaluation.reason,
         lastCheckError: null,
+        authInvalidSeenAt: null,
         recheckDueAt: null,
         lastFuseAction: fuseResult.action,
         lastFuseSummary: fuseResult.summary,
@@ -2608,6 +2623,8 @@ export class GuardEngine extends EventEmitter {
       lastProbability: evaluation.probability,
       lastJobId: evaluation.jobId,
       lastReason: evaluation.reason,
+      lastCheckError: null,
+      authInvalidSeenAt: null,
       recheckDueAt: null,
       consecutiveDegraded: (prevState.consecutiveDegraded || 0) + 1,
       lastAlertAt: shouldAlert ? nowIso : prevState.lastAlertAt || null,
@@ -2748,6 +2765,8 @@ export class GuardEngine extends EventEmitter {
     if (this.stateStore.state.fusedAccounts[fk]) {
       this.stateStore.state.fusedAccounts[fk].restoredAt = new Date().toISOString();
       this.stateStore.state.fusedAccounts[fk].recoveredReady = false;
+      this.stateStore.state.fusedAccounts[fk].authInvalidSeenAt = null;
+      this.reloginCheckedSeen.delete(`fused::${fk}`);
     }
     for (const [k, st] of Object.entries(this.stateStore.state.accountStates)) {
       if (st.provider === provider && norm(st.account) === norm(account)) {
@@ -2756,8 +2775,11 @@ export class GuardEngine extends EventEmitter {
         st.consecutiveDegraded = 0;
         st.lastAlertAt = null;
         st.lastAuthAlertAt = null;
+        st.authInvalidSeenAt = null;
+        st.lastCheckError = null;
         st.lastFuseAction = null;
         st.lastFuseSummary = null;
+        this.reloginCheckedSeen.delete(k);
         this.stateStore.state.accountStates[k] = st;
       }
     }
@@ -2831,31 +2853,66 @@ export class GuardEngine extends EventEmitter {
       }
 
       if (!this.cooldownScanInFlight) {
-        const hasFreshFusedAuth = Object.entries(this.stateStore.state.fusedAccounts || {}).some(([fk, rec]) => {
-          if (!rec || rec.restoredAt || rec.reasonType !== "auth_invalid") return false;
+        const freshFusedKeys = [];
+        for (const [fk, rec] of Object.entries(this.stateStore.state.fusedAccounts || {})) {
+          if (!rec || rec.restoredAt || rec.reasonType !== "auth_invalid") continue;
           const pInfo = subscriptionProviders.find((p) => p.id === rec.provider);
           const accInfo = pInfo?.accounts?.find((a) => norm(a.user) === norm(rec.account));
-          if (!accInfo || accInfo.enabled || isQuotaExhausted(accInfo)) return false;
-          if (!hasFreshCredentials(accInfo.seen, rec)) return false;
+          if (!accInfo || accInfo.enabled || isQuotaExhausted(accInfo)) continue;
+          if (!hasFreshCredentials(accInfo.seen, rec)) continue;
           const markKey = `fused::${fk}`;
-          if (this.reloginCheckedSeen.get(markKey) === accInfo.seen) return false;
+          if (this.reloginCheckedSeen.get(markKey) === accInfo.seen) continue;
           this.reloginCheckedSeen.set(markKey, accInfo.seen);
-          return true;
-        });
-        if (hasFreshFusedAuth) {
-          this.runDueCooldownRechecks().catch((e) => console.warn(`[fingerprint-guard] Re-login cooldown check error: ${e?.message || e}`));
+          freshFusedKeys.push({ markKey, seen: accInfo.seen });
+        }
+        if (freshFusedKeys.length > 0) {
+          this.runDueCooldownRechecks()
+            .then((res) => {
+              if (!Array.isArray(res) || res.length === 0) {
+                for (const { markKey, seen } of freshFusedKeys) {
+                  if (this.reloginCheckedSeen.get(markKey) === seen) this.reloginCheckedSeen.delete(markKey);
+                }
+              }
+            })
+            .catch((e) => {
+              for (const { markKey, seen } of freshFusedKeys) {
+                if (this.reloginCheckedSeen.get(markKey) === seen) this.reloginCheckedSeen.delete(markKey);
+              }
+              console.warn(`[fingerprint-guard] Re-login cooldown check error: ${e?.message || e}`);
+            });
         }
       }
     }
     return changed;
   }
 
+  pruneRechecksForRemovedRules(targets) {
+    const activeSet = new Set(
+      (Array.isArray(targets) ? targets : [])
+        .filter((r) => r?.enabled && r.model)
+        .map((r) => `${norm(r.provider)}::${norm(r.model)}`),
+    );
+    this.clearPendingRechecks((entry) => !activeSet.has(`${norm(entry?.provider)}::${norm(entry?.model)}`));
+  }
+
   queueReloginVerification(stateKeyStr, pInfo, accInfo, st) {
+    const targetSeen = accInfo.seen;
+    const clearMarkIfSame = () => {
+      if (this.reloginCheckedSeen.get(stateKeyStr) === targetSeen) {
+        this.reloginCheckedSeen.delete(stateKeyStr);
+      }
+    };
     this.enqueue(async () => {
-      if (this.stopped || !this.isAutoGuardEnabled()) return;
+      if (this.stopped || !this.isAutoGuardEnabled()) {
+        clearMarkIfSame();
+        return;
+      }
       const liveSt = this.stateStore.state.accountStates[stateKeyStr];
       if (!liveSt || liveSt.status !== "auth_invalid") return;
-      if (typeof this.fpClient?.checkHealth === "function" && !(await this.fpClient.checkHealth())?.ok) return;
+      if (typeof this.fpClient?.checkHealth === "function" && !(await this.fpClient.checkHealth())?.ok) {
+        clearMarkIfSame();
+        return;
+      }
 
       const cfg = this.configStore.get();
       const rule = (cfg.targets || []).find((r) => r.model === liveSt.model && r.provider === liveSt.provider) || {
@@ -2874,8 +2931,9 @@ export class GuardEngine extends EventEmitter {
         abortController,
       };
       this.emitUpdate("single_start");
+      let outcome = null;
       try {
-        await this.executeCheck(
+        outcome = await this.executeCheck(
           {
             rule,
             provider: pInfo.id,
@@ -2889,10 +2947,16 @@ export class GuardEngine extends EventEmitter {
           { phase: "primary", trigger: "auth_relogin", allowFuse: true, signal: abortController.signal },
         );
       } finally {
+        if (!outcome || outcome.status === "error" || outcome.status === "cancelled" || outcome.status === "route_drift") {
+          clearMarkIfSame();
+        }
         this.runningTask = null;
         this.emitUpdate("single_done");
       }
-    }).catch((err) => console.warn(`[fingerprint-guard] Re-login verify error: ${err?.message || err}`));
+    }).catch((err) => {
+      clearMarkIfSame();
+      console.warn(`[fingerprint-guard] Re-login verify error: ${err?.message || err}`);
+    });
   }
 
   dismissProxyRisk(provider) {

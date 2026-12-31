@@ -477,12 +477,16 @@ export async function startGuardServer({
           }
           const masterChanged = Boolean(prevCfg.enabled !== false) !== Boolean(saved.enabled !== false);
           const scheduleChanged = masterChanged || JSON.stringify(prevCfg.schedule) !== JSON.stringify(saved.schedule);
+          const targetsChanged = JSON.stringify(prevCfg.targets) !== JSON.stringify(saved.targets);
           const auxChanged =
-            masterChanged ||
+            scheduleChanged ||
             JSON.stringify(prevCfg.cooldownRecheck) !== JSON.stringify(saved.cooldownRecheck) ||
             JSON.stringify(prevCfg.speedWatch) !== JSON.stringify(saved.speedWatch) ||
             JSON.stringify(prevCfg.digest) !== JSON.stringify(saved.digest) ||
             JSON.stringify(prevCfg.bank) !== JSON.stringify(saved.bank);
+          if (targetsChanged) {
+            engine.pruneRechecksForRemovedRules?.(saved.targets);
+          }
           if (masterChanged && saved.enabled === false) {
             engine.pauseAutomation?.();
           } else {

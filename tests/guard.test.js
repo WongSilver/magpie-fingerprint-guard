@@ -3164,4 +3164,144 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v0.10.5: honest gateway health, route_drift short-circuit, auth_invalid preservation, relogin retry after outage, rule-delete recheck prune, and webhook header validation", async () => {
+    const dir = makeTmpDir();
+    try {
+      // 1. Webhook custom header CRLF / invalid name validation
+      expect(validateConfigPatch({ notifications: { webhook: { headersJson: '{"Bad Header":"v"}' } } })).toContain("名称无效");
+      expect(validateConfigPatch({ notifications: { webhook: { headersJson: '{"X-Test":"a\\r\\nb"}' } } })).toContain("换行符");
+      expect(validateConfigPatch({ notifications: { webhook: { headersJson: '{"X-Test":"ok"}' } } })).toBeNull();
+
+      // 2. getHealthAndCatalog reports ok:false when gateway goes offline AFTER cache was warm (while retaining cached models)
+      let gatewayUp = true;
+      const detHealth = new LocalFingerprintDetector({
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        dataDir: dir,
+        fetchImpl: async (url) => {
+          if (!gatewayUp) throw new Error("ECONNREFUSED");
+          if (String(url).includes("/v1/models")) {
+            return new Response(JSON.stringify({ data: [{ id: "codex/gpt-6.3-astra", display_name: "GPT-6.3 Astra" }] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        },
+      });
+      const firstBundle = await detHealth.getHealthAndCatalog();
+      expect(firstBundle.health.ok).toBe(true);
+      expect(firstBundle.catalog.models.length).toBe(1);
+      gatewayUp = false;
+      const downBundle = await detHealth.getHealthAndCatalog();
+      expect(downBundle.health.ok).toBe(false);
+      expect(downBundle.catalog.models.length).toBe(1); // dropdowns preserved, health is truthful!
+      await detHealth.close();
+
+      // 3. runSingleDetection short-circuits remaining samples on first route_drift (1 upstream call instead of 3!)
+      let driftSampleCalls = 0;
+      const detDrift = new LocalFingerprintDetector({
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        dataDir: dir,
+        loadDetectorImpl: async () => ({ builtAt: "2026-12-31", analyze: () => ({ decision: "scored", prediction: "gpt-6.3-astra", results: [] }) }),
+        generateChallengesImpl: () => [
+          { id: "c1", prompt: "p1", expected_count: 10 },
+          { id: "c2", prompt: "p2", expected_count: 10 },
+          { id: "c3", prompt: "p3", expected_count: 10 },
+        ],
+        fetchImpl: async (url) => {
+          if (String(url).includes("/v1/responses")) {
+            driftSampleCalls++;
+            return new Response("data: {}\n\n", {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream", "x-magpie-provider": "isadream", "x-magpie-model": "gpt-6.3-astra" },
+            });
+          }
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        },
+        requestSampleImpl: async (opts, ch) => {
+          await fetch(`${opts.baseUrl}/responses`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ model: opts.model, input: ch.prompt }),
+          });
+          return { state: "complete", text: "1 2 3", raw_text: "1 2 3", count: 10, expected_count: 10, response_model: "gpt-6.3-astra" };
+        },
+      });
+      const driftJob = await detDrift.runSingleDetection({ model: "codex/gpt-6.3-astra", api: "responses", sampleParallel: 1 });
+      expect(driftSampleCalls).toBe(1);
+      expect(evaluateFingerprintJob(driftJob, "codex/gpt-6.3-astra").verdict).toBe("route_drift");
+      await detDrift.close();
+
+      // 4. Transient error preserves auth_invalid, relogin retry recovers after transient gateway outage, and rule removal prunes pending rechecks
+      const eDir = makeTmpDir();
+      try {
+        const cs = new ConfigStore(eDir);
+        const ss = new StateStore(eDir);
+        cs.save({
+          enabled: true,
+          recheck: { enabled: true, delayMinutes: 3 },
+          detection: { retryOnError: 0 },
+          targets: [
+            { id: "r1", enabled: true, provider: "codex", model: "codex/gpt-6.3-astra", accountScope: "all_enabled", accounts: [], allowedPredictions: [] },
+          ],
+        });
+        let fpOk = false;
+        let checkMode = "error";
+        const subs = [{ id: "codex", name: "ChatGPT", agent: "codex", accounts: [{ user: "u1@icloud.com", enabled: true, seen: "2026-12-31T05:00:00Z" }] }];
+        const eng = new GuardEngine({
+          configStore: cs,
+          stateStore: ss,
+          fpClient: {
+            checkHealth: async () => ({ ok: fpOk }),
+            runSingleDetection: async () =>
+              checkMode === "ok"
+                ? makeJob({ id: "j-relog-ok", prediction: "gpt-6.3-astra", probability: 0.99 })
+                : makeJob({ id: "j-relog-err", state: "failed", targetState: "failed" }),
+          },
+          magpieClient: { getSubscriptionProviders: async () => subs },
+          notifyFn: async () => [{ channel: "mock", ok: true }],
+        });
+        try {
+          const sk = "codex::u1@icloud.com::codex/gpt-6.3-astra";
+          ss.state.accountStates[sk] = {
+            provider: "codex",
+            account: "u1@icloud.com",
+            model: "codex/gpt-6.3-astra",
+            status: "auth_invalid",
+            authInvalidSeenAt: "2026-12-28T01:00:00Z",
+            lastCheckedAt: "2026-12-30T01:00:00Z",
+          };
+          // Gateway offline during first reconcile -> must NOT permanently lock out reloginCheckedSeen!
+          eng.reconcileFusedAccounts(subs);
+          await eng.queue;
+          expect(ss.state.accountStates[sk].status).toBe("auth_invalid");
+
+          // Gateway comes back, first attempt returns transient error -> preserves auth_invalid AND unlocks retry!
+          fpOk = true;
+          eng.reconcileFusedAccounts(subs);
+          await eng.queue;
+          expect(ss.state.accountStates[sk].status).toBe("auth_invalid");
+
+          // Next reconcile with working upstream -> auto-verifies and recovers to healthy!
+          checkMode = "ok";
+          eng.reconcileFusedAccounts(subs);
+          await eng.queue;
+          expect(ss.state.accountStates[sk].status).toBe("healthy");
+
+          // Pending recheck is pruned when its rule is removed
+          eng.scheduleRecheck(
+            { provider: "codex", providerName: "ChatGPT", agent: "codex", account: "u1@icloud.com", model: "codex/gpt-6.3-astra" },
+            { prediction: "gpt-5.6-luna", probability: 0.99 },
+          );
+          expect(eng.pendingRechecks.size).toBe(1);
+          eng.pruneRechecksForRemovedRules([]);
+          expect(eng.pendingRechecks.size).toBe(0);
+        } finally {
+          eng.stop();
+        }
+      } finally {
+        fs.rmSync(eDir, { recursive: true, force: true });
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

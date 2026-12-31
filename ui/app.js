@@ -1476,7 +1476,7 @@
       if (!r.enabled) {
         category = "paused";
         badge = `<span class="badge muted">${esc(tr("规则已停用", "Disabled"))}</span>`;
-      } else if (!latest) {
+      } else if (!latest || !latest.status) {
         badge = `<span class="badge ok">${esc(tr("监控中 · 待巡检", "Active · Pending"))}</span>`;
       } else if (latest.status === "healthy") {
         badge = `<span class="badge ok">${esc(tr("正常", "OK"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
@@ -1505,6 +1505,15 @@
             ? `<button type="button" class="meta-link" data-open-job="${esc(latest.lastJobId)}" title="${esc(tr("查看最近一次检测的题目与回复", "View latest check prompt & response"))}">${esc(checkLabel)} ›</button>`
             : `<span>${esc(checkLabel)}</span>`,
         );
+      }
+      const apiPendingRecheck = pendingList.find(
+        (pr) => pr.provider === r.provider && !pr.account && String(pr.model || "").toLowerCase() === String(r.model).toLowerCase(),
+      );
+      if (apiPendingRecheck) {
+        const recText = apiPendingRecheck.queued
+          ? tr("排队复测中", "Recheck queued")
+          : tr(`${fmtCountdown(apiPendingRecheck.dueAt)}复测`, `recheck ${fmtCountdown(apiPendingRecheck.dueAt)}`);
+        metrics.push(`<span class="text-warn" title="${esc(`${tr("计划复测：", "Due: ")}${fmtTime(apiPendingRecheck.dueAt)}`)}">${esc(recText)}</span>`);
       }
       const showNote = Boolean(latest?.lastReason && NOTE_STATUSES.has(latest.status));
 
@@ -3674,8 +3683,7 @@
           const res = await api("config", { method: "PUT", body });
           state.config = res.config;
           setDirty("policy", false);
-          fillPolicyForm();
-          await loadBootstrap(true);
+          if (!(await loadBootstrap(true))) fillPolicyForm();
           showToast(tr("巡检与熔断策略已保存", "Policy saved"), "ok");
         } catch (err) {
           showToast(err.message, "err");
@@ -3709,12 +3717,56 @@
         withButtonLoading(btn, tr("发送测试中…", "Testing…"), async () => {
           try {
             const draft = collectNotifyDraft();
-            await api("notify/test", { method: "POST", body: { channel, notifications: draft } });
-            if (draft[channel]) draft[channel].enabled = true;
-            const res = await api("config", { method: "PUT", body: { notifications: draft } });
+            const chDraft = { ...(draft[channel] || {}) };
+            await api("notify/test", { method: "POST", body: { channel, notifications: { [channel]: chDraft } } });
+            const res = await api("config", { method: "PUT", body: { notifications: { [channel]: { ...chDraft, enabled: true } } } });
             state.config = res.config;
-            setDirty("notify", false);
-            fillNotifyForm();
+            const enabledEl = $(`#card-${channel} .channel-toggle input[type="checkbox"]`);
+            if (enabledEl) enabledEl.checked = true;
+            const savedCh = res.config?.notifications?.[channel] || {};
+            const secretFieldMap = {
+              dingtalk: [
+                ["#ntf-dt-webhook", savedCh.webhook],
+                ["#ntf-dt-secret", savedCh.secret],
+              ],
+              wecom: [["#ntf-wc-webhook", savedCh.webhook]],
+              feishu: [
+                ["#ntf-fs-webhook", savedCh.webhook],
+                ["#ntf-fs-secret", savedCh.secret],
+              ],
+              telegram: [["#ntf-tg-token", savedCh.botToken]],
+              discord: [["#ntf-dc-webhook", savedCh.webhook]],
+              bark: [["#ntf-bk-key", savedCh.deviceKey]],
+              webhook: [
+                ["#ntf-wh-url", savedCh.url],
+                ["#ntf-wh-secret", savedCh.secret],
+              ],
+            };
+            for (const [sel, val] of secretFieldMap[channel] || []) {
+              const input = $(sel);
+              if (input) input.value = val || "";
+            }
+            renderNotifyBadges();
+            sortNotifyChannels();
+            const card = $(`#card-${channel}`);
+            if (card && formSnapshots.notify) {
+              const updatedIds = new Map(
+                [...card.querySelectorAll("input, select, textarea")]
+                  .filter((el) => el.id)
+                  .map((el) => [el.id, `${el.id}=${el.type === "checkbox" ? (el.checked ? "1" : "0") : String(el.value ?? "")}`]),
+              );
+              formSnapshots.notify = formSnapshots.notify
+                .split("\n")
+                .map((line) => {
+                  const eq = line.indexOf("=");
+                  const id = eq > 0 ? line.slice(0, eq) : "";
+                  return updatedIds.has(id) ? updatedIds.get(id) : line;
+                })
+                .join("\n");
+              refreshDirty("notify");
+            } else {
+              captureFormSnapshot("notify");
+            }
             showToast(tr(`测试推送成功，已自动启用并保存（${channel}）`, `Test sent; enabled & saved (${channel})`), "ok");
           } catch (err) {
             showToast(err.message, "err");

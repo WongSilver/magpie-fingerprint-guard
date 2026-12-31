@@ -445,7 +445,14 @@ export async function sendGenericWebhook(cfg, event, fetchImpl = globalThis.fetc
       }
       for (const [k, v] of Object.entries(extra)) {
         if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-        if (typeof k === "string" && k.trim() && v !== undefined && v !== null) headers[k] = String(v);
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(String(k || ""))) {
+          throw new Error(`Header 名称无效：${k || "(空)"}`);
+        }
+        const val = v !== undefined && v !== null ? String(v) : "";
+        if (/[\r\n\0]/.test(val)) {
+          throw new Error(`Header "${k}" 的值包含非法换行符`);
+        }
+        if (v !== undefined && v !== null) headers[k] = val;
       }
     } catch (err) {
       throw new Error(`通用 Webhook 自定义 Headers JSON 格式错误：${err.message}`);

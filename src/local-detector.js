@@ -946,7 +946,7 @@ export class LocalFingerprintDetector {
     };
   }
 
-  async getModelsAndAccounts({ force = false } = {}) {
+  async getModelsAndAccounts({ force = false, allowStaleFallback = true } = {}) {
     const { url, apiKey } = this.getGatewayInfo();
     if (
       !force &&
@@ -984,7 +984,7 @@ export class LocalFingerprintDetector {
         }
       }
       if (fetchErr || !res?.ok) {
-        if (this.catalogCache.models.length > 0 && this.catalogCache.url === url) {
+        if (allowStaleFallback && this.catalogCache.models.length > 0 && this.catalogCache.url === url) {
           return { models: this.catalogCache.models, accounts: this.catalogCache.accounts };
         }
         throw fetchErr || new Error("无法获取 Magpie 网关模型目录");
@@ -1035,7 +1035,7 @@ export class LocalFingerprintDetector {
     const { url } = this.getGatewayInfo();
     await this.refreshLocalBankMeta().catch(() => {});
     try {
-      const catalog = await this.getModelsAndAccounts();
+      const catalog = await this.getModelsAndAccounts({ force: true, allowStaleFallback: false });
       return {
         health: {
           ok: true,
@@ -1051,6 +1051,7 @@ export class LocalFingerprintDetector {
         catalog,
       };
     } catch (err) {
+      const stale = this.catalogCache.url === url ? this.catalogCache : { models: [], accounts: [] };
       return {
         health: {
           ok: false,
@@ -1063,7 +1064,7 @@ export class LocalFingerprintDetector {
           bank: this.getBankStatus(),
           error: `无法连接 Magpie 本地网关 (${url})：${err?.message || String(err)}`,
         },
-        catalog: { models: [], accounts: [] },
+        catalog: { models: stale.models || [], accounts: stale.accounts || [] },
       };
     }
   }
@@ -1172,6 +1173,7 @@ export class LocalFingerprintDetector {
     const combinedSignal = AbortSignal.any(signals);
     let completedSamples = 0;
     let fatalError = null;
+    let routeDrifted = false;
     const triggerFatal = (msg) => {
       if (!fatalError) fatalError = msg;
       if (!fatalController.signal.aborted) fatalController.abort(new Error(msg));
@@ -1194,6 +1196,10 @@ export class LocalFingerprintDetector {
       let lastProv = provenanceList[idx];
 
       for (let attempt = 0; attempt <= perSampleMaxRetries; attempt++) {
+        if (routeDrifted) {
+          samples[idx] = { ...samples[idx], state: "cancelled", error: "路由漂移，已跳过后续样本" };
+          return;
+        }
         if (fatalError) {
           samples[idx] = { ...samples[idx], state: "failed", error: fatalError };
           return;
@@ -1279,6 +1285,10 @@ export class LocalFingerprintDetector {
             prompt: ch.prompt || "",
           };
           lastProv = { ...routeEntry.provenance };
+          if (lastProv.mismatch) {
+            routeDrifted = true;
+            break;
+          }
           if (sample.state === "complete" || (!strict && sample.state === "truncated")) break;
           if (sample.error && isNonRetryableSampleError(sample.error)) {
             triggerFatal(sample.error);

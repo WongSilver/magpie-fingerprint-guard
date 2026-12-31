@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -42,26 +41,6 @@ function splitTailBuffer(buf, start) {
   const lines = buf.toString("utf8").split("\n");
   if (start > 0 && lines.length > 0) lines.shift();
   return lines.filter((l) => l.trim().length > 0);
-}
-
-export function readTailLines(filePath, maxBytes = DEFAULT_TAIL_MAX_BYTES) {
-  try {
-    if (!fs.existsSync(filePath)) return [];
-    const stat = fs.statSync(filePath);
-    if (stat.size === 0) return [];
-    const readSize = Math.min(stat.size, maxBytes);
-    const start = stat.size - readSize;
-    const buf = Buffer.allocUnsafe(readSize);
-    const fd = fs.openSync(filePath, "r");
-    try {
-      const bytesRead = fs.readSync(fd, buf, 0, readSize, start);
-      return splitTailBuffer(bytesRead < readSize ? buf.subarray(0, bytesRead) : buf, start);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return [];
-  }
 }
 
 export async function readTailLinesAsync(filePath, maxBytes = DEFAULT_TAIL_MAX_BYTES) {
@@ -227,23 +206,6 @@ function analyzeParsedRecords(
 
 export function analyzeUsageTail(lines, options = {}) {
   return analyzeParsedRecords(parseUsageLines(lines), options);
-}
-
-export function scanUsageSpeed(options = {}) {
-  const filePath = options.usageLogPath || defaultUsageLogPath();
-  const maxBytes = options.maxBytes ?? DEFAULT_TAIL_MAX_BYTES;
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    return { logFound: false, metrics: {}, anomalies: [] };
-  }
-  let records = getCachedTail(filePath, maxBytes, stat);
-  if (!records) {
-    records = parseUsageLines(readTailLines(filePath, maxBytes));
-    setCachedTail(filePath, maxBytes, stat, records);
-  }
-  return { logFound: true, ...analyzeParsedRecords(records, options) };
 }
 
 export async function scanUsageSpeedAsync(options = {}) {

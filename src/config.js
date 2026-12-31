@@ -192,6 +192,14 @@ export function validateConfigPatch(patch, existing = null) {
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return '通用 Webhook 自定义 Headers 必须为 JSON 对象，例如 {"Authorization":"Bearer xxx"}';
           }
+          for (const [k, v] of Object.entries(parsed)) {
+            if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(String(k || ""))) {
+              return `通用 Webhook 自定义 Header 名称无效：${k || "(空)"}`;
+            }
+            if (/[\r\n\0]/.test(String(v ?? ""))) {
+              return `通用 Webhook 自定义 Header "${k}" 的值包含非法换行符`;
+            }
+          }
         } catch (err) {
           return `通用 Webhook 自定义 Headers JSON 格式错误：${err?.message || err}`;
         }
