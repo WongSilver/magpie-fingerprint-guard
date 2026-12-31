@@ -3304,4 +3304,85 @@ describe("Schedule window, HTTP server, and persistence", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("v0.10.6: quota-exhausted account preserves degraded/auth_invalid/healthy fingerprint status in badge", async () => {
+    const utilsSrc = fs.readFileSync(path.resolve(import.meta.dir, "..", "ui", "utils.js"), "utf8");
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dir, "..", "ui", "app.js"), "utf8");
+
+    const win = { guardI18n: { isEn: () => false } };
+    new Function("window", utilsSrc)(win);
+    const { esc, fmtPct, isAccountQuotaExhausted } = win.guardUtils;
+
+    const startIdx = appSrc.indexOf("function resolveSubscriptionPresentation(");
+    expect(startIdx).toBeGreaterThan(-1);
+    let depth = 0;
+    let bodyStart = appSrc.indexOf("{", startIdx);
+    let endIdx = bodyStart;
+    for (let i = bodyStart; i < appSrc.length; i++) {
+      if (appSrc[i] === "{") depth++;
+      else if (appSrc[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          endIdx = i + 1;
+          break;
+        }
+      }
+    }
+    const fnSrc = appSrc.slice(startIdx, endIdx);
+    const resolveSubscriptionPresentation = new Function(
+      "esc",
+      "fmtPct",
+      "isAccountQuotaExhausted",
+      "tr",
+      "tx",
+      "maskText",
+      `${fnSrc}; return resolveSubscriptionPresentation;`,
+    )(esc, fmtPct, isAccountQuotaExhausted, (zh) => zh, (s) => s, (s) => s);
+
+    const quotaZeroAcc = {
+      enabled: true,
+      quotas: [{ name: "5 hours", remaining: 0, resetsAt: new Date(Date.now() + 3600 * 1000).toISOString() }],
+    };
+
+    // 1. Degraded (protected_last_account) + quota 0% MUST show degraded model + red badge + quota exhausted
+    const degRes = resolveSubscriptionPresentation(
+      quotaZeroAcc,
+      {
+        status: "degraded",
+        lastPrediction: "gpt-5.6-luna",
+        lastProbability: 0.9998,
+        lastFuseAction: "protected_last_account",
+        lastFuseSummary: "保底保护跳过停用",
+      },
+      null,
+    );
+    expect(degRes.category).toBe("issues");
+    expect(degRes.badge).toContain("badge bad");
+    expect(degRes.badge).toContain("保底未停");
+    expect(degRes.badge).toContain("gpt-5.6-luna");
+    expect(degRes.badge).toContain("额度耗尽");
+
+    // 2. Auth invalid + quota 0% MUST show auth_invalid + red badge + quota exhausted
+    const authRes = resolveSubscriptionPresentation(quotaZeroAcc, { status: "auth_invalid" }, null);
+    expect(authRes.category).toBe("issues");
+    expect(authRes.badge).toContain("badge bad");
+    expect(authRes.badge).toContain("凭证失效");
+    expect(authRes.badge).toContain("额度耗尽");
+
+    // 3. Healthy + quota 0% shows quota exhausted alongside verified healthy model
+    const okRes = resolveSubscriptionPresentation(
+      quotaZeroAcc,
+      { status: "healthy", lastPrediction: "gpt-6.3-astra", lastProbability: 0.998 },
+      null,
+    );
+    expect(okRes.category).toBe("issues");
+    expect(okRes.badge).toContain("badge warn");
+    expect(okRes.badge).toContain("额度耗尽");
+    expect(okRes.badge).toContain("gpt-6.3-astra");
+
+    // 4. Unchecked + quota 0% keeps "额度耗尽 · 待重置"
+    const pendingRes = resolveSubscriptionPresentation(quotaZeroAcc, null, null);
+    expect(pendingRes.category).toBe("issues");
+    expect(pendingRes.badge).toContain("额度耗尽 · 待重置");
+  });
 });

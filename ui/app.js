@@ -1311,34 +1311,42 @@
       } else {
         badge = `<span class="badge muted">${esc(tr("已暂停", "Paused"))}</span>`;
       }
-    } else if (isQuotaZero) {
-      category = "issues";
-      badge = `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`;
-    } else if (!latest || !latest.status) {
-      badge = `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
-    } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
-      badge = `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(latest.lastPrediction || tr("真模型", "ok"))} (${esc(fmtPct(latest.lastProbability))})</span>`;
-    } else if (latest.status === "suspect") {
-      category = "issues";
-      badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-    } else if (latest.status === "auth_invalid") {
-      category = "issues";
-      badge = `<span class="badge bad">${esc(tr("凭证失效 · 需重登", "Auth invalid · Re-login"))}</span>`;
-    } else if (latest.status === "route_drift") {
-      category = "issues";
-      badge = `<span class="badge warn">${esc(tr("启用中 · 路由漂移", "Active · Route drift"))}</span>`;
-    } else if (latest.status === "degraded") {
-      category = "issues";
-      const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
-      badge =
-        latest.lastFuseAction === "protected_last_account"
-          ? `<span class="badge bad"${fuseTip}>${esc(tr("保底未停", "Kept (min active)"))} · ${esc(degradedDetail)}</span>`
-          : `<span class="badge bad"${fuseTip}>${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})</span>`;
-    } else if (latest.status === "restored") {
-      badge = `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
     } else {
-      category = "issues";
-      badge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}</span>`;
+      const quotaSuffix = isQuotaZero ? ` · ${tr("额度耗尽", "Quota 0%")}` : "";
+      if (isQuotaZero) category = "issues";
+      if (!latest || !latest.status) {
+        badge = isQuotaZero
+          ? `<span class="badge warn">${esc(tr("额度耗尽 · 待重置", "Quota 0% · Waiting reset"))}</span>`
+          : `<span class="badge ok">${esc(tr("启用中 · 待巡检", "Active · Pending"))}</span>`;
+      } else if (latest.status === "healthy" || latest.status === "recovered_ready") {
+        const modelText = `${latest.lastPrediction || tr("真模型", "ok")} (${fmtPct(latest.lastProbability)})`;
+        badge = isQuotaZero
+          ? `<span class="badge warn">${esc(tr("额度耗尽", "Quota 0%"))} · ${esc(modelText)}</span>`
+          : `<span class="badge ok">${esc(tr("启用中", "Active"))} · ${esc(modelText)}</span>`;
+      } else if (latest.status === "suspect") {
+        category = "issues";
+        badge = `<span class="badge warn">${esc(tr("疑似降智", "Suspect"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})${esc(quotaSuffix)}</span>`;
+      } else if (latest.status === "auth_invalid") {
+        category = "issues";
+        badge = `<span class="badge bad">${esc(tr("凭证失效 · 需重登", "Auth invalid · Re-login"))}${esc(quotaSuffix)}</span>`;
+      } else if (latest.status === "route_drift") {
+        category = "issues";
+        badge = `<span class="badge warn">${esc(tr("启用中 · 路由漂移", "Active · Route drift"))}${esc(quotaSuffix)}</span>`;
+      } else if (latest.status === "degraded") {
+        category = "issues";
+        const fuseTip = latest.lastFuseSummary ? ` title="${esc(maskText(tx(latest.lastFuseSummary)))}"` : "";
+        badge =
+          latest.lastFuseAction === "protected_last_account"
+            ? `<span class="badge bad"${fuseTip}>${esc(tr("保底未停", "Kept (min active)"))} · ${esc(degradedDetail)}${esc(quotaSuffix)}</span>`
+            : `<span class="badge bad"${fuseTip}>${esc(tr("确认降智", "Degraded"))} · ${esc(latest.lastPrediction || "-")} (${esc(fmtPct(latest.lastProbability))})${esc(quotaSuffix)}</span>`;
+      } else if (latest.status === "restored") {
+        badge = isQuotaZero
+          ? `<span class="badge warn">${esc(tr("额度耗尽 · 已恢复待检", "Quota 0% · Restored"))}</span>`
+          : `<span class="badge info">${esc(tr("启用中 · 已恢复待检", "Active · Restored"))}</span>`;
+      } else {
+        category = "issues";
+        badge = `<span class="badge warn">${esc(tr("启用中", "Active"))} · ${esc(latest.status === "error" ? tr("采样出错", "Error") : tr("置信度不足", "Uncertain"))}${esc(quotaSuffix)}</span>`;
+      }
     }
     return { category, badge, isRecoveredReady, isManualRecovered, isQuotaZero };
   }
