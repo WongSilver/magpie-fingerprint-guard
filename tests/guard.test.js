@@ -3176,7 +3176,7 @@ describe("Schedule window, HTTP server, and persistence", () => {
       // 2. getHealthAndCatalog reports ok:false when gateway goes offline AFTER cache was warm (while retaining cached models)
       let gatewayUp = true;
       const detHealth = new LocalFingerprintDetector({
-        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801", bankSource: dir }, bank: { autoCheck: false } }),
         dataDir: dir,
         fetchImpl: async (url) => {
           if (!gatewayUp) throw new Error("ECONNREFUSED");
@@ -3198,7 +3198,7 @@ describe("Schedule window, HTTP server, and persistence", () => {
       // 3. runSingleDetection short-circuits remaining samples on first route_drift (1 upstream call instead of 3!)
       let driftSampleCalls = 0;
       const detDrift = new LocalFingerprintDetector({
-        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801" }, bank: { autoCheck: false } }),
+        getConfig: () => ({ connection: { gatewayUrl: "http://127.0.0.1:20801", bankSource: dir }, bank: { autoCheck: false } }),
         dataDir: dir,
         loadDetectorImpl: async () => ({ builtAt: "2026-12-31", analyze: () => ({ decision: "scored", prediction: "gpt-6.3-astra", results: [] }) }),
         generateChallengesImpl: () => [
